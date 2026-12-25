@@ -65,6 +65,14 @@ struct VariableStoreInfo {
 /// replace spirv-val.
 class ShaderProgram {
  public:
+  ShaderProgram() = default;
+  // The instructions point into the pool, so a copy would point into the original's.
+  ShaderProgram(const ShaderProgram&) = delete;
+  ShaderProgram& operator=(const ShaderProgram&) = delete;
+  ShaderProgram(ShaderProgram&&) = default;
+  ShaderProgram& operator=(ShaderProgram&&) = default;
+  ~ShaderProgram() = default;
+
   static std::expected<ShaderProgram, std::string> FromBytes(std::span<const uint8_t> bytes);
   [[nodiscard]] std::vector<uint8_t> Serialize() const;
 
@@ -82,6 +90,8 @@ class ShaderProgram {
   [[nodiscard]] std::optional<Shape> ShapeOf(uint32_t type) const;
   /// @brief I1, I8..I64, U8..U64, F16..F64, or Invalid.
   [[nodiscard]] ComponentType ScalarType(uint32_t type) const;
+  /// @brief The type of a part of a value of this type, 0 when there is no such part.
+  [[nodiscard]] uint32_t TypeAt(uint32_t type, std::span<const uint32_t> path) const;
   /// @brief The component an operand gives to component `index` of a component-wise result.
   [[nodiscard]] Component ComponentOf(uint32_t id, uint32_t index) const;
   [[nodiscard]] std::vector<Component> ComponentsOf(uint32_t id) const;
@@ -125,7 +135,8 @@ class ShaderProgram {
   /// when the id is replaced already.
   std::expected<void, std::string> Replace(uint32_t id, uint32_t with, uint32_t instruction, uint32_t owner);
   void SetOperand(uint32_t instruction, uint32_t operand, uint32_t id);
-  /// @brief Makes the changes. What only calculated values that lost their last use by them is removed, except `kept` ids.
+  /// @brief Makes the changes. What only calculated values that lost their last use by them is removed, `kept` ids only by a
+  /// later Commit().
   std::expected<void, std::string> Commit(const std::unordered_set<uint32_t>& kept = {});
 
  private:

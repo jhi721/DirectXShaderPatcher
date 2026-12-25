@@ -424,6 +424,27 @@ ComponentType ShaderProgram::ScalarType(uint32_t type) const {
   return ComponentType::Invalid;
 }
 
+uint32_t ShaderProgram::TypeAt(uint32_t type, std::span<const uint32_t> path) const {
+  for (const uint32_t index : path) {
+    const Instruction* declaration = FindType(type);
+    if (declaration == nullptr) return 0;
+    switch (declaration->opcode) {
+      case SpvOpTypeVector:
+      case SpvOpTypeMatrix:
+      case SpvOpTypeArray:
+        type = declaration->operands[0];
+        break;
+      case SpvOpTypeStruct:
+        if (index >= declaration->operands.size()) return 0;
+        type = declaration->operands[index];
+        break;
+      default:
+        return 0;
+    }
+  }
+  return type;
+}
+
 Component ShaderProgram::ComponentOf(uint32_t id, uint32_t index) const {
   const std::optional<Shape> shape = ShapeOf(TypeOf(id));
   return shape && shape->count > 1 ? Component{id, {index}} : Component{id};
@@ -875,11 +896,16 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
 
   // Constants and variables aren't pure in the table: the instructions that name them outside of functions keep working.
   std::vector<bool> removed(bound_);
+  std::unordered_set<uint32_t> later;
   std::vector<uint32_t> waiting(maybe_unused_.begin(), maybe_unused_.end());
   while (!waiting.empty()) {
     const uint32_t id = waiting.back();
     waiting.pop_back();
-    if (uses[id] != 0 || removed[id] || made[id] == kNone || kept.contains(id)) continue;
+    if (uses[id] != 0 || removed[id] || made[id] == kNone) continue;
+    if (kept.contains(id)) {
+      later.insert(id);
+      continue;
+    }
     const Instruction& instruction = changed[made[id]];
     const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
     if (info == nullptr || !info->Is(InstructionInfo::kPure)) continue;
@@ -904,7 +930,7 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
   inserted_types_.clear();
   inserted_declarations_.clear();
   replacements_.clear();
-  maybe_unused_.clear();
+  maybe_unused_ = std::move(later);
   blocks_visited_ = 0;
   return Index();
 }

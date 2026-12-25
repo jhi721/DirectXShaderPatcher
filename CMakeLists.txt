@@ -280,6 +280,15 @@ set(DXP_SM6_SOURCES
 set(DXP_SPIRV_SOURCES
   "src/dxp/spirv/InstructionInfo.cpp"
   "src/dxp/spirv/ShaderProgram.cpp"
+  "src/dxp/spirv/Recipe.cpp"
+  "src/dxp/spirv/step/ApplyRuleStep.cpp"
+  "src/dxp/spirv/step/CheckOpcodeCountStep.cpp"
+  "src/dxp/spirv/step/CheckResourceCountStep.cpp"
+  "src/dxp/spirv/step/CheckShaderVersionStep.cpp"
+  "src/dxp/spirv/step/common/Rule_impl.cpp"
+  "src/dxp/spirv/step/common/Emit.cpp"
+  "src/dxp/spirv/step/common/Match.cpp"
+  "src/dxp/spirv/step/common/OutputFlow.cpp"
 )
 
 # Conditionally add SM6 based on architecture preset variable

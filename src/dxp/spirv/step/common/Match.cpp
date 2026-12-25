@@ -1,0 +1,343 @@
+#include "dxp/spirv/step/common/Match.hpp"
+
+#include <DirectXPackedVector.h>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.h>
+
+#include <algorithm>
+#include <format>
+#include <optional>
+#include <utility>
+
+#include "dxp/spirv/InstructionInfo.hpp"
+#include "dxp/spirv/step/common/Rule_impl.hpp"
+
+namespace dxp::spirv::step::common {
+namespace {
+
+constexpr uint32_t kMaxGoals = 1'000'000;  // For one instruction. Real patterns take a few hundred.
+
+/// @brief A pattern with its names looked up.
+struct Node {
+  std::vector<uint32_t> opcodes;  ///< One of them, empty for any value.
+  bool any_constant = false;
+  std::string capture;
+  std::string match_capture;
+  std::optional<std::vector<double>> constant;
+  std::vector<Node> operands;
+  std::vector<Node> alternatives;  ///< For a group: any of them.
+};
+
+Node MakeNode(std::vector<uint32_t> opcodes, std::vector<Node> operands) {
+  Node node;
+  node.opcodes = std::move(opcodes);
+  node.operands = std::move(operands);
+  return node;
+}
+
+Node MakeConstant(double value) {
+  Node node;
+  node.constant = {value};
+  return node;
+}
+
+Node OperandOr(const std::vector<Node>& operands, size_t index) {
+  return index < operands.size() ? operands[index] : Node{};
+}
+
+constexpr uint32_t kFMin = kGlsl | GLSLstd450FMin;
+constexpr uint32_t kFMax = kGlsl | GLSLstd450FMax;
+constexpr uint32_t kNMin = kGlsl | GLSLstd450NMin;
+constexpr uint32_t kNMax = kGlsl | GLSLstd450NMax;
+
+struct Group {
+  std::string_view name;
+  size_t operands = 0;
+  std::vector<Node> (*make)(const std::vector<Node>& operands) = nullptr;
+};
+
+constexpr Group kGroups[] = {
+    {"saturate", 1, [](const std::vector<Node>& operands) -> std::vector<Node> {
+       const Node value = OperandOr(operands, 0);
+       const Node zero = MakeConstant(0.0);
+       const Node one = MakeConstant(1.0);
+       return {MakeNode({kGlsl | GLSLstd450FClamp, kGlsl | GLSLstd450NClamp}, {value, zero, one}),
+               MakeNode({kFMin, kNMin}, {MakeNode({kFMax, kNMax}, {value, zero}), one}),
+               MakeNode({kFMax, kNMax}, {MakeNode({kFMin, kNMin}, {value, one}), zero})};
+     }},
+    {"mad", 3, [](const std::vector<Node>& operands) -> std::vector<Node> {
+       const Node a = OperandOr(operands, 0);
+       const Node b = OperandOr(operands, 1);
+       const Node c = OperandOr(operands, 2);
+       return {MakeNode({kGlsl | GLSLstd450Fma}, {a, b, c}), MakeNode({SpvOpFAdd}, {MakeNode({SpvOpFMul, SpvOpVectorTimesScalar}, {a, b}), c})};
+     }},
+};
+
+const Group* FindGroup(std::string_view name) {
+  const auto* found = std::ranges::find(kGroups, name, &Group::name);
+  return found != std::end(kGroups) ? found : nullptr;
+}
+
+/// @brief Values are followed through these, so no value is ever calculated by one.
+bool IsFollowed(uint32_t opcode) {
+  switch (opcode) {
+    case SpvOpCopyObject:
+    case SpvOpCompositeConstruct:
+    case SpvOpCompositeExtract:
+    case SpvOpCompositeInsert:
+    case SpvOpVectorShuffle:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// @brief How many of the first operands are ids. The rest can't be matched.
+size_t CountOperands(const InstructionInfo& info) {
+  std::string_view kinds = info.operands;
+  while (kinds.starts_with('t') || kinds.starts_with('r')) kinds.remove_prefix(1);
+  return std::min(kinds.find_first_not_of('i'), kinds.size());
+}
+
+using Variables = std::unordered_map<std::string, PrimitiveValue>;
+
+template <typename Pattern>
+std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables& variables) {
+  Node node;
+  node.capture = pattern.capture;
+  if constexpr (requires { pattern.match_capture; }) {
+    node.match_capture = pattern.match_capture;
+    if (pattern.constant) {
+      auto constant = ResolveConstant(*pattern.constant, variables);
+      if (!constant) return std::unexpected(std::move(constant.error()));
+      node.constant = std::move(*constant);
+    }
+  }
+  std::vector<Node> operands;
+  for (const ValuePattern& operand : pattern.operands) {
+    auto resolved = Resolve(operand, variables);
+    if (!resolved) return resolved;
+    operands.push_back(std::move(*resolved));
+  }
+  if (pattern.op.empty()) return node;
+  if (pattern.op == "constant") {
+    node.any_constant = true;
+  } else if (const Group* group = FindGroup(pattern.op)) {
+    node.alternatives = group->make(operands);
+  } else {
+    node.opcodes = {FindInstructionInfo(pattern.op)->opcode};
+    if (node.opcodes[0] == SpvOpFMul) node.opcodes.push_back(SpvOpVectorTimesScalar);
+    node.operands = std::move(operands);
+  }
+  return node;
+}
+
+/// @brief Compares at the precision the module has the constant in.
+bool SameConstant(ComponentType type, double value, double wanted) {
+  if (type == ComponentType::F32) return static_cast<float>(value) == static_cast<float>(wanted);
+  if (type == ComponentType::F16) {
+    return DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(value)) == DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(wanted));
+  }
+  return value == wanted;
+}
+
+class Matcher {
+ public:
+  explicit Matcher(const MatchContext& ctx) : ctx_(ctx) {}
+
+  /// @brief Matches an instruction. Every component of its result has to match, on its own way through the module.
+  bool MatchRoot(const Node& root, uint32_t instruction, MatchResult& result) {
+    const uint32_t id = ctx_.program.Instructions()[instruction].id;
+    const std::vector<Component> value = id != 0 ? ctx_.program.ComponentsOf(id) : std::vector<Component>{{}};
+    result.root = instruction;
+    goals_ = 0;
+    result.lanes.clear();
+    for (uint32_t i = 0; i < value.size(); ++i) {
+      if (ctx_.output == nullptr || ctx_.output->values.contains(value[i])) result.lanes.push_back(i);
+    }
+    std::vector<Captures> lanes;
+    for (uint32_t i = 0; i < result.lanes.size(); ++i) {
+      Captures captures;
+      const Goal goal{.node = &root, .value = {value[result.lanes[i]]}, .lane = i, .width = static_cast<uint32_t>(result.lanes.size()), .instruction = instruction};
+      if (!Solve({goal}, captures)) return false;
+      lanes.push_back(std::move(captures));
+    }
+    return !lanes.empty() && Combine(lanes, result.captures);
+  }
+
+  [[nodiscard]] bool IsOverBudget() const { return goals_ > kMaxGoals; }
+
+ private:
+  /// @brief A value that has to match. One component is a lane: the rest of its vector matches in the same way, `lane` of
+  /// `width`. Several are a whole vector, an operand of an instruction that doesn't work on each component.
+  struct Goal {
+    const Node* node = nullptr;
+    std::vector<Component> value;
+    uint32_t lane = 0;
+    uint32_t width = 1;
+    uint32_t instruction = kNone;  ///< Known already, for the root.
+  };
+
+  /// @brief Goals are taken from the back. On success `captures` has the names of all of them.
+  bool Solve(std::vector<Goal> goals, Captures& captures) {
+    while (!goals.empty()) {
+      if (++goals_ > kMaxGoals) return false;
+      Goal goal = std::move(goals.back());
+      goals.pop_back();
+      const Node& node = *goal.node;
+      if (goal.value.size() > 1) {
+        if (!MatchVector(goal, captures)) return false;
+        continue;
+      }
+      if (goal.instruction == kNone) goal.value[0] = ctx_.program.Trace(std::move(goal.value[0]));
+      const Component& value = goal.value[0];
+      if (!node.match_capture.empty() && !IsCaptured(node.match_capture, goal, captures)) return false;
+      if (node.any_constant && !ctx_.program.ConstantValue(value)) return false;
+      if (node.constant && !IsConstant(*node.constant, goal)) return false;
+      if (!node.capture.empty()) captures[node.capture] = {value};
+      if (!node.alternatives.empty()) {
+        return std::ranges::any_of(node.alternatives, [&](const Node& alternative) {
+          Goal other = goal;
+          other.node = &alternative;
+          return SolveWith(goals, {std::move(other)}, captures);
+        });
+      }
+      if (node.opcodes.empty()) continue;
+      const uint32_t definition = goal.instruction != kNone ? goal.instruction : ctx_.program.FindDefinition(value.id);
+      if (definition == kNone) return false;
+      const Instruction& instruction = ctx_.program.Instructions()[definition];
+      const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
+      if (info == nullptr || !std::ranges::contains(node.opcodes, instruction.opcode)) return false;
+      if (value.path.size() > 1 || node.operands.size() > instruction.operands.size()) return false;
+      std::vector<Goal> operands = MakeOperandGoals(node, goal, instruction, *info, false);
+      const bool swaps = instruction.opcode == SpvOpVectorTimesScalar || info->Is(InstructionInfo::kSwaps);
+      if (swaps && !node.operands.empty()) {
+        return SolveWith(goals, std::move(operands), captures) || SolveWith(goals, MakeOperandGoals(node, goal, instruction, *info, true), captures);
+      }
+      std::ranges::move(operands, std::back_inserter(goals));
+    }
+    return true;
+  }
+
+  /// @brief Tries one of several ways. Its captures only stay when everything else matches too.
+  bool SolveWith(std::vector<Goal> goals, std::vector<Goal> more, Captures& captures) {
+    std::ranges::move(more, std::back_inserter(goals));
+    Captures tried = captures;
+    if (!Solve(std::move(goals), tried)) return false;
+    captures = std::move(tried);
+    return true;
+  }
+
+  /// @brief In reverse, so the first is solved first: a `match_capture` can name what an earlier operand captures.
+  std::vector<Goal> MakeOperandGoals(const Node& node, const Goal& goal, const Instruction& instruction, const InstructionInfo& info, bool swapped) const {
+    const std::vector<uint32_t>& path = goal.value[0].path;
+    const uint32_t index = path.empty() ? 0 : path[0];
+    std::vector<Goal> goals;
+    for (size_t i = node.operands.size(); i-- > 0;) {
+      const uint32_t id = instruction.operands[swapped && i < 2 ? 1 - i : i];
+      Goal operand{.node = &node.operands[i], .value = {}, .lane = goal.lane, .width = goal.width};
+      if (info.Is(InstructionInfo::kEach)) {
+        operand.value = {ctx_.program.ComponentOf(id, index)};
+      } else {
+        operand.value = ctx_.program.ComponentsOf(id);
+        if (operand.value.size() > 1) operand.lane = 0;
+      }
+      goals.push_back(std::move(operand));
+    }
+    return goals;
+  }
+
+  bool MatchVector(const Goal& goal, Captures& captures) {
+    std::vector<Captures> lanes;
+    for (uint32_t i = 0; i < goal.value.size(); ++i) {
+      Captures lane = captures;
+      if (!Solve({{.node = goal.node, .value = {goal.value[i]}, .lane = i, .width = static_cast<uint32_t>(goal.value.size())}}, lane)) return false;
+      std::erase_if(lane, [&](const auto& entry) { return captures.contains(entry.first); });
+      lanes.push_back(std::move(lane));
+    }
+    return Combine(lanes, captures);
+  }
+
+  /// @brief One component from each lane is a vector. What is a vector in the lanes already has to be the same in all.
+  static bool Combine(const std::vector<Captures>& lanes, Captures& captures) {
+    for (const auto& [name, first] : lanes[0]) {
+      std::vector<Component> value;
+      for (const Captures& lane : lanes) {
+        const auto found = lane.find(name);
+        if (found == lane.end() || (first.size() > 1 && found->second != first)) return false;
+        if (first.size() == 1) value.push_back(found->second[0]);
+      }
+      if (first.size() > 1) value = first;
+      captures[name] = std::move(value);
+    }
+    return true;
+  }
+
+  bool IsCaptured(const std::string& name, const Goal& goal, const Captures& captures) const {
+    const std::vector<Component>* captured = nullptr;
+    if (const auto local = captures.find(name); local != captures.end()) {
+      captured = &local->second;
+    } else if (const auto earlier = ctx_.captures.find(name); earlier != ctx_.captures.end()) {
+      captured = &earlier->second.components;
+    }
+    if (captured == nullptr || (captured->size() != 1 && captured->size() != goal.width)) return false;
+    const Component wanted = ctx_.program.Trace((*captured)[captured->size() == 1 ? 0 : goal.lane]);
+    return wanted == goal.value[0];
+  }
+
+  bool IsConstant(const std::vector<double>& wanted, const Goal& goal) const {
+    if (wanted.size() != 1 && wanted.size() != goal.width) return false;
+    const Component& value = goal.value[0];
+    const auto number = ctx_.program.ConstantValue(value);
+    const auto shape = ctx_.program.ShapeOf(ctx_.program.TypeOf(value.id));
+    return number && shape && SameConstant(ctx_.program.ScalarType(shape->scalar), *number, wanted[wanted.size() == 1 ? 0 : goal.lane]);
+  }
+
+  const MatchContext& ctx_;
+  uint32_t goals_ = 0;
+};
+
+void CollectOpcodes(const Node& node, std::vector<uint32_t>& opcodes) {
+  opcodes.insert(opcodes.end(), node.opcodes.begin(), node.opcodes.end());
+  for (const Node& alternative : node.alternatives) opcodes.insert(opcodes.end(), alternative.opcodes.begin(), alternative.opcodes.end());
+}
+
+}  // namespace
+
+std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPattern& pattern, const MatchContext& ctx) {
+  const auto root = Resolve(pattern, ctx.variables);
+  if (!root) return std::unexpected(root.error());
+  std::vector<uint32_t> opcodes;
+  CollectOpcodes(*root, opcodes);
+  std::vector<MatchResult> matches;
+  Matcher matcher(ctx);
+  const auto instructions = ctx.program.Instructions();
+  for (uint32_t i = 0; i < instructions.size(); ++i) {
+    if (!std::ranges::contains(opcodes, instructions[i].opcode) || !ctx.program.IsReachable(i)) continue;
+    MatchResult match;
+    if (matcher.MatchRoot(*root, i, match)) matches.push_back(std::move(match));
+    if (matcher.IsOverBudget()) return std::unexpected("the pattern has too many ways to match this module");
+  }
+  return matches;
+}
+
+std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root) {
+  size_t most = 0;
+  if (op == "constant") {
+    if (root) return std::unexpected("a rule can't match just a constant");
+  } else if (const Group* group = FindGroup(op)) {
+    most = group->operands;
+  } else {
+    const InstructionInfo* info = FindInstructionInfo(op);
+    if (info == nullptr) return std::unexpected(std::format("unknown op '{}' (names are SPIR-V's without \"Op\", functions are \"GLSL.<Name>\")", op));
+    if (IsFollowed(info->opcode)) {
+      return std::unexpected(std::format("'{}' can't be matched: values are followed through it, so match what is behind it", op));
+    }
+    if ((!root || captured) && !info->operands.contains('r')) return std::unexpected(std::format("'{}' has no value to match or capture", op));
+    most = CountOperands(*info);
+  }
+  if (operands > most) return std::unexpected(std::format("'{}' has {} operands that can be matched, not {}", op, most, operands));
+  return {};
+}
+
+}  // namespace dxp::spirv::step::common

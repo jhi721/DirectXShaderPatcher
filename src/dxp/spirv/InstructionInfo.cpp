@@ -127,7 +127,7 @@ constexpr InstructionInfo kInfos[] = {
   {139, "SMod", "trii", kEach},
   {140, "FRem", "trii", kEach},
   {141, "FMod", "trii", kEach},
-  {142, "VectorTimesScalar", "trii", kPure},
+  {142, "VectorTimesScalar", "trii", kEach},
   {143, "MatrixTimesScalar", "trii", kPure},
   {144, "VectorTimesMatrix", "trii", kPure},
   {145, "MatrixTimesVector", "trii", kPure},

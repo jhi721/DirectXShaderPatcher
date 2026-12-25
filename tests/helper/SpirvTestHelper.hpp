@@ -54,6 +54,14 @@ inline std::vector<uint8_t> Assemble(const std::string& text, spv_target_env ver
   return ToBytes(words);
 }
 
+/// @brief Whether the module is valid for Vulkan.
+inline bool IsValid(std::span<const uint8_t> bytes) {
+  const std::vector<uint32_t> words = ToWords(bytes);
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_4);
+  tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+  return tools.Validate(words.data(), words.size());
+}
+
 /// @brief Fails the test when the module isn't valid for Vulkan.
 inline void CheckValid(std::span<const uint8_t> bytes, std::string_view what) {
   const std::vector<uint32_t> words = ToWords(bytes);
