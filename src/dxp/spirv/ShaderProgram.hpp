@@ -28,6 +28,9 @@ inline constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
 struct Component {
   uint32_t id = 0;
   std::vector<uint32_t> path;
+  /// @brief The calls the value is in, from the entry point's on, as each has values of its own. Empty in an entry point,
+  /// for constants, and for what a function calculates in any call.
+  std::vector<uint32_t> calls;
 
   auto operator<=>(const Component&) const = default;
 };
@@ -46,11 +49,17 @@ struct Shape {
   uint32_t count = 1;
 };
 
-/// @brief A value that depends on the way the program took: a phi, or a variable with several stores before the load.
+/// @brief A value that comes from other places of the program, which can depend on the way it took.
 struct Merge {
+  enum class Kind : std::uint8_t {
+    Phi,        ///< Instructions: the labels it names.
+    Variable,   ///< The stores that can be the last one before the load.
+    Return,     ///< The returns of the called function.
+    Parameter,  ///< The call that passes it.
+  };
+  Kind kind = Kind::Phi;
   std::vector<Component> sources;      ///< One per way, not traced further.
-  std::vector<uint32_t> instructions;  ///< For each source the label its phi names, or the store.
-  bool from_variable = false;
+  std::vector<uint32_t> instructions;  ///< One for each source.
 };
 
 /// @brief A store to a variable or to a part of it.
@@ -90,6 +99,8 @@ class ShaderProgram {
   [[nodiscard]] uint32_t MinorVersion() const { return (header_[1] >> 8) & 0xFF; }
   [[nodiscard]] std::span<const Instruction> Instructions() const { return instructions_; }
 
+  [[nodiscard]] uint32_t FirstFunction() const { return first_function_; }
+
   // ── Values ────────────────────────────────────────────────────────────────
 
   /// @brief Index of the instruction that makes the id, or kNone.
@@ -108,9 +119,13 @@ class ShaderProgram {
   /// @brief The value of a constant. nullopt for anything else, specialization constants included.
   [[nodiscard]] std::optional<double> ConstantValue(const Component& component) const;
   /// @brief Follows a component to the instruction that calculates it: through copies, vectors taken apart and put
-  /// together, and variables when only one store can reach the load. Calls aren't followed.
-  [[nodiscard]] Component Trace(Component component) const;
-  /// @brief The sources of a traced component that is a merge. nullopt for others, and when a source isn't known.
+  /// together, and variables when only one store can reach the load. Also from a call to what the function returns, and
+  /// from a parameter to what the call in `calls` passes. `passed` gets the values before each of these steps.
+  [[nodiscard]] Component Trace(Component component, std::vector<Component>* passed = nullptr) const;
+  /// @brief As Trace, but it stays in the function.
+  [[nodiscard]] Component TraceInFunction(Component component) const;
+  /// @brief The sources of a component from TraceInFunction that is a merge. nullopt for others, and when a source isn't
+  /// known.
   [[nodiscard]] std::optional<Merge> FindMerge(const Component& component) const;
   /// @brief The descriptor that a traced image, sampler or number of a buffer is loaded from, nullopt for other values.
   [[nodiscard]] std::optional<ResourceRead> FindResource(const Component& component) const;
@@ -131,6 +146,11 @@ class ShaderProgram {
   [[nodiscard]] uint32_t BlockEnd(uint32_t instruction) const;
   /// @brief Where a variable of the instruction's function is declared.
   [[nodiscard]] uint32_t VariablesBegin(uint32_t instruction) const;
+  /// @brief The first place after the result of an instruction or a parameter is known.
+  [[nodiscard]] uint32_t PlaceAfter(uint32_t instruction) const;
+  /// @brief The ways to call the function the instruction is in, as Component::calls. One empty way for an entry point.
+  /// None when nothing calls it, and when there are too many.
+  [[nodiscard]] std::vector<std::vector<uint32_t>> CallsTo(uint32_t instruction) const;
 
   // ── Changes ───────────────────────────────────────────────────────────────
 
@@ -145,6 +165,8 @@ class ShaderProgram {
   /// @brief Add the names of everything new before the first decoration, as the module needs them in this order.
   void AddName(uint32_t id, std::string_view name, uint32_t member = kNone);
   void AddDecoration(uint32_t id, uint32_t decoration, std::vector<uint32_t> operands, uint32_t member = kNone);
+  /// @brief A variable that all functions share.
+  uint32_t AddPrivateVariable(uint32_t type);
   /// @brief Lists a variable in the entry points, those of a pixel shader and so on alike.
   void AddToInterface(uint32_t variable);
   uint32_t NewId() { return bound_++; }
@@ -181,6 +203,9 @@ class ShaderProgram {
     uint32_t first_block = 0;
     uint32_t end_block = 0;
     bool entry_point = false;
+    std::vector<uint32_t> parameters;  ///< Ids.
+    std::vector<uint32_t> returns;     ///< The reachable instructions that return a value.
+    std::vector<uint32_t> callers;     ///< The reachable instructions that call it.
   };
 
   /// @brief What a pointer points to.
@@ -200,6 +225,7 @@ class ShaderProgram {
   struct Variable {
     uint32_t storage = 0;
     bool initialized = false;
+    bool parameter = false;                         ///< It's the caller's: a pointer that the function gets.
     bool escaped = false;                           ///< Some of its uses aren't understood.
     uint32_t writer = kNone;                        ///< The function that writes it, kMany for several.
     std::map<uint32_t, std::vector<Write>> writes;  ///< By block, in order.
@@ -209,7 +235,8 @@ class ShaderProgram {
   struct Reaching {
     std::vector<Component> values;
     std::vector<uint32_t> stores;
-    bool undefined = false;  ///< The load can come before any store.
+    bool undefined = false;    ///< The load can come before any store.
+    bool from_caller = false;  ///< The same, for a parameter.
     bool unknown = false;
   };
 
@@ -228,7 +255,14 @@ class ShaderProgram {
   std::expected<void, std::string> IndexBlocks();
   void IndexDominators(const Function& function);
   void IndexVariables();
+  /// @brief `wanted`: the part of the variable that is read at `instruction`.
+  [[nodiscard]] Reaching FindReachingStores(uint32_t instruction, uint32_t variable, std::span<const uint32_t> wanted) const;
   [[nodiscard]] Reaching FindReachingStores(uint32_t load, std::span<const uint32_t> path) const;
+  /// @brief Takes a value from a call into the function or from a parameter to the caller. False when it is neither.
+  bool FollowCall(Component& component) const;
+  /// @brief What the last call in `calls` passes, and takes that one off. 0 when it isn't known.
+  uint32_t TakeArgument(uint32_t parameter, std::vector<uint32_t>& calls) const;
+  [[nodiscard]] const Function* FindFunction(uint32_t id) const;
   [[nodiscard]] const Instruction* FindType(uint32_t type) const;
   /// @brief Whether `first` can run without `second` having run before it.
   [[nodiscard]] bool ComesBefore(uint32_t first, uint32_t second) const;
@@ -249,6 +283,7 @@ class ShaderProgram {
   std::vector<uint32_t> block_of_;     ///< By instruction.
   std::vector<Block> blocks_;
   std::vector<Function> functions_;
+  std::unordered_map<uint32_t, uint32_t> function_of_;  ///< By the id of a function or of a parameter.
   std::unordered_map<uint32_t, Variable> variables_;
   std::unordered_map<uint32_t, Place> pointers_;
   std::map<std::array<uint32_t, 3>, uint32_t> decorations_;  ///< The first operand, by id, member and decoration.

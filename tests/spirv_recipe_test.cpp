@@ -10,7 +10,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <dxp/spirv/Recipe.hpp>
@@ -379,6 +381,13 @@ OpStore %out %more
 // ── Matching ────────────────────────────────────────────────────────────────
 
 void CheckMatching() {
+  // Alpha is another calculation, and with feeds only the other components have to match.
+  CheckUnclamped(Module(Color(R"(%product = OpFMul %vec4 %color %color
+%mixed = OpVectorShuffle %vec4 %product %color 0 1 2 7
+%clamped = OpExtInst %vec4 %glsl FClamp %mixed %zero4 %one4
+OpStore %out %clamped
+)")),
+                 "components of other calculations", 1, Replaced(kUnclamp, "[{capture: color}], feeds", "[{op: FMul, capture: color}], feeds"));
   const auto count = [](const std::string& match, const std::string& body, uint32_t matches, const std::string& what, const PatchOptions& options = {}) {
     const Bytes module = Assemble(Module(Color(body)));
     CheckValid(module, what);
@@ -1092,6 +1101,122 @@ OpDecorate %buffer Binding 6
   error("{resource: {set: 2, binding: 6, offset: [1, 2, 3, 4, 5]}}", "1 to 4 components");
 }
 
+// ── Calls ───────────────────────────────────────────────────────────────────
+
+void CheckCalls(const std::filesystem::path& folder) {
+  const auto module = [&](const std::string& name) { return Assemble(ReadText(folder / (name + ".spvasm")), SPV_ENV_UNIVERSAL_1_3); };
+  // Case 4 has the clamp for the three components of the calls, in one of its two returns.
+  for (const auto& [name, matches] : {std::pair("calls_1", 3U), std::pair("calls_2", 1U), std::pair("calls_3", 1U), std::pair("calls_4", 3U)}) {
+    CheckSame(kUnclamp, module(name), module(std::string(name) + "_expected"), name, {}, matches);
+    // From 1.4 on an entry point lists the variables that take a value past a call.
+    Apply(kUnclamp, Assemble(ReadText(folder / (std::string(name) + ".spvasm")), SPV_ENV_UNIVERSAL_1_4), std::string(name) + " in SPIR-V 1.4", matches);
+  }
+  Apply(kUnclamp, module("calls_6"), "a function that writes to its parameter", 0);
+  {
+    const Bytes dxvk = module("dxvk2_1");
+    const RecipeReport report = Apply(kUnclamp, dxvk, "DXVK 2");
+    if (!report.output_bytes.empty()) CheckPixels(dxvk, report.output_bytes, "DXVK 2", UnclampedRgb);
+  }
+  {
+    const RecipeReport report = Apply(kUnclamp, module("calls_1"), "a helper", 3);
+    const auto program = ShaderProgram::FromBytes(report.output_bytes);
+    Check(std::ranges::none_of(program->Instructions(), [](const auto& it) { return it.opcode == SpvOpVariable && it.operands[0] == SpvStorageClassPrivate; }), "what a helper returns is replaced where it is called");
+  }
+  {
+    // Parameters that are values, not pointers, and functions that are called once.
+    const std::string functions = R"(%scale_type = OpTypeFunction %vec4 %vec4 %float %float
+%pick_type = OpTypeFunction %vec4 %vec4 %bool
+%write_type = OpTypeFunction %void %float %vec4
+%same_type = OpTypeFunction %float %float
+%scale = OpFunction %vec4 None %scale_type
+%scale_x = OpFunctionParameter %vec4
+%scale_a = OpFunctionParameter %float
+%scale_b = OpFunctionParameter %float
+%scale_entry = OpLabel
+%scaled = OpVectorTimesScalar %vec4 %scale_x %scale_b
+%scale_sum = OpCompositeConstruct %vec4 %scale_a %scale_a %scale_a %scale_a
+%scale_result = OpFAdd %vec4 %scaled %scale_sum
+OpReturnValue %scale_result
+OpFunctionEnd
+%pick = OpFunction %vec4 None %pick_type
+%pick_x = OpFunctionParameter %vec4
+%pick_first = OpFunctionParameter %bool
+%pick_entry = OpLabel
+OpSelectionMerge %pick_end None
+OpBranchConditional %pick_first %pick_then %pick_end
+%pick_then = OpLabel
+%pick_abs = OpExtInst %vec4 %glsl FAbs %pick_x
+OpReturnValue %pick_abs
+%pick_end = OpLabel
+%pick_square = OpFMul %vec4 %pick_x %pick_x
+OpReturnValue %pick_square
+OpFunctionEnd
+%same = OpFunction %float None %same_type
+%same_x = OpFunctionParameter %float
+%same_entry = OpLabel
+OpReturnValue %same_x
+OpFunctionEnd
+%minus_one = OpFunction %float None %same_type
+%minus_one_x = OpFunctionParameter %float
+%minus_one_entry = OpLabel
+%minus_one_result = OpFSub %float %minus_one_x %f1
+OpReturnValue %minus_one_result
+OpFunctionEnd
+%write = OpFunction %void None %write_type
+%write_alpha = OpFunctionParameter %float
+%write_x = OpFunctionParameter %vec4
+%write_entry = OpLabel
+%write_variable = OpVariable %local Function
+OpStore %write_variable %write_x
+%write_loaded = OpLoad %vec4 %write_variable
+%write_all = OpCompositeInsert %vec4 %write_alpha %write_loaded 3
+OpStore %out %write_all
+OpReturn
+OpFunctionEnd
+)";
+    const auto calls = [&](const std::string& body) { return Assemble(Module(Color("%x = OpCompositeExtract %float %input 0\n%big = OpFOrdGreaterThan %bool %x %half\n%tone = OpExtInst %vec4 %glsl FAbs %color\n" + body), "", "%vec4", functions)); };
+    const std::string write = "%done = OpFunctionCall %void %write %x %last\n";
+    const Bytes clamped = calls("%last = OpExtInst %vec4 %glsl FClamp %tone %zero4 %one4\n" + write);
+    CheckSame(kUnclamp, clamped, calls("%last = OpCopyObject %vec4 %tone\n" + write), "a parameter that is a value");
+    const std::string scale = "%y = OpFAdd %float %x %x\n%last = OpFunctionCall %vec4 %scale %tone %x %y\n" + write;
+    // The product is in the function, and what it gets is calculated outside.
+    CheckSame(Rule("      match: {op: FMul, capture: product, operands: [{op: GLSL.FAbs, capture: a}, {op: FAdd, capture: b}]}\n      emit: [{op: FSub, operands: [{capture: a}, {capture: b}], replace_captured: product}]\n"), calls(scale),
+              calls("%y = OpFAdd %float %x %x\n%ys = OpCompositeConstruct %vec4 %y %y %y %y\n%xs = OpCompositeConstruct %vec4 %x %x %x %x\n%difference = OpFSub %vec4 %tone %ys\n%last = OpFAdd %vec4 %difference %xs\n" + write), "what a function gets, used in it");
+    const auto find = [&](const std::string& match, const std::string& body, uint32_t matches, const std::string& what) { Apply(Rule("      match: " + match + "\n"), calls(body), what, matches); };
+    const std::string pick = "%picked = OpFunctionCall %vec4 %pick %color %big\n%last = OpFSub %vec4 %picked %one4\n" + write;
+    find("{op: FSub, operands: [{op: GLSL.FAbs}]}", pick, 0, "one of two values that a function returns");
+    find("{op: FSub, operands: [{op: FMul}]}", pick, 0, "the other value that a function returns");
+    const std::string same = "%one = OpFunctionCall %float %same %f1\n%again = OpFunctionCall %float %same %x\n%two = OpFAdd %float %one %f1\n%three = OpFSub %float %again %x\n%four = OpFMul %float %two %three\n%last = OpCompositeConstruct %vec4 %four %four %four %four\n" + write;
+    find("{op: FAdd, operands: [{op: constant, capture: one}, {match_capture: one}]}", same, 1, "a constant that goes through a call");
+    find("{op: FSub, operands: [{op: constant, capture: one}, {match_capture: one}]}", "%zero = OpFunctionCall %float %minus_one %f1\n%last = OpCompositeConstruct %vec4 %zero %zero %zero %zero\n" + write, 1, "a constant that a function gets and has");
+    find("{op: FSub, operands: [{capture: x}, {match_capture: x}]}", same, 1, "a value that goes through a call");
+    find("{op: FSub, operands: [{constant: 1}]}", same, 0, "what another call gets");
+  }
+  const Bytes textures = module("calls_5");
+  CheckSame(Rule("      match: {op: ImageSampleImplicitLod, capture: light, operands: [{resource: {set: 0, binding: 14}}]}\n      emit: [{op: GLSL.NMax, operands: [{capture: light}, {constant: 0}], replace_captured: light}]\n"), textures, module("calls_5_expected"), "a texture that a function gets");
+
+  // The second output is Gamma(x), Gamma(y), Saturate(Gamma(z)) and Saturate(w).
+  const auto change = [&](const std::string& rule, const std::string& what, const auto& pixel) {
+    const RecipeReport report = Apply(Rule(rule), textures, what);
+    if (report.output_bytes.empty()) return;
+    CheckPixels(textures, report.output_bytes, what, [&](std::vector<double> old, const std::vector<double>& unclamped) {
+      pixel(std::span(old).subspan(4), std::span(unclamped).subspan(4));
+      return old;
+    });
+  };
+  const std::string clamped_power = "      match: {op: saturate, capture: clamped, operands: [{op: GLSL.Pow, capture: power, operands: [{op: GLSL.FAbs, capture: positive, operands: [{capture: x}]}]}]}\n";
+  change(clamped_power + "      emit: [{capture: power, replace_captured: clamped}]\n", "a clamp of one of the calls", [](auto old, auto unclamped) { old[2] = unclamped[2]; });
+  change(clamped_power + "      emit: [{op: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "what one of the calls returns", [](auto old, auto unclamped) { old[2] = std::min(unclamped[2] * 2.0, 1.0); });
+  change(clamped_power + "      emit: [{op: GLSL.FAbs, operands: [{capture: x}], replace_captured: clamped}]\n", "what one of the calls gets", [](auto old, auto unclamped) { old[2] = std::pow(unclamped[2], 1.0 / 2.2); });
+  change("      match: {op: GLSL.Pow, capture: power, operands: [{op: GLSL.FAbs, capture: positive}]}\n      emit: [{op: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "a function, for all of its calls", [](auto old, auto unclamped) {
+    old[0] *= 2.0;
+    old[1] *= 2.0;
+    old[2] = std::min(unclamped[2] * 2.0, 1.0);
+  });
+  CheckError(Rule(clamped_power + "      emit: [{constant: 1, type: F32, replace_captured: positive}]\n"), textures, "can't replace 'positive': it is calculated in a function that has other calls too");
+  CheckError(Rule(clamped_power + "      emit: [{capture: positive, replace_captured: clamped}]\n"), textures, "'positive' isn't calculated on every way");
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 void CheckErrors() {
@@ -1231,10 +1356,12 @@ int main(int argc, char** argv) {
   CheckResources(argv[1]);
   CheckAdditions(argv[1]);
   CheckReads();
+  CheckCalls(argv[1]);
   CheckErrors();
   const std::filesystem::path folder = argv[1];
   CheckBroken(kWhole, {kUnclamp, kScale});
   CheckBroken(ReadText(folder / "dxvk3_3.spvasm"), {kUnclamp, kScale});
+  CheckBroken(ReadText(folder / "calls_4.spvasm"), {kUnclamp, kScale});
   CheckBroken(ReadText(folder / "material.spvasm"), {ReadText(folder.parent_path().parent_path() / "recipes" / "spirv_material_hdr.recipe.yml")});
   if (argc > 2) CheckFolder(argv[2]);
   if (failures == 0) std::cout << "spirv_recipe_test passed\n";

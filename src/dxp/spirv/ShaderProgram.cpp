@@ -25,6 +25,8 @@ constexpr uint32_t kMaxBlocks = 0xFFFF;  // Per function.
 constexpr uint64_t kMaxBlocksVisited = 50'000'000;
 constexpr uint32_t kMaxHops = 4096;
 constexpr size_t kMaxDepth = 255;  // Of nested structures.
+constexpr size_t kMaxCalls = 32;   // Calls in calls. Vulkan has no recursion, a broken module can.
+constexpr size_t kMaxWays = 256;   // Ways to call a function.
 
 constexpr std::array<uint32_t, 4> kGlslName = {0x4C534C47, 0x6474732E, 0x3035342E, 0};  // "GLSL.std.450"
 
@@ -203,6 +205,15 @@ std::expected<void, std::string> ShaderProgram::Index() {
     return std::unexpected("the module has no memory model or no function");
   if (std::expected<void, std::string> indexed = IndexBlocks(); !indexed) return indexed;
   for (const Function& function : functions_) IndexDominators(function);
+  for (const Block& block : blocks_) {
+    if (block.order == kNone) continue;
+    if (instructions_[block.end].opcode == SpvOpReturnValue) functions_[block.function].returns.push_back(block.end);
+    for (const uint32_t call : block.calls) {
+      const auto called = function_of_.find(instructions_[call].operands[0]);
+      if (called == function_of_.end()) return std::unexpected("a call names something that isn't a function");
+      functions_[called->second].callers.push_back(call);
+    }
+  }
   IndexVariables();
   return {};
 }
@@ -210,6 +221,7 @@ std::expected<void, std::string> ShaderProgram::Index() {
 std::expected<void, std::string> ShaderProgram::IndexBlocks() {
   blocks_.clear();
   functions_.clear();
+  function_of_.clear();
   block_of_.assign(instructions_.size(), kNone);
   std::unordered_set<uint32_t> entry_points;
   bool in_function = false, in_block = false;
@@ -221,7 +233,13 @@ std::expected<void, std::string> ShaderProgram::IndexBlocks() {
       if (in_function) return std::unexpected("a function has no end");
       in_function = true;
       functions_.push_back({.first_block = static_cast<uint32_t>(blocks_.size()), .end_block = static_cast<uint32_t>(blocks_.size()), .entry_point = entry_points.contains(instruction.id)});
+      function_of_[instruction.id] = static_cast<uint32_t>(functions_.size() - 1);
       continue;
+    }
+    if (instruction.opcode == SpvOpFunctionParameter) {
+      if (!in_function || in_block) return std::unexpected("a parameter has no function");
+      functions_.back().parameters.push_back(instruction.id);
+      function_of_[instruction.id] = static_cast<uint32_t>(functions_.size() - 1);
     }
     if (instruction.opcode == SpvOpLabel) {
       if (!in_function || in_block) return std::unexpected("a block has no end or no function");
@@ -328,6 +346,15 @@ void ShaderProgram::IndexVariables() {
     }
     if (instruction.opcode == SpvOpVariable) {
       variables_[instruction.id] = {.storage = instruction.operands[0], .initialized = instruction.operands.size() > 1};
+      pointers_[instruction.id] = {.variable = instruction.id};
+      continue;
+    }
+    if (instruction.opcode == SpvOpFunctionParameter) {
+      const Instruction* type = FindType(instruction.type);
+      if (type == nullptr || type->opcode != SpvOpTypePointer) continue;
+      // Of what all functions can write there's more than the parameter to follow.
+      const uint32_t storage = type->operands[0];
+      variables_[instruction.id] = {.storage = storage, .parameter = true, .escaped = storage != SpvStorageClassFunction};
       pointers_[instruction.id] = {.variable = instruction.id};
       continue;
     }
@@ -529,7 +556,75 @@ std::optional<double> ShaderProgram::ConstantValue(const Component& component) c
   }
 }
 
-Component ShaderProgram::Trace(Component component) const {
+Component ShaderProgram::Trace(Component component, std::vector<Component>* passed) const {
+  component = TraceInFunction(std::move(component));
+  for (size_t step = 0; step < kMaxWays; ++step) {
+    Component next = component;
+    if (!FollowCall(next)) break;
+    if (passed != nullptr) passed->push_back(std::move(component));
+    component = TraceInFunction(std::move(next));
+  }
+  const uint32_t definition = FindDefinition(component.id);
+  if (definition < first_function_) component.calls.clear();  // A constant is the same in all of them.
+  return component;
+}
+
+const ShaderProgram::Function* ShaderProgram::FindFunction(uint32_t id) const {
+  const auto it = function_of_.find(id);
+  return it != function_of_.end() ? &functions_[it->second] : nullptr;
+}
+
+uint32_t ShaderProgram::TakeArgument(uint32_t parameter, std::vector<uint32_t>& calls) const {
+  const uint32_t call = calls.empty() ? kNone : FindDefinition(calls.back());
+  if (call == kNone || instructions_[call].opcode != SpvOpFunctionCall) return 0;
+  const auto operands = instructions_[call].operands;
+  const Function* function = FindFunction(parameter);
+  if (function == nullptr || function != FindFunction(operands[0])) return 0;
+  const size_t index = std::ranges::find(function->parameters, parameter) - function->parameters.begin();
+  if (index + 1 >= operands.size()) return 0;
+  calls.pop_back();
+  return operands[index + 1];
+}
+
+bool ShaderProgram::FollowCall(Component& component) const {
+  const uint32_t definition = FindDefinition(component.id);
+  if (definition == kNone) return false;
+  const Instruction& instruction = instructions_[definition];
+  if (instruction.opcode == SpvOpFunctionCall) {
+    const Function* function = FindFunction(instruction.operands[0]);
+    if (function == nullptr || function->returns.size() != 1 || component.calls.size() >= kMaxCalls) return false;
+    component.calls.push_back(component.id);
+    component.id = instructions_[function->returns[0]].operands[0];
+    return true;
+  }
+  if (instruction.opcode == SpvOpFunctionParameter) {
+    const uint32_t argument = TakeArgument(component.id, component.calls);
+    if (argument != 0) component.id = argument;
+    return argument != 0;
+  }
+  if (instruction.opcode != SpvOpLoad) return false;
+  // Through a pointer, that the caller may have as a parameter too.
+  Reaching reaching = FindReachingStores(definition, component.path);
+  const auto pointer = pointers_.find(instruction.operands[0]);
+  if (pointer == pointers_.end()) return false;
+  Place place = pointer->second;
+  std::vector<uint32_t> wanted = Join(place.path, component.path);
+  std::vector<uint32_t> calls = component.calls;
+  while (reaching.from_caller && !reaching.unknown && reaching.values.empty()) {
+    const uint32_t call = calls.empty() ? kNone : FindDefinition(calls.back());
+    const auto argument = pointers_.find(TakeArgument(place.variable, calls));
+    if (argument == pointers_.end() || !argument->second.exact) return false;
+    place = argument->second;
+    wanted = Join(place.path, wanted);
+    reaching = FindReachingStores(call, place.variable, wanted);
+  }
+  if (reaching.unknown || reaching.undefined || reaching.from_caller || reaching.values.size() != 1) return false;
+  component = std::move(reaching.values[0]);
+  component.calls = std::move(calls);
+  return true;
+}
+
+Component ShaderProgram::TraceInFunction(Component component) const {
   // A valid module has no circle without a phi, a broken one can.
   for (uint32_t hop = 0; hop < kMaxHops && component.path.size() <= kMaxDepth; ++hop) {
     const uint32_t definition = FindDefinition(component.id);
@@ -552,18 +647,24 @@ Component ShaderProgram::Trace(Component component) const {
           index -= count;
         }
         if (operand == instruction.operands.size()) return component;
-        component = count > 1 ? Component{instruction.operands[operand], {index}} : Component{instruction.operands[operand], RestOf(path, 1)};
+        component.id = instruction.operands[operand];
+        component.path = count > 1 ? std::vector{index} : RestOf(path, 1);
         continue;
       }
-      case SpvOpCompositeExtract: component = {instruction.operands[0], Join(instruction.operands.subspan(1), path)}; continue;
-      case SpvOpCompositeInsert:  {
+      case SpvOpCompositeExtract:
+        component.path = Join(instruction.operands.subspan(1), path);
+        component.id = instruction.operands[0];
+        continue;
+      case SpvOpCompositeInsert: {
         const std::span<const uint32_t> place = instruction.operands.subspan(2);
-        if (StartsWith(path, place))
-          component = {instruction.operands[0], RestOf(path, place.size())};
-        else if (StartsWith(place, path))
+        if (StartsWith(path, place)) {
+          component.path = RestOf(path, place.size());
+          component.id = instruction.operands[0];
+        } else if (StartsWith(place, path)) {
           return component;
-        else
+        } else {
           component.id = instruction.operands[1];
+        }
         continue;
       }
       case SpvOpVectorShuffle: {
@@ -571,13 +672,16 @@ Component ShaderProgram::Trace(Component component) const {
         const std::optional<Shape> first = ShapeOf(TypeOf(instruction.operands[0]));
         const uint32_t picked = instruction.operands[2 + path[0]];
         if (!first || picked == kNone) return component;
-        component = picked < first->count ? Component{instruction.operands[0], {picked}} : Component{instruction.operands[1], {picked - first->count}};
+        const bool in_first = picked < first->count;
+        component.id = instruction.operands[in_first ? 0 : 1];
+        component.path = {in_first ? picked : picked - first->count};
         continue;
       }
       case SpvOpLoad: {
         Reaching reaching = FindReachingStores(definition, path);
-        if (reaching.unknown || reaching.undefined || reaching.values.size() != 1) return component;
-        component = std::move(reaching.values[0]);
+        if (reaching.unknown || reaching.undefined || reaching.from_caller || reaching.values.size() != 1) return component;
+        component.id = reaching.values[0].id;
+        component.path = std::move(reaching.values[0].path);
         continue;
       }
       default: return component;
@@ -586,16 +690,19 @@ Component ShaderProgram::Trace(Component component) const {
   return component;
 }
 
-// Backwards from the load to the stores that are the last ones on some way to it.
 ShaderProgram::Reaching ShaderProgram::FindReachingStores(uint32_t load, std::span<const uint32_t> path) const {
-  Reaching reaching;
   const auto pointer = pointers_.find(instructions_[load].operands[0]);
-  if (pointer == pointers_.end() || !pointer->second.exact || block_of_[load] == kNone || !IsReachable(load))
-    return {.unknown = true};
-  const Variable& variable = variables_.at(pointer->second.variable);
+  if (pointer == pointers_.end() || !pointer->second.exact) return {.unknown = true};
+  return FindReachingStores(load, pointer->second.variable, Join(pointer->second.path, path));
+}
+
+// Backwards from the load to the stores that are the last ones on some way to it.
+ShaderProgram::Reaching ShaderProgram::FindReachingStores(uint32_t load, uint32_t variable_id, std::span<const uint32_t> wanted) const {
+  Reaching reaching;
+  if (!IsReachable(load)) return {.unknown = true};
+  const Variable& variable = variables_.at(variable_id);
   if (variable.escaped || (variable.storage != SpvStorageClassFunction && variable.storage != SpvStorageClassPrivate && variable.storage != SpvStorageClassOutput))
     return {.unknown = true};
-  const std::vector<uint32_t> wanted = Join(pointer->second.path, path);
   const uint32_t function = blocks_[block_of_[load]].function;
   // A call can't write a variable of the function that wasn't passed to it, nor one that only this function writes.
   const bool in_calls = variable.storage != SpvStorageClassFunction && variable.writer != function && variable.writer != kNone;
@@ -637,7 +744,8 @@ ShaderProgram::Reaching ShaderProgram::FindReachingStores(uint32_t load, std::sp
     if (block == functions_[function].first_block) {
       // Nothing wrote it yet, unless another function did.
       const bool first = variable.storage == SpvStorageClassFunction || functions_[function].entry_point;
-      reaching.undefined |= first && !variable.initialized;
+      reaching.from_caller |= variable.parameter;
+      reaching.undefined |= first && !variable.initialized && !variable.parameter;
       reaching.unknown |= !first || variable.initialized;
     }
     for (const uint32_t predecessor : blocks_[block].predecessors) {
@@ -664,15 +772,37 @@ std::optional<Merge> ShaderProgram::FindMerge(const Component& component) const 
     for (size_t i = 0; i + 1 < instruction.operands.size(); i += 2) {
       const uint32_t label = FindDefinition(instruction.operands[i + 1]);
       if (label == kNone || instructions_[label].opcode != SpvOpLabel) return std::nullopt;
-      merge.sources.push_back({instruction.operands[i], component.path});
+      merge.sources.push_back({instruction.operands[i], component.path, component.calls});
       merge.instructions.push_back(label);
     }
     return merge;
   }
-  if (instruction.opcode != SpvOpLoad) return std::nullopt;
-  Reaching reaching = FindReachingStores(definition, component.path);
-  if (reaching.unknown || reaching.values.empty()) return std::nullopt;
-  return Merge{.sources = std::move(reaching.values), .instructions = std::move(reaching.stores), .from_variable = true};
+  if (instruction.opcode == SpvOpFunctionCall) {
+    const Function* function = FindFunction(instruction.operands[0]);
+    if (function == nullptr || function->returns.empty() || component.calls.size() >= kMaxCalls) return std::nullopt;
+    merge.kind = Merge::Kind::Return;
+    merge.instructions = function->returns;
+    for (const uint32_t end : function->returns) {
+      merge.sources.push_back({instructions_[end].operands[0], component.path, component.calls});
+      merge.sources.back().calls.push_back(component.id);
+    }
+    return merge;
+  }
+  if (instruction.opcode == SpvOpLoad) {
+    Reaching reaching = FindReachingStores(definition, component.path);
+    if (reaching.unknown) return std::nullopt;
+    if (!reaching.from_caller) {
+      if (reaching.values.empty()) return std::nullopt;
+      for (Component& value : reaching.values) value.calls = component.calls;
+      return Merge{.kind = Merge::Kind::Variable, .sources = std::move(reaching.values), .instructions = std::move(reaching.stores)};
+    }
+  } else if (instruction.opcode != SpvOpFunctionParameter) {
+    return std::nullopt;
+  }
+  Component passed = component;
+  if (!FollowCall(passed)) return std::nullopt;
+  const uint32_t call = FindDefinition(component.calls[passed.calls.size()]);
+  return Merge{.kind = Merge::Kind::Parameter, .sources = {std::move(passed)}, .instructions = {call}};
 }
 
 const Instruction* ShaderProgram::FindDescriptorType(const Instruction& variable) const {
@@ -700,19 +830,24 @@ bool ShaderProgram::IsPixelShader() const {
 
 std::optional<ResourceRead> ShaderProgram::FindResource(const Component& component) const {
   const Instruction* instruction = nullptr;
-  uint32_t id = component.id;
+  Component value = component;
   for (uint32_t hop = 0; hop < kMaxHops; ++hop) {
-    const uint32_t definition = FindDefinition(id);
+    const uint32_t definition = FindDefinition(value.id);
     if (definition == kNone) return std::nullopt;
     instruction = &instructions_[definition];
     if (instruction->opcode == SpvOpLoad) break;
     if (instruction->opcode != SpvOpSampledImage && instruction->opcode != SpvOpImage) return std::nullopt;
-    id = Trace({instruction->operands[0]}).id;
+    value = Trace({instruction->operands[0], {}, std::move(value.calls)});
   }
   if (instruction->opcode != SpvOpLoad) return std::nullopt;
   const auto pointer = pointers_.find(instruction->operands[0]);
   if (pointer == pointers_.end()) return std::nullopt;
-  const Place& place = pointer->second;
+  Place place = pointer->second;
+  while (variables_.at(place.variable).parameter) {
+    const auto argument = pointers_.find(TakeArgument(place.variable, value.calls));
+    if (argument == pointers_.end()) return std::nullopt;
+    place = {.variable = argument->second.variable, .path = Join(argument->second.path, place.path), .exact = place.exact && argument->second.exact};
+  }
   const auto set = FindDecoration(place.variable, SpvDecorationDescriptorSet);
   const auto binding = FindDecoration(place.variable, SpvDecorationBinding);
   if (!set || !binding) return std::nullopt;
@@ -795,9 +930,9 @@ bool ShaderProgram::IsReachable(uint32_t instruction) const {
 bool ShaderProgram::IsAvailable(uint32_t id, uint32_t instruction) const {
   const uint32_t definition = FindDefinition(id);
   if (definition == kNone) return false;
-  if (block_of_[definition] == kNone)
-    return definition < first_function_;  // Not the parameters of functions, which are followed no further.
   uint32_t block = block_of_[instruction];
+  if (instructions_[definition].opcode == SpvOpFunctionParameter) return block != kNone && function_of_.at(id) == blocks_[block].function;
+  if (block_of_[definition] == kNone) return definition < first_function_;
   if (block_of_[definition] == block) return definition < instruction;
   if (block == kNone || blocks_[block].order == kNone || !IsReachable(definition) || blocks_[block].function != blocks_[block_of_[definition]].function)
     return false;
@@ -813,6 +948,41 @@ uint32_t ShaderProgram::BlockEnd(uint32_t instruction) const {
 
 uint32_t ShaderProgram::VariablesBegin(uint32_t instruction) const {
   return blocks_[functions_[blocks_[block_of_[instruction]].function].first_block].begin + 1;
+}
+
+uint32_t ShaderProgram::PlaceAfter(uint32_t instruction) const {
+  uint32_t place = instruction + 1;
+  bool top = instructions_[instruction].opcode == SpvOpPhi;
+  if (instructions_[instruction].opcode == SpvOpFunctionParameter) {
+    place = blocks_[functions_[function_of_.at(instructions_[instruction].id)].first_block].begin + 1;
+    top = true;
+  }
+  const auto is_top = [](uint32_t opcode) { return opcode == SpvOpPhi || opcode == SpvOpVariable || opcode == SpvOpLine || opcode == SpvOpNoLine; };
+  while (top && is_top(instructions_[place].opcode)) ++place;
+  return place;
+}
+
+std::vector<std::vector<uint32_t>> ShaderProgram::CallsTo(uint32_t instruction) const {
+  struct Way {
+    uint32_t function = 0;
+    std::vector<uint32_t> calls;  ///< The last one first.
+  };
+  std::vector<std::vector<uint32_t>> found;
+  if (block_of_[instruction] == kNone) return found;
+  std::vector<Way> waiting = {{.function = blocks_[block_of_[instruction]].function}};
+  for (size_t steps = 0; !waiting.empty(); ++steps) {
+    const Way way = std::move(waiting.back());
+    waiting.pop_back();
+    const Function& function = functions_[way.function];
+    if (function.entry_point) found.emplace_back(way.calls.rbegin(), way.calls.rend());
+    if (steps == kMaxWays * kMaxCalls || found.size() > kMaxWays || way.calls.size() == kMaxCalls || waiting.size() + function.callers.size() > kMaxWays * kMaxCalls) return {};
+    for (const uint32_t call : function.callers) {
+      waiting.push_back({.function = blocks_[block_of_[call]].function, .calls = way.calls});
+      waiting.back().calls.push_back(instructions_[call].id);
+    }
+  }
+  std::ranges::sort(found);
+  return found;
 }
 
 uint32_t ShaderProgram::Declare(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
@@ -875,6 +1045,13 @@ uint32_t ShaderProgram::AddGlobal(uint32_t opcode, uint32_t type, std::vector<ui
   const uint32_t id = NewId();
   InsertAs(id, first_function_, opcode, type, std::move(operands));
   return id;
+}
+
+uint32_t ShaderProgram::AddPrivateVariable(uint32_t type) {
+  const uint32_t variable = AddGlobal(SpvOpVariable, AddType(SpvOpTypePointer, {SpvStorageClassPrivate, type}), {SpvStorageClassPrivate});
+  // From SPIR-V 1.4 on an entry point lists all of its variables.
+  if (MajorVersion() > 1 || MinorVersion() >= 4) AddToInterface(variable);
+  return variable;
 }
 
 void ShaderProgram::AddName(uint32_t id, std::string_view name, uint32_t member) {

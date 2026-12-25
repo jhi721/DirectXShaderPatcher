@@ -154,11 +154,12 @@ class Matcher {
   explicit Matcher(const MatchContext& ctx) : ctx_(ctx) {}
 
   /// @brief Matches an instruction. Every component of its result has to match, on its own way through the module.
-  bool MatchRoot(const Node& root, uint32_t instruction, MatchResult& result) {
+  bool MatchRoot(const Node& root, uint32_t instruction, const std::vector<uint32_t>& calls, MatchResult& result) {
     const uint32_t id = ctx_.program.Instructions()[instruction].id;
-    const std::vector<Component> value = id != 0 ? ctx_.program.ComponentsOf(id) : std::vector<Component>{{}};
+    std::vector<Component> value = id != 0 ? ComponentsOf(id, calls) : std::vector<Component>{{.calls = calls}};
     result.root = instruction;
-    goals_ = 0;
+    result.calls = calls;
+    result.captures.clear();
     result.lanes.clear();
     for (uint32_t i = 0; i < value.size(); ++i) {
       if (ctx_.output == nullptr || ctx_.output->values.contains(value[i])) result.lanes.push_back(i);
@@ -173,6 +174,7 @@ class Matcher {
     return !lanes.empty() && Combine(lanes, result.captures);
   }
 
+  void StartBudget() { goals_ = 0; }
   [[nodiscard]] bool IsOverBudget() const { return goals_ > kMaxGoals; }
 
  private:
@@ -197,7 +199,7 @@ class Matcher {
         if (!MatchVector(goal, captures)) return false;
         continue;
       }
-      if (goal.instruction == kNone) goal.value[0] = ctx_.program.Trace(std::move(goal.value[0]));
+      if (goal.instruction == kNone) goal.value[0] = Trace(std::move(goal.value[0]));
       const Component& value = goal.value[0];
       if (!node.match_capture.empty() && !IsCaptured(node.match_capture, goal, captures)) return false;
       if (node.any_constant && !ctx_.program.ConstantValue(value)) return false;
@@ -237,6 +239,23 @@ class Matcher {
     return true;
   }
 
+  [[nodiscard]] std::vector<Component> ComponentsOf(uint32_t id, const std::vector<uint32_t>& calls) const {
+    std::vector<Component> components = ctx_.program.ComponentsOf(id);
+    for (Component& component : components) component.calls = calls;
+    return components;
+  }
+
+  Component Trace(Component component) {
+    std::vector<Component> passed;
+    component = ctx_.program.Trace(std::move(component), &passed);
+    if (passed.empty()) return component;
+    std::vector<Component>& aliases = ctx_.aliases[component];
+    for (Component& alias : passed) {
+      if (!std::ranges::contains(aliases, alias)) aliases.push_back(std::move(alias));
+    }
+    return component;
+  }
+
   /// @brief In reverse, so the first is solved first: a `match_capture` can name what an earlier operand captures.
   std::vector<Goal> MakeOperandGoals(const Node& node, const Goal& goal, const Instruction& instruction, const InstructionInfo& info, bool swapped) const {
     const std::vector<uint32_t>& path = goal.value[0].path;
@@ -247,8 +266,9 @@ class Matcher {
       Goal operand{.node = &node.operands[i], .value = {}, .lane = goal.lane, .width = goal.width};
       if (info.Is(InstructionInfo::kEach)) {
         operand.value = {ctx_.program.ComponentOf(id, index)};
+        operand.value[0].calls = goal.value[0].calls;
       } else {
-        operand.value = ctx_.program.ComponentsOf(id);
+        operand.value = ComponentsOf(id, goal.value[0].calls);
         if (operand.value.size() > 1) operand.lane = 0;
       }
       goals.push_back(std::move(operand));
@@ -319,6 +339,48 @@ void CollectOpcodes(const Node& node, std::vector<uint32_t>& opcodes) {
   for (const Node& alternative : node.alternatives) opcodes.insert(opcodes.end(), alternative.opcodes.begin(), alternative.opcodes.end());
 }
 
+/// @brief The calls to look at an instruction in.
+class Ways {
+ public:
+  explicit Ways(const MatchContext& ctx) : program_(ctx.program), output_(ctx.output) {
+    if (output_ == nullptr) return;
+    for (const auto& [value, merge] : output_->values) {
+      auto& ways = by_value_[value.id];
+      if (!std::ranges::contains(ways, value.calls)) ways.push_back(value.calls);
+    }
+  }
+
+  /// @brief `matches` gets each of them. A match in any call is one, else each call has its own.
+  template <typename Matches>
+  void ForEach(uint32_t instruction, const Matches& matches) {
+    if (output_ != nullptr) {
+      for (const auto& calls : by_value_[program_.Instructions()[instruction].id]) matches(calls);
+      return;
+    }
+    while (instruction > function_end_ || instruction < function_begin_) NextFunction(instruction);
+    if (ways_.size() == 1) {
+      matches(ways_[0]);
+    } else if (!matches({})) {
+      for (const auto& calls : ways_) matches(calls);
+    }
+  }
+
+ private:
+  void NextFunction(uint32_t instruction) {
+    const auto instructions = program_.Instructions();
+    function_begin_ = function_end_ = instruction;
+    while (instructions[function_end_].opcode != SpvOpFunctionEnd) ++function_end_;
+    ways_ = program_.CallsTo(instruction);
+  }
+
+  const ShaderProgram& program_;
+  const OutputFlow* output_;
+  std::unordered_map<uint32_t, std::vector<std::vector<uint32_t>>> by_value_;
+  uint32_t function_begin_ = 0;
+  uint32_t function_end_ = 0;
+  std::vector<std::vector<uint32_t>> ways_;
+};
+
 }  // namespace
 
 std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPattern& pattern, const MatchContext& ctx) {
@@ -328,11 +390,17 @@ std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPatt
   CollectOpcodes(*root, opcodes);
   std::vector<MatchResult> matches;
   Matcher matcher(ctx);
+  Ways ways(ctx);
   const auto instructions = ctx.program.Instructions();
   for (uint32_t i = 0; i < instructions.size(); ++i) {
     if (!std::ranges::contains(opcodes, instructions[i].opcode) || !ctx.program.IsReachable(i)) continue;
-    MatchResult match;
-    if (matcher.MatchRoot(*root, i, match)) matches.push_back(std::move(match));
+    matcher.StartBudget();
+    ways.ForEach(i, [&](const std::vector<uint32_t>& calls) {
+      MatchResult match;
+      if (matcher.IsOverBudget() || !matcher.MatchRoot(*root, i, calls, match)) return false;
+      matches.push_back(std::move(match));
+      return true;
+    });
     if (matcher.IsOverBudget()) return std::unexpected("the pattern has too many ways to match this module");
   }
   return matches;

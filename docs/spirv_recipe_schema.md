@@ -90,8 +90,19 @@ copies, vectors that are taken apart and put together, and local variables with
 one possible value. Such instructions can't be matched themselves. All components
 of a matched instruction have to match.
 
-Function calls aren't followed yet, so a value that a function returns or gets
-as a parameter matches only a pattern without `op`.
+Function calls are followed too, as glslang and DXVK 2 leave them in: from a call to
+what the function returns, and from a parameter to what the call passes, also
+through a pointer. What a function writes to a parameter or to a variable of the
+module isn't, and neither are different values from several `return`s, except on
+the way to an output (`feeds`).
+
+- A rule that matches in any call of a function counts once, and changes the function.
+- One that needs what a certain call passes matches for this call only. The new value
+  is then calculated after the call and used instead of its result, so the function
+  stays as it is for the others. When the rule needs a value that only the function
+  has, that's an error.
+- With `feeds` such a value may be in the function: it gets to the output next to the
+  function's own result.
 
 `resource: {set: 0, binding: 14}` fits a texture, a sampler, or a value of a buffer.
 For a value of a buffer `offset` says where it is, in bytes: a number, or a list with

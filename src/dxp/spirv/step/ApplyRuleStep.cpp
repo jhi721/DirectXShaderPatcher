@@ -9,6 +9,7 @@
 #include <format>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -59,28 +60,17 @@ uint64_t BitsOf(dxp::ComponentType type, double value) {
   }
 }
 
-/// @brief The first place where the result of an instruction can be used.
-uint32_t PlaceAfter(const ShaderProgram& program, uint32_t instruction) {
-  const auto instructions = program.Instructions();
-  const bool phi = instructions[instruction].opcode == SpvOpPhi;
-  const auto is_top = [](uint32_t opcode) { return opcode == SpvOpPhi || opcode == SpvOpLine || opcode == SpvOpNoLine; };
-  do {
-    ++instruction;
-  } while (phi && is_top(instructions[instruction].opcode));
-  return instruction;
-}
-
 /// @brief One match's part of a rewrite.
 class Rewrite {
  public:
-  Rewrite(ExecutionContext& ctx, const Rule& rule, const MatchResult& match, uint32_t owner)
-      : ctx_(ctx), program_(ctx.program), rule_(rule), match_(match), owner_(owner) {}
+  /// @brief `flow`: for a rule with `feeds`.
+  Rewrite(ExecutionContext& ctx, const Rule& rule, const MatchResult& match, const OutputFlow& flow, uint32_t owner)
+      : ctx_(ctx), program_(ctx.program), rule_(rule), match_(match), flow_(flow), owner_(owner) {}
 
   /// @brief `redirected` gets what an output has to get instead, for a rule with `feeds`.
   std::expected<void, std::string> Apply(std::map<Component, Component>& redirected) {
-    const auto place = FindPlace();
-    if (!place) return std::unexpected(place.error());
-    const EmitContext emit{.execution = ctx_, .program = program_, .before = *place, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }};
+    if (auto found = FindPlace(); !found) return found;
+    const EmitContext emit{.execution = ctx_, .program = program_, .before = place_.before, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }};
     for (const EmitPattern& pattern : rule_.emit) {
       auto value = Emit(pattern, emit);
       if (!value) return std::unexpected(std::move(value.error()));
@@ -93,6 +83,12 @@ class Rewrite {
   }
 
  private:
+  /// @brief Where to insert, in one of the calls that the match goes through.
+  struct Place {
+    std::vector<uint32_t> calls;
+    uint32_t before = 0;
+  };
+
   [[nodiscard]] const std::vector<Component>& Captured(const std::string& name) const {
     const auto local = match_.captures.find(name);
     return local != match_.captures.end() ? local->second : ctx_.captures.at(name).components;
@@ -105,7 +101,8 @@ class Rewrite {
       if (captured == ctx_.captures.end()) return std::unexpected(std::format("'{}' wasn't captured, its rule didn't match", name));
       if (captured->second.ambiguous) return std::unexpected(std::format("'{}' was captured several times, by a rule that matched them all", name));
     }
-    EmittedValue value{.components = Captured(name)};
+    EmittedValue value;
+    for (const Component& component : Captured(name)) value.components.push_back(*FindAt(component, place_));
     value.scalar = ScalarOf(value.components[0]);
     if (program_.ScalarType(value.scalar) == ComponentType::Invalid) return std::unexpected(std::format("'{}' isn't a number", name));
     if (std::ranges::any_of(value.components, [&](const Component& component) { return ScalarOf(component) != value.scalar; })) {
@@ -116,41 +113,125 @@ class Rewrite {
 
   [[nodiscard]] uint32_t ScalarOf(const Component& component) const { return program_.TypeAt(program_.TypeOf(component.id), component.path); }
 
-  /// @brief The id a capture is all of.
-  [[nodiscard]] std::expected<uint32_t, std::string> FindReplaced(const std::string& name) const {
+  /// @brief A component as it is known at a place: in another function than its own it can be a parameter, or what a call
+  /// returns.
+  [[nodiscard]] std::optional<Component> FindAt(const Component& component, const Place& place) const {
+    const auto is_known = [&](const Component& value) {
+      const uint32_t definition = program_.FindDefinition(value.id);
+      const bool constant = definition != kNone && definition < program_.FirstFunction();
+      return constant || (value.calls == place.calls && program_.IsAvailable(value.id, place.before));
+    };
+    if (is_known(component)) return component;
+    if (const auto aliases = ctx_.aliases.find(component); aliases != ctx_.aliases.end()) {
+      const auto alias = std::ranges::find_if(aliases->second, is_known);
+      if (alias != aliases->second.end()) return *alias;
+    }
+    if (component.calls.size() <= place.calls.size()) return std::nullopt;
+    for (Component& returned : program_.ComponentsOf(component.calls[place.calls.size()])) {
+      returned.calls = place.calls;
+      if (is_known(returned) && program_.Trace(returned) == component) return returned;
+    }
+    return std::nullopt;
+  }
+
+  /// @brief The id a capture is all of, in a function that these calls lead to: its own, or one that gets it from a call.
+  [[nodiscard]] std::expected<uint32_t, std::string> FindReplaced(const std::string& name, const std::vector<uint32_t>& calls) const {
     const std::vector<Component>& components = Captured(name);
-    const uint32_t id = components[0].id;
-    if (components != program_.ComponentsOf(id)) return std::unexpected(std::format("can't replace '{}': it is made of parts of other values", name));
+    const std::vector<uint32_t>& own = components[0].calls;
+    const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't replace '{}': {}", name, reason)); };
+    if (own.size() < calls.size() || !std::ranges::equal(std::span(own).first(calls.size()), calls)) return fail("it is calculated in another function");
+    const uint32_t id = own.size() == calls.size() ? components[0].id : own[calls.size()];
+    std::vector<Component> whole = program_.ComponentsOf(id);
+    for (Component& component : whole) {
+      component.calls = calls;
+      if (own.size() != calls.size()) component = program_.Trace(std::move(component));
+    }
+    if (components != whole) return fail(own.size() == calls.size() ? "it is made of parts of other values" : "it is calculated in a function that has other calls too");
     const uint32_t definition = program_.FindDefinition(id);
-    if (definition == kNone || !program_.IsReachable(definition)) return std::unexpected(std::format("can't replace '{}': it isn't calculated in the shader", name));
+    if (definition == kNone || !program_.IsReachable(definition)) return fail("it isn't calculated in the shader");
     return id;
   }
 
-  /// @brief After the first replaced value where all captures are known, else after the matched instruction.
-  std::expected<uint32_t, std::string> FindPlace() const {
-    std::vector<uint32_t> places;
-    std::vector<std::string> names;
-    for (const EmitPattern& pattern : rule_.emit) {
-      CollectCaptures(pattern, names);
-      if (pattern.replace_captured.empty() || rule_.match.feeds) continue;
-      const auto id = FindReplaced(pattern.replace_captured);
-      if (!id) return std::unexpected(id.error());
-      places.push_back(PlaceAfter(program_, program_.FindDefinition(*id)));
-    }
-    std::ranges::sort(places);
-    places.push_back(PlaceAfter(program_, match_.root));
-    std::string missing;
-    for (const uint32_t place : places) {
-      missing.clear();
-      for (const std::string& name : names) {
-        if (!match_.captures.contains(name) && !ctx_.captures.contains(name)) continue;  // Emitted, or an error of FindValue.
-        if (std::ranges::all_of(Captured(name), [&](const Component& component) { return program_.IsAvailable(component.id, place); })) continue;
-        missing = name;
+  /// @brief What gets to the output of the matched values, at a place in calls that they return from. Empty when one doesn't.
+  [[nodiscard]] std::vector<Component> FindFeeding(const std::vector<Component>& components, const std::vector<uint32_t>& calls) const {
+    if (components[0].calls == calls) return components;
+    std::vector<Component> feeding;
+    const uint32_t call = components[0].calls[calls.size()];
+    for (const Component& component : components) {
+      for (auto it = flow_.values.lower_bound({.id = call}); it != flow_.values.end() && it->first.id == call; ++it) {
+        if (it->first.calls != calls || program_.Trace(it->first) != component) continue;
+        feeding.push_back(it->first);
         break;
       }
-      if (missing.empty()) return place;
     }
-    return std::unexpected(std::format("'{}' isn't calculated on every way to the matched instruction", missing));
+    return feeding.size() == components.size() ? feeding : std::vector<Component>{};
+  }
+
+  /// @brief The places that a rewrite can have, the best one first.
+  std::expected<std::vector<Place>, std::string> FindPlaces() const {
+    std::vector<Place> places;
+    const auto add_calls = [&](const std::vector<uint32_t>& calls, size_t count) {
+      const std::vector<uint32_t> outer(calls.begin(), calls.begin() + static_cast<std::ptrdiff_t>(count));
+      places.push_back({.calls = outer, .before = program_.PlaceAfter(program_.FindDefinition(calls[count]))});
+    };
+    if (rule_.match.feeds) {
+      // As far out as possible: a function that is called there doesn't have to change then.
+      for (size_t i = 0; i < match_.calls.size(); ++i) add_calls(match_.calls, i);
+      places.push_back({.calls = match_.calls, .before = program_.PlaceAfter(match_.root)});
+      return places;
+    }
+    // Inside of a function only when that's right for all of its calls, else after the call.
+    const auto is_shared = [&](const std::vector<uint32_t>& calls, uint32_t instruction) { return !calls.empty() && program_.CallsTo(instruction).size() != 1; };
+    std::vector<const std::vector<uint32_t>*> ways;
+    for (const EmitPattern& pattern : rule_.emit) {
+      if (pattern.replace_captured.empty()) continue;
+      const Component& replaced = Captured(pattern.replace_captured)[0];
+      const auto id = FindReplaced(pattern.replace_captured, replaced.calls);
+      if (!id && replaced.calls.empty()) return std::unexpected(id.error());
+      ways.push_back(&replaced.calls);
+      if (!id || is_shared(replaced.calls, program_.FindDefinition(*id))) continue;
+      places.push_back({.calls = replaced.calls, .before = program_.PlaceAfter(program_.FindDefinition(*id))});
+    }
+    std::ranges::sort(places, {}, &Place::before);
+    if (!is_shared(match_.calls, match_.root)) places.push_back({.calls = match_.calls, .before = program_.PlaceAfter(match_.root)});
+    ways.push_back(&match_.calls);
+    for (const auto* calls : ways) {
+      for (size_t i = calls->size(); i-- > 0;) add_calls(*calls, i);
+    }
+    return places;
+  }
+
+  /// @brief Takes the first place that has everything that is captured.
+  std::expected<void, std::string> FindPlace() {
+    std::vector<std::string> names;
+    for (const EmitPattern& pattern : rule_.emit) CollectCaptures(pattern, names);
+    std::erase_if(names, [&](const std::string& name) { return !match_.captures.contains(name) && !ctx_.captures.contains(name); });  // Emitted, or an error of FindValue.
+    const auto places = FindPlaces();
+    if (!places) return std::unexpected(places.error());
+    std::string error;
+    for (const Place& place : *places) {
+      std::string reason;
+      for (const EmitPattern& pattern : rule_.emit) {
+        if (pattern.replace_captured.empty() || !reason.empty()) continue;
+        if (rule_.match.feeds) {
+          if (FindFeeding(Captured(pattern.replace_captured), place.calls).empty()) reason = std::format("can't replace '{}': the output only gets a part of it", pattern.replace_captured);
+        } else if (const auto id = FindReplaced(pattern.replace_captured, place.calls); !id) {
+          reason = id.error();
+        }
+      }
+      for (const std::string& name : names) {
+        if (!reason.empty()) break;
+        if (!std::ranges::all_of(Captured(name), [&](const Component& component) { return FindAt(component, place).has_value(); })) {
+          reason = std::format("'{}' isn't calculated on every way to the matched instruction", name);
+        }
+      }
+      if (reason.empty()) {
+        place_ = place;
+        return {};
+      }
+      error = std::move(reason);
+    }
+    return std::unexpected(std::move(error));
   }
 
   std::expected<void, std::string> Replace(const std::string& name, const EmittedValue& value, const EmitContext& emit,
@@ -161,11 +242,12 @@ class Rewrite {
     }
     if (ScalarOf(old[0]) != value.scalar) return std::unexpected(std::format("can't replace '{}': the new value has another type", name));
     if (rule_.match.feeds) {
-      for (size_t i = 0; i < old.size(); ++i) redirected.emplace(old[i], value.components[value.components.size() == 1 ? 0 : i]);
+      const std::vector<Component> feeding = FindFeeding(old, place_.calls);
+      for (size_t i = 0; i < feeding.size(); ++i) redirected.emplace(feeding[i], value.components[value.components.size() == 1 ? 0 : i]);
       return {};
     }
     const uint32_t with = ComposeValue(value, static_cast<uint32_t>(old.size()), emit);
-    if (auto replaced = program_.Replace(old[0].id, with, emit.before, owner_); !replaced) {
+    if (auto replaced = program_.Replace(*FindReplaced(name, place_.calls), with, emit.before, owner_); !replaced) {
       return std::unexpected(std::format("can't replace '{}': {}", name, replaced.error()));
     }
     return {};
@@ -175,7 +257,9 @@ class Rewrite {
   ShaderProgram& program_;
   const Rule& rule_;
   const MatchResult& match_;
+  const OutputFlow& flow_;
   uint32_t owner_;
+  Place place_;
   std::map<std::string, EmittedValue> emitted_;
 };
 
@@ -225,7 +309,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
     if (!found) return fail(found.error());
     flow = std::move(*found);
   }
-  auto matches = FindMatches(step.rule.match, {.program = ctx.program, .variables = ctx.variables, .captures = ctx.captures, .output = step.rule.match.feeds ? &flow : nullptr});
+  auto matches = FindMatches(step.rule.match, {.program = ctx.program, .variables = ctx.variables, .captures = ctx.captures, .aliases = ctx.aliases, .output = step.rule.match.feeds ? &flow : nullptr});
   if (!matches) return fail(matches.error());
   if (!matches->empty() && step.match_mode == MatchKind::First) matches->resize(1);
   if (!matches->empty() && step.match_mode == MatchKind::Last) matches->erase(matches->begin(), matches->end() - 1);
@@ -237,7 +321,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
 
   std::map<Component, Component> redirected;
   for (uint32_t i = 0; i < matches->size(); ++i) {
-    if (auto applied = Rewrite(ctx, step.rule, (*matches)[i], i + 1).Apply(redirected); !applied) return fail(applied.error());
+    if (auto applied = Rewrite(ctx, step.rule, (*matches)[i], flow, i + 1).Apply(redirected); !applied) return fail(applied.error());
   }
   if (step.rule.match.feeds) RedirectOutput(ctx.program, flow, redirected);
 
@@ -246,6 +330,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
     for (const Component& component : value.components) captured.insert(component.id);
   }
   if (auto committed = ctx.program.Commit(captured); !committed) return fail(committed.error());
+  ctx.aliases.clear();
   ctx.program_modified = true;
   results.applied_count = results.match_count;
   return results;

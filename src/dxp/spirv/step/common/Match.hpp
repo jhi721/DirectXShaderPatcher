@@ -20,6 +20,7 @@ using Captures = std::map<std::string, std::vector<Component>>;
 
 struct MatchResult {
   uint32_t root = 0;            ///< The instruction.
+  std::vector<uint32_t> calls;  ///< As Component::calls. Empty also when it matches in any call.
   std::vector<uint32_t> lanes;  ///< The matched components of its result: with `feeds` only those that get there.
   Captures captures;
 };
@@ -29,6 +30,7 @@ struct MatchContext {
   const ShaderProgram& program;
   const std::unordered_map<std::string, PrimitiveValue>& variables;
   const CaptureStore& captures;        ///< Of earlier steps.
+  Aliases& aliases;                    ///< Gets those of the values that were looked at.
   const OutputFlow* output = nullptr;  ///< For a pattern with `feeds`.
 };
 

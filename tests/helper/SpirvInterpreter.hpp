@@ -147,6 +147,10 @@ class Interpreter {
         return x[0] <= x[1];
       case SpvOpFOrdGreaterThanEqual:
         return x[0] >= x[1];
+      case SpvOpULessThanEqual:
+        return x[0] <= x[1];
+      case SpvOpFOrdEqual:
+        return x[0] == x[1];
       case SpvOpFUnordNotEqual:
       case SpvOpINotEqual:
         return x[0] != x[1];
@@ -166,6 +170,16 @@ class Interpreter {
         return x[0];
       case SpvOpBitcast:
         return static_cast<double>(std::bit_cast<uint32_t>(static_cast<float>(x[0])));
+      case SpvOpShiftLeftLogical:
+        return static_cast<uint32_t>(x[0]) << (static_cast<uint32_t>(x[1]) & 31U);
+      case SpvOpShiftRightLogical:
+        return static_cast<uint32_t>(x[0]) >> (static_cast<uint32_t>(x[1]) & 31U);
+      case SpvOpBitwiseOr:
+        return static_cast<uint32_t>(x[0]) | static_cast<uint32_t>(x[1]);
+      case SpvOpBitFieldUExtract:
+        return (static_cast<uint32_t>(x[0]) >> static_cast<uint32_t>(x[1])) & ((1U << static_cast<uint32_t>(x[2])) - 1U);
+      case kGlsl | GLSLstd450RoundEven:
+        return std::nearbyint(x[0]);
       case kGlsl | GLSLstd450Pow:
         return std::pow(x[0], x[1]);
       case kGlsl | GLSLstd450Exp2:
@@ -268,11 +282,17 @@ class Interpreter {
       }
       case SpvOpSampledImage:
         return {.number = (value(0).number * 7) + value(1).number};
+      case SpvOpImage:
+        return value(0);
+      case SpvOpImageQuerySizeLod:
+        return {.parts = {{.number = 64.0}, {.number = 64.0}}};
       case SpvOpImageFetch:
+      case SpvOpImageGather:
+      case SpvOpImageSampleDrefImplicitLod:
       case SpvOpImageSampleImplicitLod:
-      case SpvOpImageSampleExplicitLod: {
+      case SpvOpImageSampleExplicitLod:     {
         uint32_t hash = 5 + static_cast<uint32_t>(value(0).number);
-        if (it.operands.size() > 3 && it.operands[2] == SpvImageOperandsLodMask) hash += static_cast<uint32_t>(value(3).number * 100) + 1;
+        if (it.operands.size() > 3 && it.opcode != SpvOpImageGather && it.operands[2] == SpvImageOperandsLodMask) hash += static_cast<uint32_t>(value(3).number * 100) + 1;
         for (const Value& part : value(1).parts) hash = (hash * 131) + std::bit_cast<uint32_t>(static_cast<float>(part.number));
         return Make(it.type, true, hash);
       }
@@ -329,6 +349,16 @@ class Interpreter {
         case SpvOpBranchConditional:
           go_to(it.operands[values_.at(it.operands[0]).number != 0.0 ? 1 : 2]);
           continue;
+        case SpvOpSwitch: {
+          uint32_t target = it.operands[1];
+          for (size_t k = 2; k + 1 < it.operands.size(); k += 2) {
+            if (it.operands[k] == values_.at(it.operands[0]).number) target = it.operands[k + 1];
+          }
+          go_to(target);
+          continue;
+        }
+        case SpvOpDemoteToHelperInvocation:
+          break;
         case SpvOpReturn:
           return {};
         case SpvOpReturnValue:

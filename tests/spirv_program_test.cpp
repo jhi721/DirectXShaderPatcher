@@ -255,7 +255,7 @@ OpFunctionEnd
   Check(program.Trace({id("maybe"), {0}}).id == id("maybe"), "a variable that may not be written isn't followed");
   Check(program.Trace({id("twice"), {3}}).id == id("twice"), "two stores aren't one value");
   const auto merge = program.FindMerge({id("twice"), {3}});
-  Check(merge && merge->from_variable && merge->sources.size() == 2 && std::ranges::contains(merge->sources, Component{id("sum"), {3}}) && std::ranges::contains(merge->sources, Component{id("color"), {3}}),
+  Check(merge && merge->kind == dxp::spirv::Merge::Kind::Variable && merge->sources.size() == 2 && std::ranges::contains(merge->sources, Component{id("sum"), {3}}) && std::ranges::contains(merge->sources, Component{id("color"), {3}}),
         "a load after two stores has both as sources");
   Check(!program.FindMerge({id("after_call"), {0}}), "what a call writes isn't known");
   Check(program.Trace({id("mixed"), {0}}).id == id("mixed") && !program.FindMerge({id("mixed"), {0}}), "neither when it is only one way to the load");
@@ -289,7 +289,7 @@ void CheckControlFlow() {
   const auto top = program.FindMerge(program.Trace({id("top"), {0}}));
   Check(top && top->sources.size() == 2 && std::ranges::contains(top->sources, Component{id("next"), {0}}), "a loop's load has the last round's store as a source");
   const auto phi = program.FindMerge({id("phi"), {0}});
-  Check(phi && !phi->from_variable && phi->sources.size() == 2, "a phi's sources");
+  Check(phi && phi->kind == dxp::spirv::Merge::Kind::Phi && phi->sources.size() == 2, "a phi's sources");
   const uint32_t next = program.FindDefinition(id("next"));
   Check(program.IsAvailable(id("color"), next), "a value of a block that dominates is available");
   Check(!program.IsAvailable(id("next"), program.FindDefinition(id("top"))), "a value of a later block isn't available");

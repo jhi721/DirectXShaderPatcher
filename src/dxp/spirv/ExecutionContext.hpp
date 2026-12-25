@@ -2,6 +2,7 @@
 
 #include <any>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +31,9 @@ struct AddedResource {
   dxp::CBufferLayout layout;  ///< Its fields are the members of a cbuffer's structure.
 };
 
+/// @brief What a value is before it goes through calls, by the value: the same one in other functions.
+using Aliases = std::map<Component, std::vector<Component>>;
+
 using CaptureStore = std::unordered_map<std::string, CapturedValue>;
 
 /// @brief Unified execution context for SPIR-V recipe step execution.
@@ -42,6 +46,7 @@ struct ExecutionContext : VariableStore {
   bool program_modified = false;
 
   CaptureStore captures;                                                        ///< Of all steps so far.
+  Aliases aliases;                                                              ///< Until the next change.
   std::unordered_map<std::string, AddedResource> resources;                     ///< By handle.
   std::unordered_map<std::string, const step::DeclareFunctionStep*> functions;  ///< Those whose step ran. The recipe has them.
 
