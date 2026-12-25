@@ -1293,6 +1293,22 @@ const std::string kScale = Rule(R"(      match: {op: FMul, capture: product}
       emit: [{op: mad, operands: [{capture: product}, {constant: 0.5}, {constant: 1}], replace_captured: product}]
 )");
 
+// Values and variables of the wrong type, which nothing may be read or written past.
+void CheckTypes() {
+  const Bytes narrow = Assemble(Module(Color(
+      "%small = OpVectorShuffle %vec2 %color %color 0 1\n%zero2 = OpVectorShuffle %vec2 %zero4 %zero4 0 1\n%one2 = OpVectorShuffle %vec2 %one4 %one4 0 1\n"
+      "%clamped = OpExtInst %vec2 %glsl FClamp %small %zero2 %one2\nOpStore %out %clamped\n")));
+  Check(!IsValid(narrow), "two components stored to an output of four aren't valid");
+  const auto report = Run(Replaced(kUnclamp, "components: xyz", "components: xy"), narrow);
+  Check(report && !report->modified && Matches(*report) == 0, "a value of another type than the output isn't followed" + (report ? "" : ": " + report.error()));
+
+  // The member that is where a pointer has its type is a fitting one.
+  const Bytes built_in = Assemble(Replaced(Replaced(Module(Color("OpStore %out %color\n"), "%block = OpTypeStruct %float %vec4\n%coordinates = OpVariable %block Input\n"),
+                                                    "%void =", "OpDecorate %coordinates BuiltIn FragCoord\n%void ="),
+                                           "%out1\n", "%out1 %coordinates\n"));
+  CheckError(Additions("    inputs: [{handle: position, built_in: FragCoord}]\n", kSum), built_in, "the shader has 'FragCoord' with an unknown type");
+}
+
 // Broken modules may be patched or not, but there is always an end, and an error has a message.
 void CheckBroken(const std::string& text, const std::vector<std::string>& recipes) {
   const std::vector<uint32_t> words = ToWords(Assemble(text));
@@ -1358,6 +1374,7 @@ int main(int argc, char** argv) {
   CheckReads();
   CheckCalls(argv[1]);
   CheckErrors();
+  CheckTypes();
   const std::filesystem::path folder = argv[1];
   CheckBroken(kWhole, {kUnclamp, kScale});
   CheckBroken(ReadText(folder / "dxvk3_3.spvasm"), {kUnclamp, kScale});

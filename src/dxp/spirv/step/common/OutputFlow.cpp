@@ -146,9 +146,12 @@ std::expected<OutputFlow, std::string> FindOutputFlow(const ShaderProgram& progr
     const uint32_t pointer = program.FindDefinition(instruction.type);
     if (pointer == kNone || program.Instructions()[pointer].opcode != SpvOpTypePointer) continue;
     const uint32_t component = program.FindDecoration(instruction.id, SpvDecorationComponent).value_or(0);
-    const std::vector<Leaf> leaves = FindLeaves(program, program.Instructions()[pointer].operands[1], *location, component);
+    const uint32_t output = program.Instructions()[pointer].operands[1];
+    const std::vector<Leaf> leaves = FindLeaves(program, output, *location, component);
     for (const VariableStoreInfo& store : program.StoresTo(instruction.id)) {
       const uint32_t value = program.Instructions()[store.instruction].operands[1];
+      // Only in a broken module.
+      if (program.TypeOf(value) != program.TypeAt(output, store.path)) continue;
       const auto ways = program.CallsTo(store.instruction);
       for (const Leaf& leaf : leaves) {
         if (leaf.location != pattern.output || leaf.component > 3 || !pattern.components.contains("xyzw"[leaf.component])) continue;

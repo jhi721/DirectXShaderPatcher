@@ -151,9 +151,9 @@ class Addition {
     }
     AddedResource resource{.binding_class = BindingClass::Input};
     if (existing != 0) {
-      const Instruction& pointer = program_.Instructions()[program_.FindDefinition(program_.TypeOf(existing))];
+      const uint32_t pointer = program_.FindDefinition(program_.TypeOf(existing));
       resource.variable = existing;
-      resource.type = pointer.operands[1];
+      if (pointer != kNone && program_.Instructions()[pointer].opcode == SpvOpTypePointer) resource.type = program_.Instructions()[pointer].operands[1];
       if (!program_.ShapeOf(resource.type)) return std::unexpected(std::format("the shader has '{}' with an unknown type", input.built_in));
     } else {
       const auto twice = std::ranges::find(inputs_, built_in.number, &std::pair<uint32_t, AddedResource>::first);
