@@ -18,16 +18,18 @@
 #include "dxp/ExportTypes.hpp"
 #include "dxp/PatchOptions.hpp"
 #include "dxp/RecipeReport.hpp"
+#include "dxp/spirv/step/AddResourceStep.hpp"
 #include "dxp/spirv/step/ApplyRuleStep.hpp"
 #include "dxp/spirv/step/CheckOpcodeCountStep.hpp"
 #include "dxp/spirv/step/CheckResourceCountStep.hpp"
 #include "dxp/spirv/step/CheckShaderVersionStep.hpp"
+#include "dxp/spirv/step/DeclareFunctionStep.hpp"
 
 namespace dxp::spirv {
 
 struct Recipe {
   using StepVariant = std::variant<
-      step::ApplyRuleStep, step::CheckOpcodeCountStep, step::CheckResourceCountStep, step::CheckShaderVersionStep>;
+      step::AddResourceStep, step::ApplyRuleStep, step::CheckOpcodeCountStep, step::CheckResourceCountStep, step::CheckShaderVersionStep, step::DeclareFunctionStep>;
 
  public:
   Recipe() = default;
@@ -124,6 +126,11 @@ struct Recipe {
   [[nodiscard]] const std::unordered_map<std::string, PrimitiveValue>& GetEnv() const noexcept {
     return env_;
   }
+
+  /// @brief The descriptors the recipe declares, in step order: known from the YAML alone, no module needed.
+  /// Execution may skip some (see ResourceDeclaration::conditional); RecipeReport::new_bindings reports what a run
+  /// actually added.
+  [[nodiscard]] std::vector<ResourceDeclaration> GetDeclaredResources() const;
 
   /// @brief Get the recipe's top-level `meta:` subtree, verbatim, or nullopt when the
   /// recipe has none. DXP never interprets it: hosts use it to present the recipe.

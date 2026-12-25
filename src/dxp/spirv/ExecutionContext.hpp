@@ -9,6 +9,7 @@
 #include <dxp/ExportTypes.hpp>
 #include "dxp/Logging.hpp"
 #include "dxp/spirv/ShaderProgram.hpp"
+#include "dxp/spirv/step/DeclareFunctionStep.hpp"
 #include "dxp/VariableStore.hpp"
 
 namespace dxp::spirv {
@@ -17,6 +18,16 @@ namespace dxp::spirv {
 struct CapturedValue {
   std::vector<Component> components;
   bool ambiguous = false;  ///< The rule matched several times, with other values.
+};
+
+/// @brief A variable that a recipe has added, or a built-in input the shader has already.
+struct AddedResource {
+  BindingClass binding_class = BindingClass::Unknown;
+  uint32_t variable = 0;
+  uint32_t type = 0;          ///< What the variable's pointer points to.
+  uint32_t scalar = 0;        ///< The type of a texture's numbers.
+  uint32_t coordinates = 0;   ///< How many a texture is sampled with.
+  dxp::CBufferLayout layout;  ///< Its fields are the members of a cbuffer's structure.
 };
 
 using CaptureStore = std::unordered_map<std::string, CapturedValue>;
@@ -30,7 +41,9 @@ struct ExecutionContext : VariableStore {
 
   bool program_modified = false;
 
-  CaptureStore captures;  ///< Of all steps so far.
+  CaptureStore captures;                                                        ///< Of all steps so far.
+  std::unordered_map<std::string, AddedResource> resources;                     ///< By handle.
+  std::unordered_map<std::string, const step::DeclareFunctionStep*> functions;  ///< Those whose step ran. The recipe has them.
 
   std::unordered_map<std::string, dxp::ResourceUsage> resource_exports;
   std::unordered_map<std::string, dxp::ImmediateValue> immediate_exports;

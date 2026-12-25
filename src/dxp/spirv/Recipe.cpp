@@ -7,6 +7,8 @@
 #include <expected>
 #include <string>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace dxp::spirv {
 
@@ -23,6 +25,14 @@ uint32_t Recipe::GetVersion() const noexcept {
 
 size_t Recipe::GetStepCount() const {
   return steps_.size();
+}
+
+std::vector<ResourceDeclaration> Recipe::GetDeclaredResources() const {
+  std::vector<ResourceDeclaration> declarations;
+  for (const auto& entry : steps_) {
+    if (const auto* add = std::get_if<step::AddResourceStep>(&entry)) declarations.append_range(step::Declarations(*add));
+  }
+  return declarations;
 }
 
 std::expected<Recipe, std::string> Recipe::ParseFromFile(const std::string& path) {

@@ -9,6 +9,7 @@
 #include "dxp/CBufferLayout_impl.hpp"
 #include "dxp/ExportTypes.hpp"
 #include "dxp/spirv/step/common/Rule.hpp"
+#include "dxp/spirv/step/DeclareFunctionStep.hpp"
 #include "dxp/ValidationContext.hpp"
 
 namespace dxp::spirv::step {
@@ -19,6 +20,10 @@ std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& 
 
 /// @brief Checks everything about a rule that doesn't depend on the module, and registers its captures for later steps.
 std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContext& ctx);
+std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& step, ValidationContext& ctx);
+
+/// @brief Checks the cbuffers and fields that a value and its operands name.
+std::expected<void, std::string> ValidateFields(const EmitValue& value, const dxp::detail::CBufferLayouts& layouts);
 
 }  // namespace dxp::spirv::step
 
@@ -34,14 +39,24 @@ template <>
 struct meta<dxp::spirv::step::ValuePattern> {
   using T = dxp::spirv::step::ValuePattern;
   static constexpr auto value = object("op", &T::op, "capture", &T::capture, "match_capture", &T::match_capture,
-                                       "constant", &T::constant, "operands", &T::operands);
+                                       "constant", &T::constant, "resource", &T::resource, "operands", &T::operands);
+};
+
+template <>
+struct meta<dxp::spirv::step::EmitPattern> {
+  using T = dxp::spirv::step::EmitPattern;
+  static constexpr auto value = object("name", &T::name, "op", &T::op, "function", &T::function, "capture", &T::capture,
+                                       "constant", &T::constant, "resource", &T::resource, "field", &T::field,
+                                       "components", &T::components, "type", &T::type, "operands", &T::operands,
+                                       "replace_captured", &T::replace_captured);
 };
 
 template <>
 struct meta<dxp::spirv::step::EmitValue> {
   using T = dxp::spirv::step::EmitValue;
-  static constexpr auto value = object("op", &T::op, "capture", &T::capture, "constant", &T::constant,
-                                       "type", &T::type, "operands", &T::operands);
+  static constexpr auto value = object("op", &T::op, "function", &T::function, "capture", &T::capture,
+                                       "constant", &T::constant, "resource", &T::resource, "field", &T::field,
+                                       "components", &T::components, "type", &T::type, "operands", &T::operands);
 };
 
 }  // namespace glz

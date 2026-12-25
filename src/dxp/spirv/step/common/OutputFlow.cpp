@@ -130,31 +130,18 @@ class Redirection {
 
 std::expected<OutputFlow, std::string> FindOutputFlow(const ShaderProgram& program, const FeedsPattern& pattern) {
   OutputFlow flow;
-  bool pixel_shader = false;
-  std::map<uint32_t, uint32_t> locations;
-  std::map<uint32_t, uint32_t> components;
-  std::set<uint32_t> second_sources;
-  for (const Instruction& instruction : program.Instructions()) {
-    if (instruction.opcode == SpvOpEntryPoint) pixel_shader |= instruction.operands[0] == SpvExecutionModelFragment;
-    if (instruction.opcode == SpvOpFunction) break;
-    if (instruction.opcode != SpvOpDecorate || instruction.operands.size() < 3) continue;
-    const uint32_t target = instruction.operands[0];
-    if (instruction.operands[1] == SpvDecorationLocation) locations[target] = instruction.operands[2];
-    if (instruction.operands[1] == SpvDecorationComponent) components[target] = instruction.operands[2];
-    if (instruction.operands[1] == SpvDecorationIndex && instruction.operands[2] != 0) second_sources.insert(target);
-  }
-  if (!pixel_shader) return flow;
+  if (!program.IsPixelShader()) return flow;
 
   std::vector<Component> waiting;
   for (const Instruction& instruction : program.Instructions()) {
     if (instruction.opcode != SpvOpVariable || instruction.operands[0] != SpvStorageClassOutput) continue;
-    const auto location = locations.find(instruction.id);
-    if (location == locations.end() || second_sources.contains(instruction.id)) continue;
+    const auto location = program.FindDecoration(instruction.id, SpvDecorationLocation);
+    // Index 1 is the second source of the blending.
+    if (!location || program.FindDecoration(instruction.id, SpvDecorationIndex).value_or(0) != 0) continue;
     const uint32_t pointer = program.FindDefinition(instruction.type);
     if (pointer == kNone || program.Instructions()[pointer].opcode != SpvOpTypePointer) continue;
-    const auto component = components.find(instruction.id);
-    const std::vector<Leaf> leaves = FindLeaves(program, program.Instructions()[pointer].operands[1], location->second,
-                                                component != components.end() ? component->second : 0);
+    const uint32_t component = program.FindDecoration(instruction.id, SpvDecorationComponent).value_or(0);
+    const std::vector<Leaf> leaves = FindLeaves(program, program.Instructions()[pointer].operands[1], *location, component);
     for (const VariableStoreInfo& store : program.StoresTo(instruction.id)) {
       const uint32_t value = program.Instructions()[store.instruction].operands[1];
       for (const Leaf& leaf : leaves) {

@@ -1,7 +1,8 @@
 # Resource declarations, cbuffer fields and `meta`
 
-Applies to SM5 and SM6 recipes. The schema pages
-([sm5](sm5_recipe_schema.md), [sm6](sm6_recipe_schema.md)) link here.
+Applies to SM5, SM6 and SPIR-V recipes. The schema pages
+([sm5](sm5_recipe_schema.md), [sm6](sm6_recipe_schema.md), [spirv](spirv_recipe_schema.md))
+link here. SPIR-V has a set and a binding instead of a space and a register.
 
 DXP reports what a patched shader expects to be bound. Hosts (a ReShade add-on,
 ShaderInjector, a build tool) decide how to provide it. DXP never creates
@@ -19,11 +20,11 @@ Type info (`dxp::ResourceTypeInfo`) carries `dimension`, `element_type` and
 and `cbuffer` (the field layout). Anything a shader model doesn't express is left
 unset; for example, SM5 textures have no element type.
 
-`dxp sm5|sm6 inspect <recipe>` prints the same information.
+`dxp sm5|sm6|spirv inspect <recipe>` prints the same information.
 
 ## Cbuffer fields
 
-Both models accept a `fields` list on cbuffer declarations:
+All models accept a `fields` list on cbuffer declarations:
 
 ```yaml
 cbuffers:
@@ -72,6 +73,8 @@ SM5: an operand's `handle` takes `field` instead of `element_index`:
 The row becomes the element index. When the operand has no `components:`, a
 scalar field is selected (`select`) and a vector field is swizzled with its last
 component repeated. Explicit `components:` are used as written.
+
+SPIR-V: a value with `resource` and `field`, for example `{ resource: grading, field: tint }`.
 
 SM6: an emit entry with `cbuffer_field` and a `name`:
 

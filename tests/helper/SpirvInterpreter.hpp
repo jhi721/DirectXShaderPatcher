@@ -79,7 +79,7 @@ class Interpreter {
       default:
         if (made_up) {
           const uint32_t mixed = (hash ^ (seed_ * 0x9E3779B9U)) * 0x85EBCA6BU;
-          value.number = type.opcode == SpvOpTypeFloat ? static_cast<float>(((mixed >> 8) % 4000) / 1000.0 - 1.0) : (mixed >> 8) % 7;
+          value.number = type.opcode == SpvOpTypeFloat ? static_cast<float>(((mixed >> 8) % 4000) / 1000.0 - 1.0) : (mixed >> 8) % (type.opcode == SpvOpTypeBool ? 2 : 7);
         }
         break;
     }
@@ -91,7 +91,7 @@ class Interpreter {
       const uint32_t storage = it.operands[0];
       const uint32_t type = TypeOf(it.type).operands[1];
       values_[it.id] = {.variable = it.id};
-      if (storage == SpvStorageClassInput) memory_[it.id] = Make(type, true, 17);
+      if (storage == SpvStorageClassInput) memory_[it.id] = Make(type, true, 17 + program_.FindDecoration(it.id, SpvDecorationBuiltIn).value_or(0));
       if (storage == SpvStorageClassOutput || storage == SpvStorageClassPrivate) memory_[it.id] = it.operands.size() > 1 ? values_.at(it.operands[1]) : Make(type, false, 0);
     } else if (it.opcode == SpvOpConstantComposite) {
       for (const uint32_t part : it.operands) values_[it.id].parts.push_back(values_.at(part));
@@ -113,14 +113,13 @@ class Interpreter {
   Value Load(const Instruction& it) {
     const Value& pointer = values_.at(it.operands[0]);
     if (memory_.contains(pointer.variable)) return At(pointer);
-    uint32_t hash = 7;  // Not of the variable's id, which can change.
+    // Not of the variable's id, which can change.
+    uint32_t hash = 7 + (program_.FindDecoration(pointer.variable, SpvDecorationDescriptorSet).value_or(0) * 1000) + program_.FindDecoration(pointer.variable, SpvDecorationBinding).value_or(0);
     for (const uint32_t index : pointer.path) hash = (hash * 131) + index + 1;
     const uint32_t opcode = TypeOf(it.type).opcode;
-    if (opcode == SpvOpTypeImage || opcode == SpvOpTypeSampler || opcode == SpvOpTypeSampledImage) return {};
+    if (opcode == SpvOpTypeImage || opcode == SpvOpTypeSampler || opcode == SpvOpTypeSampledImage) return {.number = static_cast<double>(hash)};
     return Make(it.type, true, hash);
   }
-
-  static double Clamp(double x, double low, double high) { return std::min(std::max(x, low), high); }
 
   double Calculate(const Instruction& it, std::span<const double> x) const {
     using dxp::spirv::kGlsl;
@@ -179,13 +178,13 @@ class Interpreter {
         return static_cast<float>(x[0] * x[1]) + x[2];
       case kGlsl | GLSLstd450FMin:
       case kGlsl | GLSLstd450NMin:
-        return !clamps_ && x[1] == 1.0 ? x[0] : std::min(x[0], x[1]);
+        return !clamps_ && x[1] == 1.0 ? x[0] : std::fmin(x[0], x[1]);
       case kGlsl | GLSLstd450FMax:
       case kGlsl | GLSLstd450NMax:
-        return !clamps_ && x[1] == 0.0 ? x[0] : std::max(x[0], x[1]);
+        return !clamps_ && x[1] == 0.0 ? x[0] : std::fmax(x[0], x[1]);
       case kGlsl | GLSLstd450FClamp:
       case kGlsl | GLSLstd450NClamp:
-        return !clamps_ && x[1] == 0.0 && x[2] == 1.0 ? x[0] : Clamp(x[0], x[1], x[2]);
+        return !clamps_ && x[1] == 0.0 && x[2] == 1.0 ? x[0] : std::fmin(std::fmax(x[0], x[1]), x[2]);
       case kGlsl | GLSLstd450FMix:
         return x[0] + ((x[1] - x[0]) * x[2]);
       default:
@@ -268,10 +267,12 @@ class Interpreter {
         return result;
       }
       case SpvOpSampledImage:
-        return {};
+        return {.number = (value(0).number * 7) + value(1).number};
+      case SpvOpImageFetch:
       case SpvOpImageSampleImplicitLod:
       case SpvOpImageSampleExplicitLod: {
-        uint32_t hash = 5;
+        uint32_t hash = 5 + static_cast<uint32_t>(value(0).number);
+        if (it.operands.size() > 3 && it.operands[2] == SpvImageOperandsLodMask) hash += static_cast<uint32_t>(value(3).number * 100) + 1;
         for (const Value& part : value(1).parts) hash = (hash * 131) + std::bit_cast<uint32_t>(static_cast<float>(part.number));
         return Make(it.type, true, hash);
       }

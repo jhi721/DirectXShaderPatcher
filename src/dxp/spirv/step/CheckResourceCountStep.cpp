@@ -3,7 +3,6 @@
 #include <expected>
 #include <format>
 #include <string>
-#include <unordered_set>
 
 #include <spirv/unified1/spirv.h>
 
@@ -12,33 +11,18 @@
 
 namespace dxp::spirv::step {
 
-namespace {
-
-/// @brief The type a descriptor's variable has behind its pointer and arrays, kNone when it isn't known.
-uint32_t FindDescriptorType(const ShaderProgram& program, uint32_t pointer) {
-  uint32_t type = program.FindDefinition(pointer);
-  if (type == kNone || program.Instructions()[type].opcode != SpvOpTypePointer) return kNone;
-  type = program.FindDefinition(program.Instructions()[type].operands[1]);
-  const auto is_array = [&] { return program.Instructions()[type].opcode == SpvOpTypeArray || program.Instructions()[type].opcode == SpvOpTypeRuntimeArray; };
-  for (int depth = 0; type != kNone && is_array() && depth < 16; ++depth) type = program.FindDefinition(program.Instructions()[type].operands[0]);
-  return type;
-}
-
-}  // namespace
-
 std::expected<dxp::CheckResourceCountResults, std::string> Execute(const CheckResourceCountStep& step, ExecutionContext& ctx) {
   dxp::CheckResourceCountResults results;
-  std::unordered_set<uint32_t> old_storage_buffers;  // Before SPIR-V 1.3 they were uniforms with a decoration.
   for (const Instruction& instruction : ctx.program.Instructions()) {
-    if (instruction.opcode == SpvOpDecorate && instruction.operands[1] == SpvDecorationBufferBlock) old_storage_buffers.insert(instruction.operands[0]);
     if (instruction.opcode != SpvOpVariable) continue;
     const uint32_t storage = instruction.operands[0];
     if (storage != SpvStorageClassUniformConstant && storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer) continue;
-    const uint32_t definition = FindDescriptorType(ctx.program, instruction.type);
-    if (definition == kNone) continue;
-    const Instruction& type = ctx.program.Instructions()[definition];
+    const Instruction* found = ctx.program.FindDescriptorType(instruction);
+    if (found == nullptr) continue;
+    const Instruction& type = *found;
     if (storage != SpvStorageClassUniformConstant) {
-      ++(storage == SpvStorageClassStorageBuffer || old_storage_buffers.contains(type.id) ? results.uavs : results.cbuffers);
+      // Before SPIR-V 1.3 storage buffers were uniforms with a decoration.
+      ++(storage == SpvStorageClassStorageBuffer || ctx.program.FindDecoration(type.id, SpvDecorationBufferBlock) ? results.uavs : results.cbuffers);
     } else if (type.opcode == SpvOpTypeSampler) {
       ++results.samplers;
     } else if (type.opcode == SpvOpTypeSampledImage) {

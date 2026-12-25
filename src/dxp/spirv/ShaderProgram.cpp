@@ -46,6 +46,22 @@ bool IsAnnotation(uint32_t opcode) {
   }
 }
 
+/// @brief The instructions between the memory model and the decorations, except names.
+bool IsPreamble(uint32_t opcode) {
+  switch (opcode) {
+    case SpvOpEntryPoint:
+    case SpvOpExecutionMode:
+    case SpvOpExecutionModeId:
+    case SpvOpString:
+    case SpvOpSourceExtension:
+    case SpvOpSource:
+    case SpvOpSourceContinued:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool IsTerminator(uint32_t opcode) {
   return (opcode >= SpvOpBranch && opcode <= SpvOpUnreachable) || opcode == SpvOpTerminateInvocation || opcode == SpvOpIgnoreIntersectionKHR || opcode == SpvOpTerminateRayKHR || opcode == SpvOpEmitMeshTasksEXT;
 }
@@ -149,7 +165,8 @@ std::expected<ShaderProgram, std::string> ShaderProgram::FromBytes(std::span<con
 std::expected<void, std::string> ShaderProgram::Index() {
   definitions_.assign(bound_, kNone);
   declared_.clear();
-  memory_model_ = first_function_ = kNone;
+  decorations_.clear();
+  memory_model_ = first_function_ = names_end_ = decorations_end_ = kNone;
   for (uint32_t i = 0; i < instructions_.size(); ++i) {
     const Instruction& instruction = instructions_[i];
     const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
@@ -161,6 +178,17 @@ std::expected<void, std::string> ShaderProgram::Index() {
       return std::unexpected(std::format("an Op{} has an id outside the module's bound", info->name));
     if (instruction.opcode == SpvOpMemoryModel) memory_model_ = i;
     if (instruction.opcode == SpvOpFunction && first_function_ == kNone) first_function_ = i;
+    if (memory_model_ != kNone && i > memory_model_) {
+      const bool name = instruction.opcode == SpvOpName || instruction.opcode == SpvOpMemberName;
+      if (names_end_ == kNone && !name && !IsPreamble(instruction.opcode)) names_end_ = i;
+      const bool decoration = instruction.opcode == SpvOpModuleProcessed || instruction.opcode == SpvOpDecorationGroup || IsAnnotation(instruction.opcode);
+      if (names_end_ != kNone && decorations_end_ == kNone && !decoration) decorations_end_ = i;
+    }
+    if (instruction.opcode == SpvOpDecorate) {
+      decorations_[{instruction.operands[0], kNone, instruction.operands[1]}] = instruction.operands.size() > 2 ? instruction.operands[2] : 0;
+    } else if (instruction.opcode == SpvOpMemberDecorate) {
+      decorations_[{instruction.operands[0], instruction.operands[1], instruction.operands[2]}] = instruction.operands.size() > 3 ? instruction.operands[3] : 0;
+    }
     if (instruction.id == 0) continue;
     if (definitions_[instruction.id] != kNone)
       return std::unexpected(std::format("the id {} is defined twice", instruction.id));
@@ -647,6 +675,106 @@ std::optional<Merge> ShaderProgram::FindMerge(const Component& component) const 
   return Merge{.sources = std::move(reaching.values), .instructions = std::move(reaching.stores), .from_variable = true};
 }
 
+const Instruction* ShaderProgram::FindDescriptorType(const Instruction& variable) const {
+  const Instruction* type = FindType(variable.type);
+  if (type == nullptr || type->opcode != SpvOpTypePointer) return nullptr;
+  type = FindType(type->operands[1]);
+  for (size_t depth = 0; depth < kMaxDepth && type != nullptr && (type->opcode == SpvOpTypeArray || type->opcode == SpvOpTypeRuntimeArray); ++depth) type = FindType(type->operands[0]);
+  return type;
+}
+
+std::optional<uint32_t> ShaderProgram::FindDecoration(uint32_t id, uint32_t decoration, uint32_t member) const {
+  const auto it = decorations_.find({id, member, decoration});
+  return it != decorations_.end() ? std::optional(it->second) : std::nullopt;
+}
+
+bool ShaderProgram::IsPixelShader() const {
+  bool found = false;
+  for (const Instruction& instruction : std::span(instructions_).first(first_function_)) {
+    if (instruction.opcode != SpvOpEntryPoint) continue;
+    if (instruction.operands[0] != SpvExecutionModelFragment) return false;
+    found = true;
+  }
+  return found;
+}
+
+std::optional<ResourceRead> ShaderProgram::FindResource(const Component& component) const {
+  const Instruction* instruction = nullptr;
+  uint32_t id = component.id;
+  for (uint32_t hop = 0; hop < kMaxHops; ++hop) {
+    const uint32_t definition = FindDefinition(id);
+    if (definition == kNone) return std::nullopt;
+    instruction = &instructions_[definition];
+    if (instruction->opcode == SpvOpLoad) break;
+    if (instruction->opcode != SpvOpSampledImage && instruction->opcode != SpvOpImage) return std::nullopt;
+    id = Trace({instruction->operands[0]}).id;
+  }
+  if (instruction->opcode != SpvOpLoad) return std::nullopt;
+  const auto pointer = pointers_.find(instruction->operands[0]);
+  if (pointer == pointers_.end()) return std::nullopt;
+  const Place& place = pointer->second;
+  const auto set = FindDecoration(place.variable, SpvDecorationDescriptorSet);
+  const auto binding = FindDecoration(place.variable, SpvDecorationBinding);
+  if (!set || !binding) return std::nullopt;
+  ResourceRead read{.variable = place.variable, .set = *set, .binding = *binding};
+  const uint32_t storage = variables_.at(place.variable).storage;
+  if (!place.exact || (storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer)) return read;
+
+  const Instruction* type = FindType(instructions_[FindDefinition(place.variable)].type);
+  type = type != nullptr && type->opcode == SpvOpTypePointer ? FindType(type->operands[1]) : nullptr;
+  uint64_t offset = 0;
+  uint32_t stride = 0;  // Of a matrix, which has it where it is a member.
+  bool rows = false;
+  bool in_buffer = false;  // An array of buffers has no layout.
+  for (const uint32_t index : Join(place.path, component.path)) {
+    if (type == nullptr) return read;
+    uint32_t next = 0;
+    switch (type->opcode) {
+      case SpvOpTypeStruct: {
+        const auto at = FindDecoration(type->id, SpvDecorationOffset, index);
+        if (index >= type->operands.size() || !at) return read;
+        offset += *at;
+        stride = FindDecoration(type->id, SpvDecorationMatrixStride, index).value_or(0);
+        rows = FindDecoration(type->id, SpvDecorationRowMajor, index).has_value();
+        in_buffer = true;
+        next = type->operands[index];
+        break;
+      }
+      case SpvOpTypeArray:
+      case SpvOpTypeRuntimeArray: {
+        const auto each = FindDecoration(type->id, SpvDecorationArrayStride);
+        if (in_buffer && !each) return read;
+        if (in_buffer) offset += static_cast<uint64_t>(*each) * index;
+        next = type->operands[0];
+        break;
+      }
+      case SpvOpTypeMatrix: {
+        if (stride == 0) return read;
+        // The columns of a row major one are apart by a number, its rows by the stride.
+        const Instruction* column = FindType(type->operands[0]);
+        const Instruction* number = column != nullptr && column->opcode == SpvOpTypeVector ? FindType(column->operands[0]) : nullptr;
+        if (number == nullptr || number->opcode != SpvOpTypeFloat) return read;
+        offset += static_cast<uint64_t>(rows ? number->operands[0] / 8 : stride) * index;
+        next = type->operands[0];
+        if (!rows) stride = 0;
+        break;
+      }
+      case SpvOpTypeVector: {
+        const Instruction* number = FindType(type->operands[0]);
+        if (number == nullptr || (number->opcode != SpvOpTypeFloat && number->opcode != SpvOpTypeInt)) return read;
+        offset += static_cast<uint64_t>(rows && stride != 0 ? stride : number->operands[0] / 8) * index;
+        next = type->operands[0];
+        break;
+      }
+      default:
+        return read;
+    }
+    type = FindType(next);
+  }
+  if (in_buffer && offset < kNone) read.offset = static_cast<uint32_t>(offset);
+  return read;
+}
+
 std::vector<VariableStoreInfo> ShaderProgram::StoresTo(uint32_t variable) const {
   std::vector<VariableStoreInfo> stores;
   const auto it = variables_.find(variable);
@@ -741,6 +869,42 @@ uint32_t ShaderProgram::AddConstant(uint32_t scalar, double value) {
 
 uint32_t ShaderProgram::AddConstantVector(uint32_t type, std::vector<uint32_t> components) {
   return Declare(SpvOpConstantComposite, type, std::move(components));
+}
+
+uint32_t ShaderProgram::AddGlobal(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
+  const uint32_t id = NewId();
+  InsertAs(id, first_function_, opcode, type, std::move(operands));
+  return id;
+}
+
+void ShaderProgram::AddName(uint32_t id, std::string_view name, uint32_t member) {
+  std::vector<uint32_t> operands = {id};
+  if (member != kNone) operands.push_back(member);
+  const size_t begin = operands.size();
+  operands.resize(begin + (name.size() / sizeof(uint32_t)) + 1);
+  std::memcpy(&operands[begin], name.data(), name.size());
+  InsertAs(0, names_end_, member != kNone ? SpvOpMemberName : SpvOpName, 0, std::move(operands));
+}
+
+void ShaderProgram::AddDecoration(uint32_t id, uint32_t decoration, std::vector<uint32_t> operands, uint32_t member) {
+  std::vector<uint32_t> words = {id};
+  if (member != kNone) words.push_back(member);
+  words.push_back(decoration);
+  words.insert(words.end(), operands.begin(), operands.end());
+  InsertAs(0, decorations_end_, member != kNone ? SpvOpMemberDecorate : SpvOpDecorate, 0, std::move(words));
+}
+
+void ShaderProgram::AddToInterface(uint32_t variable) {
+  for (Instruction& instruction : std::span(instructions_).first(first_function_)) {
+    if (instruction.opcode != SpvOpEntryPoint) continue;
+    // The ids come after the name, which ends with a word that has a 0 in its last byte.
+    size_t ids = 2;
+    while (ids < instruction.operands.size() && instruction.operands[ids] >> 24 != 0) ++ids;
+    if (std::ranges::contains(instruction.operands.subspan(std::min(ids + 1, instruction.operands.size())), variable)) continue;
+    std::vector<uint32_t> operands(instruction.operands.begin(), instruction.operands.end());
+    operands.push_back(variable);
+    instruction.operands = Keep(std::move(operands));
+  }
 }
 
 uint32_t ShaderProgram::Insert(uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner) {

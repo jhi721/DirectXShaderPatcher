@@ -16,6 +16,7 @@ namespace dxp::spirv::step {
 std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& step, ExecutionContext& ctx);
 std::expected<void, std::string> Validate(const ApplyRuleStep& step, ValidationContext& ctx);
 std::string DescribeOutcome(const ApplyRuleStep& step, const dxp::ApplyRuleResults& results, const ExecutionContext& ctx);
+std::expected<void, std::string> ResolveCBufferReferences(const ApplyRuleStep& step, const dxp::detail::CBufferLayouts& layouts);
 
 /// @brief YAML deserialization struct for ApplyRuleStep.
 struct ApplyRuleData {

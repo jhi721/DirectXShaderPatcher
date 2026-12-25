@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <deque>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -57,6 +59,14 @@ struct VariableStoreInfo {
   std::vector<uint32_t> path;  ///< Which part of the variable.
 };
 
+/// @brief What a value is read from: a descriptor, and for a buffer the place in it.
+struct ResourceRead {
+  uint32_t variable = 0;
+  uint32_t set = 0;
+  uint32_t binding = 0;
+  std::optional<uint32_t> offset;  ///< In bytes. Unset for an image or a sampler, and when it isn't constant.
+};
+
 /// @brief A SPIR-V module, read as a graph of values and changed in place.
 ///
 /// Instructions are addressed by their index in Instructions(). Changes are collected and made by Commit(), which
@@ -102,6 +112,13 @@ class ShaderProgram {
   [[nodiscard]] Component Trace(Component component) const;
   /// @brief The sources of a traced component that is a merge. nullopt for others, and when a source isn't known.
   [[nodiscard]] std::optional<Merge> FindMerge(const Component& component) const;
+  /// @brief The descriptor that a traced image, sampler or number of a buffer is loaded from, nullopt for other values.
+  [[nodiscard]] std::optional<ResourceRead> FindResource(const Component& component) const;
+  /// @brief The type that a descriptor's variable has behind its pointer and arrays, nullptr when it isn't known.
+  [[nodiscard]] const Instruction* FindDescriptorType(const Instruction& variable) const;
+  /// @brief The operand of a decoration. `member` for one of a structure's member.
+  [[nodiscard]] std::optional<uint32_t> FindDecoration(uint32_t id, uint32_t decoration, uint32_t member = kNone) const;
+  [[nodiscard]] bool IsPixelShader() const;
   /// @brief The reachable stores to a variable whose place in it is constant.
   [[nodiscard]] std::vector<VariableStoreInfo> StoresTo(uint32_t variable) const;
 
@@ -123,6 +140,13 @@ class ShaderProgram {
   /// @brief 0 when the type isn't a scalar.
   uint32_t AddConstant(uint32_t scalar, double value);
   uint32_t AddConstantVector(uint32_t type, std::vector<uint32_t> components);
+  /// @brief A type or variable of its own, also when the module has the same one: they can have other decorations.
+  uint32_t AddGlobal(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands);
+  /// @brief Add the names of everything new before the first decoration, as the module needs them in this order.
+  void AddName(uint32_t id, std::string_view name, uint32_t member = kNone);
+  void AddDecoration(uint32_t id, uint32_t decoration, std::vector<uint32_t> operands, uint32_t member = kNone);
+  /// @brief Lists a variable in the entry points, those of a pixel shader and so on alike.
+  void AddToInterface(uint32_t variable);
   uint32_t NewId() { return bound_++; }
   /// @brief Inserts before an instruction, after what was inserted there already. Returns the new id (0 without a type).
   /// `owner`: Replace() with the same nonzero owner leaves this instruction's operands alone.
@@ -218,6 +242,8 @@ class ShaderProgram {
   uint32_t library_ = 0;  ///< The first import of GLSL.std.450.
   uint32_t memory_model_ = kNone;
   uint32_t first_function_ = kNone;
+  uint32_t names_end_ = kNone;        ///< Where a name can be inserted.
+  uint32_t decorations_end_ = kNone;  ///< Where a decoration can be inserted.
 
   std::vector<uint32_t> definitions_;  ///< By id.
   std::vector<uint32_t> block_of_;     ///< By instruction.
@@ -225,8 +251,9 @@ class ShaderProgram {
   std::vector<Function> functions_;
   std::unordered_map<uint32_t, Variable> variables_;
   std::unordered_map<uint32_t, Place> pointers_;
-  std::map<std::vector<uint32_t>, uint32_t> declared_;  ///< Types and constants, by opcode, type and operands.
-  mutable uint64_t blocks_visited_ = 0;                 ///< By FindReachingStores, to give up on a hostile module.
+  std::map<std::array<uint32_t, 3>, uint32_t> decorations_;  ///< The first operand, by id, member and decoration.
+  std::map<std::vector<uint32_t>, uint32_t> declared_;       ///< Types and constants, by opcode, type and operands.
+  mutable uint64_t blocks_visited_ = 0;                      ///< By FindReachingStores, to give up on a hostile module.
 
   std::vector<Insertion> insertions_;
   std::unordered_map<uint32_t, uint32_t> inserted_types_;            ///< Type by id.

@@ -730,6 +730,368 @@ OpDecorate %old_block BufferBlock
   Check(others.textures == 1 && others.uavs == 3 && others.cbuffers == 0 && others.total == 4, "arrays, and storage images and buffers");
 }
 
+// ── Added resources and functions ───────────────────────────────────────────
+
+// Compares with a module that was written by hand, or by a compiler.
+void CheckSame(const std::string& recipe, const Bytes& module, const Bytes& wanted, const std::string& what, const PatchOptions& options = {}, uint32_t matches = 1, size_t step = 0) {
+  CheckValid(module, what);
+  CheckValid(wanted, what + ", the wanted one");
+  const auto report = Run(recipe, module, options);
+  if (!report) return Check(false, what + ": " + report.error());
+  Check(report->modified && Matches(*report, step) == matches, what + ": the rule matches");
+  CheckValid(report->output_bytes, what);
+  uint32_t seed = 0;
+  CheckPixels(module, report->output_bytes, what, [&](const auto&, const auto&) { return Draw(wanted, ++seed); });
+}
+
+// One step that adds resources and an apply_rule step, from their lines.
+std::string Additions(const std::string& added, const std::string& rule, const std::string& functions = "") {
+  return "version: 1\nenv: {luma_set: 7}\nsteps:\n  - kind: add_resource\n    name: add\n" + added + functions + "  - kind: apply_rule\n    name: rule\n    rule:\n" + rule;
+}
+
+const std::string kSettings = R"(    cbuffers:
+      - handle: settings
+        set: luma_set
+        binding: 13
+        type: Settings
+        fields: [{name: gain, type: F32}, {name: tint, type: F32, width: 3}, {name: mode, type: U32, offset: 32}]
+)";
+const std::string kLut = R"(    textures: [{handle: lut, set: luma_set, binding: 45, kind: Texture3D}]
+    samplers: [{handle: linear_clamp, set: luma_set, binding: 33}]
+)";
+const std::string kSum = "      match: {op: FAdd, capture: sum, operands: [{capture: color}]}\n";
+
+// `globals` need the decorations of the variables they add.
+std::string Added(const std::string& body, const std::string& globals, const std::string& decorations, const std::string& interface = "") {
+  return Replaced(Replaced(Module(Color(body), globals), "%void =", decorations + "%void ="), "%out1\n", "%out1" + interface + "\n");
+}
+
+void CheckAdditions(const std::filesystem::path& folder) {
+  const std::string plain = Module(Color("OpStore %out %color\n"));
+  const Bytes module = Assemble(plain);
+  {
+    const std::string recipe = Additions(kSettings, kSum + R"(      emit:
+        - {name: scaled, op: FMul, operands: [{capture: sum}, {resource: settings, field: gain}]}
+        - {name: tinted, op: FMul, operands: [{capture: scaled, components: zyx}, {resource: settings, field: tint}]}
+        - {name: mode, op: ConvertUToF, type: F32, operands: [{resource: settings, field: mode}]}
+        - {op: CompositeConstruct, operands: [{capture: tinted}, {capture: mode}], replace_captured: sum}
+)");
+    const std::string globals = R"(%uint = OpTypeInt 32 0
+%settings = OpTypeStruct %float %vec3 %uint
+%settings_pointer = OpTypePointer Uniform %settings
+%u_float = OpTypePointer Uniform %float
+%u_vec3 = OpTypePointer Uniform %vec3
+%u_uint = OpTypePointer Uniform %uint
+%buffer = OpVariable %settings_pointer Uniform
+)";
+    const std::string wanted = Added(R"(%gain_pointer = OpAccessChain %u_float %buffer %n0
+%gain = OpLoad %float %gain_pointer
+%tint_pointer = OpAccessChain %u_vec3 %buffer %n1
+%tint = OpLoad %vec3 %tint_pointer
+%mode_pointer = OpAccessChain %u_uint %buffer %n2
+%mode = OpLoad %uint %mode_pointer
+%scaled = OpVectorTimesScalar %vec4 %color %gain
+%swizzled = OpVectorShuffle %vec3 %scaled %scaled 2 1 0
+%tinted = OpFMul %vec3 %swizzled %tint
+%number = OpConvertUToF %float %mode
+%all = OpCompositeConstruct %vec4 %tinted %number
+OpStore %out %all
+)",
+                                     globals, R"(OpDecorate %settings Block
+OpMemberDecorate %settings 0 Offset 0
+OpMemberDecorate %settings 1 Offset 4
+OpMemberDecorate %settings 2 Offset 32
+OpDecorate %buffer DescriptorSet 7
+OpDecorate %buffer Binding 13
+)");
+    CheckSame(recipe, module, Assemble(wanted), "the fields of a cbuffer", {}, 1, 1);
+    // From 1.4 on the validator wants the variable in the entry point's list.
+    CheckSame(recipe, Assemble(plain, SPV_ENV_UNIVERSAL_1_4), Assemble(wanted), "a cbuffer in SPIR-V 1.4", {}, 1, 1);
+    const auto parsed = Recipe::ParseFromText(recipe);
+    const auto declared = parsed->GetDeclaredResources();
+    Check(declared.size() == 1 && declared[0].handle == "settings" && declared[0].binding_class == dxp::BindingClass::CBuffer && declared[0].register_index == 13U && !declared[0].space && !declared[0].conditional && declared[0].type.cbuffer && declared[0].type.cbuffer->fields.size() == 3,
+          "what a recipe adds is known without a module");
+    PatchOptions options;
+    options.SetEnv("luma_set", 5);
+    const auto report = parsed->Execute(module, options);
+    if (!report) return Check(false, report.error());
+    const auto& binding = report->new_bindings.at("settings");
+    Check(binding.register_index == 13U && binding.space == 5U && binding.type.cbuffer && binding.type.cbuffer->size_in_bytes == 48 && binding.binding_class == dxp::BindingClass::CBuffer, "the report says where it was added");
+    const auto program = ShaderProgram::FromBytes(report->output_bytes);
+    const uint32_t variable = Named(*program, "settings");
+    Check(variable != 0 && program->FindDecoration(variable, SpvDecorationDescriptorSet) == 5U && program->FindDecoration(variable, SpvDecorationBinding) == 13U && Named(*program, "Settings") != 0, "the handle and the type are names in the module");
+  }
+  {
+    const std::string globals = R"(%image = OpTypeImage %float 3D 0 0 0 1 Unknown
+%image_pointer = OpTypePointer UniformConstant %image
+%sampler = OpTypeSampler
+%sampler_pointer = OpTypePointer UniformConstant %sampler
+%sampled = OpTypeSampledImage %image
+%lut = OpVariable %image_pointer UniformConstant
+%linear = OpVariable %sampler_pointer UniformConstant
+%three = OpConstantComposite %vec3 %f2 %f2 %f2
+)";
+    const std::string decorations = "OpDecorate %lut DescriptorSet 7\nOpDecorate %lut Binding 45\nOpDecorate %linear DescriptorSet 7\nOpDecorate %linear Binding 33\n";
+    const std::string sample = "%rgb = OpVectorShuffle %vec3 %color %color 0 1 2\n%l = OpLoad %image %lut\n%s = OpLoad %sampler %linear\n%both = OpSampledImage %sampled %l %s\n";
+    CheckSame(Additions(kLut, kSum + "      emit: [{op: ImageSampleExplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}, {constant: 0.5}], replace_captured: sum}]\n"), module,
+              Assemble(Added(sample + "%texel = OpImageSampleExplicitLod %vec4 %both %rgb Lod %half\nOpStore %out %texel\n", globals, decorations)), "a sample with a level", {}, 1, 1);
+    CheckSame(Additions(kLut, kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {constant: 2}], components: w, replace_captured: sum}]\n"), module,
+              Assemble(Added(sample + "%texel = OpImageSampleImplicitLod %vec4 %both %three\n%w = OpCompositeExtract %float %texel 3\n%all = OpCompositeConstruct %vec4 %w %w %w %w\nOpStore %out %all\n", globals, decorations)),
+              "a sample at a constant place, one component", {}, 1, 1);
+  }
+  {
+    // The pixel's position, for a texture that is read without a sampler.
+    const std::string noise = R"(    textures: [{handle: noise, set: luma_set, binding: 40, kind: Texture2DArray, element_type: U32}]
+    inputs: [{handle: position, built_in: FragCoord}, {handle: position_again, built_in: FragCoord}, {handle: front, built_in: FrontFacing}]
+)";
+    const std::string fetch = Additions(noise, kSum + R"(      emit:
+        - {name: pixel, op: ConvertFToS, type: I32, operands: [{resource: position, components: xy}]}
+        - {name: layer, op: ConvertFToS, type: I32, operands: [{resource: position_again, components: z}]}
+        - {name: texel, op: ImageFetch, operands: [{resource: noise}, {op: CompositeConstruct, operands: [{capture: pixel}, {capture: layer}]}, {constant: 0}]}
+        - {name: number, op: ConvertUToF, type: F32, operands: [{capture: texel}]}
+        - {op: Select, operands: [{resource: front}, {capture: number}, {capture: sum}], replace_captured: sum}
+)");
+    const std::string read = R"(%xyzw = OpLoad %vec4 %position
+%xyz = OpVectorShuffle %vec3 %xyzw %xyzw 0 1 2
+%at = OpConvertFToS %int3 %xyz
+%i = OpLoad %image %noise
+%texel = OpImageFetch %uint4 %i %at Lod %n0
+%number = OpConvertUToF %vec4 %texel
+%facing = OpLoad %bool %front
+%faces = OpCompositeConstruct %bool4 %facing %facing %facing %facing
+%all = OpSelect %vec4 %faces %number %color
+OpStore %out %all
+)";
+    const std::string globals = R"(%uint = OpTypeInt 32 0
+%uint4 = OpTypeVector %uint 4
+%int3 = OpTypeVector %int 3
+%bool4 = OpTypeVector %bool 4
+%in_bool = OpTypePointer Input %bool
+%image = OpTypeImage %uint 2D 0 1 0 1 Unknown
+%image_pointer = OpTypePointer UniformConstant %image
+%noise = OpVariable %image_pointer UniformConstant
+%position = OpVariable %in_pointer Input
+%front = OpVariable %in_bool Input
+)";
+    const std::string decorations = "OpDecorate %noise DescriptorSet 7\nOpDecorate %noise Binding 40\nOpDecorate %position BuiltIn FragCoord\nOpDecorate %front BuiltIn FrontFacing\n";
+    const Bytes wanted = Assemble(Added(read, globals, decorations, " %position %front"));
+    CheckSame(fetch, module, wanted, "a texel at the pixel's position", {}, 1, 1);
+    // The validator rejects a second input with the same built-in.
+    const std::string has_position = Added("%unused = OpLoad %vec4 %position\nOpStore %out %color\nOpStore %out1 %unused\n", "%position = OpVariable %in_pointer Input\n", "OpDecorate %position BuiltIn FragCoord\n", " %position");
+    CheckSame(fetch, Assemble(has_position), Assemble(Added(read + "OpStore %out1 %xyzw\n", globals, decorations, " %position %front")), "an input the shader has", {}, 1, 1);
+  }
+  {
+    const std::string functions = R"(  - kind: declare_function
+    name: half_of
+    params: [value]
+    emit: [{name: scaled, op: FMul, operands: [{capture: value}, {constant: 0.5}]}]
+    return: {capture: scaled}
+  - kind: declare_function
+    name: mix
+    params: [a, b, factor]
+    emit:
+      - {name: rest, op: FSub, operands: [{constant: 1}, {capture: factor}]}
+      - {name: first, op: FMul, operands: [{capture: a}, {capture: rest}]}
+    return: {op: FAdd, operands: [{capture: first}, {op: FMul, operands: [{function: half_of, operands: [{capture: b}]}, {capture: factor}]}]}
+)";
+    // Its result can be used as any value, and a name inside of it doesn't hide one of the rule.
+    const std::string rule = kSum + R"(      emit:
+        - {name: first, op: FMul, operands: [{capture: sum}, {capture: sum}]}
+        - {name: mixed, function: mix, operands: [{capture: sum}, {capture: first}, {op: GLSL.FAbs, operands: [{capture: sum, components: x}]}]}
+        - {op: FAdd, operands: [{capture: mixed}, {function: mix, operands: [{constant: [1, 2, 3, 4]}, {capture: first}, {constant: 0.25, type: F32}]}], replace_captured: sum}
+)";
+    CheckSame(Additions(kSettings, rule, functions), module, Assemble(Module(Color(R"(%first = OpFMul %vec4 %color %color
+%x = OpCompositeExtract %float %color 0
+%factor = OpExtInst %float %glsl FAbs %x
+%rest = OpFSub %float %f1 %factor
+%a = OpVectorTimesScalar %vec4 %color %rest
+%b = OpVectorTimesScalar %vec4 %first %half
+%c = OpVectorTimesScalar %vec4 %b %factor
+%mixed = OpFAdd %vec4 %a %c
+%d = OpVectorTimesScalar %vec4 %first %eighth
+%sum = OpFAdd %vec4 %d %numbers
+%all = OpFAdd %vec4 %mixed %sum
+OpStore %out %all
+)"),
+                                                                             "%eighth = OpConstant %float 0.125\n%f3 = OpConstant %float 3\n%a1 = OpConstant %float 0.75\n%a2 = OpConstant %float 1.5\n%a3 = OpConstant %float 2.25\n%numbers = OpConstantComposite %vec4 %a1 %a2 %a3 %f3\n")),
+              "functions", {}, 1, 3);
+  }
+  {
+    const auto material = [&](const char* name) { return Assemble(ReadText(folder / name), SPV_ENV_UNIVERSAL_1_3); };
+    const std::string recipe = ReadText(folder.parent_path().parent_path() / "recipes" / "spirv_material_hdr.recipe.yml");
+    CheckSame(recipe, material("material.spvasm"), material("material_hdr.spvasm"), "a material in HDR", {}, 1, 2);
+    const auto report = Run(recipe, material("material.spvasm"));
+    Check(report && report->steps.size() == 5 && Matches(*report, 3) == 1 && Matches(*report, 4) == 1, "all rules of the material match");
+  }
+  {
+    // A step that can't add something.
+    const std::string taken = Added("OpStore %out %color\n", R"(%image = OpTypeImage %float 3D 0 0 0 1 Unknown
+%image_pointer = OpTypePointer UniformConstant %image
+%old = OpVariable %image_pointer UniformConstant
+)",
+                                    "OpDecorate %old DescriptorSet 7\nOpDecorate %old Binding 45\n");
+    const std::string rule = kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
+    Check(Run(Additions(kLut, rule), Assemble(taken)).has_value(), "two variables for the same texture");
+    const std::string sampler = Additions("    samplers: [{handle: s, set: 7, binding: 45}]\n", kSum);
+    CheckError(sampler, Assemble(taken), "'s': set 7 binding 45 is another kind of resource already");
+    CheckError(Additions("    samplers: [{handle: s, set: 7, binding: 45}]\n    textures: [{handle: t, set: 7, binding: 45}]\n", kSum), module, "set 7 binding 45 is another kind");
+    const std::string optional = Replaced(sampler, "    name: add\n", "    name: add\n    required: false\n");
+    const auto skipped = Run(optional, Assemble(taken));
+    Check(skipped && !skipped->modified && skipped->new_bindings.empty(), "a step that isn't required skips what it can't add");
+    CheckError(Additions("    inputs: [{handle: i, built_in: VertexIndex}]\n", kSum), module, "isn't an input of this shader stage");
+    std::string never = Replaced(Additions(kLut, rule), "    name: add\n", "    name: add\n    condition: {is: luma_set, not: true}\n");
+    CheckError(never, module, "'lut' wasn't added");
+    CheckError(Replaced(Additions(kLut, rule), "luma_set: 7", "luma_set: -1"), module, "'luma_set' isn't a set or a binding");
+    CheckError(Replaced(Additions(kLut, rule), "luma_set: 7", "luma_set: 1.5"), module, "'luma_set' isn't a set or a binding");
+    CheckError(Replaced(Additions(kLut, rule), "luma_set: 7", "other: 7"), module, "'luma_set' isn't set");
+  }
+  const auto adds = [&](const std::string& added, std::string_view message) { CheckError(Additions(added, kSum), module, message); };
+  {
+    // Integers have no filter, and only a pixel shader has a level of its own.
+    const std::string sample = kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
+    CheckError(Additions(Replaced(kLut, "kind: Texture3D", "kind: Texture3D, element_type: U32"), sample), module, "a texture of integers can't be sampled");
+    const Bytes vertex = Assemble(Replaced(Replaced(plain, "OpEntryPoint Fragment", "OpEntryPoint Vertex"), "OpExecutionMode %main OriginUpperLeft\n", ""));
+    CheckError(Additions(kLut, sample), vertex, "only a pixel shader has an implicit level of detail");
+    const auto indexed = Run(Additions("    inputs: [{handle: vertex, built_in: VertexIndex}]\n", kSum + "      emit: [{op: FMul, operands: [{capture: sum}, {op: ConvertSToF, type: F32, operands: [{resource: vertex}]}], replace_captured: sum}]\n"), vertex);
+    Check(indexed && indexed->modified, "an input of a vertex shader");
+    if (indexed) CheckValid(indexed->output_bytes, "an input of a vertex shader");
+  }
+  adds("", "it adds nothing");
+  adds("    textures: [{binding: 1}]\n", "needs a handle");
+  adds("    textures: [{handle: t}]\n", "'t' needs a binding");
+  adds("    textures: [{handle: t, binding: 1}]\n    samplers: [{handle: t, binding: 2}]\n", "the handle 't' is taken");
+  adds("    textures: [{handle: t, binding: 1, element_type: F16}]\n", "element_type must be F32, U32 or I32");
+  adds("    cbuffers: [{handle: c, binding: 1, size: 16}]\n", "needs fields");
+  adds("    inputs: [{handle: i, built_in: Layer}]\n", "'Layer' can't be added");
+  const auto emits = [&](const std::string& emit, std::string_view message) {
+    CheckError(Additions(kSettings + kLut + "    inputs: [{handle: position, built_in: FragCoord}]\n", kSum + "      emit: [{" + emit + ", replace_captured: sum}]\n"), module, message);
+  };
+  emits("resource: other", "the resource 'other' isn't added before");
+  emits("resource: settings, field: other", "'settings' has no field 'other'");
+  emits("resource: lut, field: gain", "'lut' isn't a cbuffer");
+  emits("resource: settings", "'settings' has no");
+  emits("resource: lut", "'lut' has no value of its own");
+  emits("capture: sum, field: gain", "a field needs the resource");
+  emits("capture: sum, components: rgb", "components are 1 to 4 of xyzw");
+  emits("constant: 1, type: F32, components: x", "a constant has no components");
+  emits("resource: position, type: F32", "only an op or a constant can have a type");
+  emits("function: other", "the function 'other' isn't declared before");
+  emits("op: FAdd, operands: [{resource: settings, field: gain, components: y}, {constant: 1}]", "a value of 1 components has no 'y'");
+  emits("op: ImageSampleImplicitLod, operands: [{capture: sum}, {resource: linear_clamp}, {capture: sum}]", "operand 0 isn't a resource");
+  emits("op: ImageSampleImplicitLod, operands: [{resource: linear_clamp}, {resource: linear_clamp}, {capture: sum}]", "'linear_clamp' isn't a texture");
+  emits("op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: lut}, {capture: sum, components: xyz}]", "'lut' isn't a sampler");
+  emits("op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum}]", "operand 2 has 4 components, not 3");
+  emits("op: ImageFetch, operands: [{resource: lut}, {capture: sum, components: xyz}, {constant: 0}]", "operand 1 has the wrong type");
+  emits("op: CompositeConstruct, operands: [{capture: sum}, {constant: 1}]", "more than 4 components");
+  emits("op: CompositeConstruct, operands: [{constant: 1}, {constant: 1}]", "all of its operands are constants");
+  emits("op: CompositeConstruct, operands: [{capture: sum}]", "2 to 4 operands");
+  emits("op: CompositeConstruct, operands: [{capture: sum, components: x}, {resource: settings, field: mode}]", "different types");
+  const auto declares = [&](const std::string& function, std::string_view message, const std::string& emit = "{function: f, operands: [{capture: sum}], replace_captured: sum}") {
+    CheckError(Additions(kSettings, kSum + "      emit: [" + emit + "]\n", "  - kind: declare_function\n    name: f\n" + function), module, message);
+  };
+  declares("    params: [a, a]\n    return: {capture: a}\n", "the parameter 'a' has no name or a taken one");
+  declares("    params: [a]\n    return: {capture: sum}\n", "return: 'sum' isn't captured or emitted before");
+  declares("    params: [a]\n    emit: [{capture: a}]\n    return: {capture: a}\n", "the emit '' has no name");
+  declares("    params: [a]\n    emit: [{name: b, capture: a, replace_captured: a}]\n    return: {capture: a}\n", "a function can't replace anything");
+  declares("    params: [a]\n    return: {function: f, operands: [{capture: a}]}\n", "the function 'f' isn't declared before");
+  declares("    params: [a]\n    return: {resource: settings, field: other}\n", "'settings' has no field 'other'");
+  declares("    params: [a, b]\n    return: {capture: a}\n", "'f' has 2 parameters, not 1");
+  declares("    params: [a]\n    return: {op: IAdd, operands: [{capture: a}, {constant: 1}]}\n", "in 'f': can't emit 'IAdd'");
+}
+
+// What a rule finds in textures and buffers, and what it tells the host.
+void CheckReads() {
+  const std::string text = Replaced(Module(Color(R"(%l = OpLoad %image %texture
+%s = OpLoad %sampler %linear
+%both = OpSampledImage %sampled %l %s
+%uv = OpVectorShuffle %vec2 %input %input 0 1
+%a = OpImageSampleImplicitLod %vec4 %both %uv
+%all = OpLoad %combined %texture2
+%b = OpImageSampleImplicitLod %vec4 %all %uv
+%row_pointer = OpAccessChain %u_vec4 %buffer %n1 %n2
+%row = OpLoad %vec4 %row_pointer
+%x_pointer = OpAccessChain %u_float %buffer %n2 %n1 %n3
+%x = OpLoad %float %x_pointer
+%c = OpFMul %vec4 %a %row
+%d = OpVectorTimesScalar %vec4 %b %x
+%sum = OpFAdd %vec4 %c %d
+%more = OpFAdd %vec4 %sum %one4
+OpStore %out %more
+%squared = OpFAdd %float %x %half
+%all4 = OpCompositeConstruct %vec4 %squared %squared %squared %squared
+OpStore %out1 %all4
+)"),
+                                           R"(%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%image_pointer = OpTypePointer UniformConstant %image
+%sampler = OpTypeSampler
+%sampler_pointer = OpTypePointer UniformConstant %sampler
+%sampled = OpTypeSampledImage %image
+%image2 = OpTypeImage %float 2D 2 0 0 1 Unknown
+%combined = OpTypeSampledImage %image2
+%combined_pointer = OpTypePointer UniformConstant %combined
+%three = OpConstant %int 3
+%rows = OpTypeArray %vec4 %three
+%matrix = OpTypeMatrix %vec4 4
+%block = OpTypeStruct %float %rows %matrix
+%block_pointer = OpTypePointer Uniform %block
+%u_vec4 = OpTypePointer Uniform %vec4
+%u_float = OpTypePointer Uniform %float
+%texture = OpVariable %image_pointer UniformConstant
+%texture2 = OpVariable %combined_pointer UniformConstant
+%linear = OpVariable %sampler_pointer UniformConstant
+%buffer = OpVariable %block_pointer Uniform
+)"),
+                                    "%void =", R"(OpDecorate %block Block
+OpDecorate %rows ArrayStride 16
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 16
+OpMemberDecorate %block 2 Offset 64
+OpMemberDecorate %block 2 ColMajor
+OpMemberDecorate %block 2 MatrixStride 16
+OpDecorate %texture DescriptorSet 1
+OpDecorate %texture Binding 3
+OpDecorate %texture2 DescriptorSet 0
+OpDecorate %texture2 Binding 5
+OpDecorate %linear DescriptorSet 1
+OpDecorate %linear Binding 4
+OpDecorate %buffer DescriptorSet 2
+OpDecorate %buffer Binding 6
+%void =)");
+  const Bytes module = Assemble(text);
+  CheckValid(module, "a module with resources");
+  const auto find = [&](const std::string& match, uint32_t matches, const std::string& what) { return Apply(Rule("      match: " + match + "\n"), module, what, matches); };
+  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 3}}]}", 1, "a texture");
+  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 5}}]}", 1, "a combined texture");
+  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 3}}]}", 0, "a texture of another set");
+  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 4}}]}", 0, "the sampler isn't the texture");
+  find("{op: FMul, operands: [{resource: {set: 2, binding: 6}}]}", 2, "values of a buffer");
+  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 60]}}]}", 1, "a row of an array");
+  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 64]}}]}", 0, "another row");
+  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "a number of a matrix");
+  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [92, 92, 92]}}]}", 0, "offsets for another number of components");
+  {
+    // The numbers of a row major matrix: the column is 4 bytes further, the row 16.
+    const Bytes rows = Assemble(Replaced(text, "ColMajor", "RowMajor"));
+    CheckValid(rows, "a row major matrix");
+    Apply(Rule("      match: {op: FMul, operands: [{resource: {set: 2, binding: 6, offset: 116}}]}\n"), rows, "a number of a row major matrix");
+  }
+  find("{op: FAdd, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "one number of a matrix");
+  find("{op: FAdd, operands: [{resource: {set: 2, binding: 6, offset: [92, 92]}}]}", 0, "more offsets than components");
+  const RecipeReport textures = find("{op: ImageSampleImplicitLod, capture: texel, operands: [{resource: {set: 1, binding: 3}, capture: texture}]}", 1, "a captured texture");
+  const auto exported = textures.resource_usage.find("texture");
+  Check(exported != textures.resource_usage.end() && exported->second.binding_class == dxp::BindingClass::Texture && exported->second.register_index == 3U && exported->second.space == 1U && !textures.resource_usage.contains("texel"), "where a captured texture is");
+  const RecipeReport rows = find("{op: FMul, capture: product, operands: [{resource: {set: 2, binding: 6, offset: 92}, capture: factor}]}", 1, "a captured value of a buffer");
+  Check(rows.resource_usage.contains("factor") && rows.resource_usage.at("factor").binding_class == dxp::BindingClass::CBuffer && rows.resource_usage.at("factor").space == 2U && !rows.resource_usage.contains("product"), "where a captured value of a buffer is");
+  const RecipeReport constants = find("{op: FAdd, operands: [{op: FAdd}, {op: constant, capture: offset}]}", 1, "a captured constant");
+  const auto immediate = constants.immediate_values.find("offset");
+  Check(immediate != constants.immediate_values.end() && immediate->second.type == dxp::ComponentType::F32 && immediate->second.raw_values == std::vector<uint64_t>(4, 0x3F800000U), "what a captured constant is");
+  const auto error = [&](const std::string& operand, std::string_view message) { CheckError(Rule("      match: {op: FMul, operands: [" + operand + "]}\n"), module, message); };
+  error("{resource: {set: 2, binding: 6}, constant: 1}", "a pattern with a resource has no op");
+  error("{resource: {set: 2, binding: 6}, op: FMul}", "a pattern with a resource has no op");
+  error("{resource: {set: 2, binding: 6, offset: missing}}", "'missing' isn't set");
+  error("{resource: {set: 2, binding: 6, offset: [1, 2, 3, 4, 5]}}", "1 to 4 components");
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 void CheckErrors() {
@@ -753,8 +1115,8 @@ void CheckErrors() {
   error(match + "[{capture: color}]\n", "emit replaces nothing");
   error(match + "[{capture: other, replace_captured: clamped}]\n", "'other' isn't captured or emitted before");
   error(match + "[{capture: color, replace_captured: other}]\n", "replace_captured 'other'");
-  error(match + "[{capture: color, op: FNegate, replace_captured: clamped}]\n", "one of op, capture and constant");
-  error(match + "[{op: ImageSampleImplicitLod, replace_captured: clamped}]\n", "can't be emitted");
+  error(match + "[{capture: color, op: FNegate, replace_captured: clamped}]\n", "one of op, function, capture, constant and resource");
+  error(match + "[{op: ImageGather, replace_captured: clamped}]\n", "can't be emitted");
   error(match + "[{op: FAdd, operands: [{capture: color}], replace_captured: clamped}]\n", "'FAdd' has 2 operands, not 1");
   error(match + "[{op: ConvertFToU, operands: [{capture: color}], replace_captured: clamped}]\n", "needs a type");
   error(match + "[{op: FNegate, type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "has the type of its operands");
@@ -807,16 +1169,16 @@ const std::string kScale = Rule(R"(      match: {op: FMul, capture: product}
 )");
 
 // Broken modules may be patched or not, but there is always an end, and an error has a message.
-void CheckBroken(const std::string& text) {
+void CheckBroken(const std::string& text, const std::vector<std::string>& recipes) {
   const std::vector<uint32_t> words = ToWords(Assemble(text));
-  const auto unclamp = Recipe::ParseFromText(kUnclamp);
-  const auto scale = Recipe::ParseFromText(kScale);
+  std::vector<Recipe> parsed;
+  for (const std::string& recipe : recipes) parsed.push_back(*Recipe::ParseFromText(recipe));
   for (size_t i = 0; i < words.size(); ++i) {
     for (const uint32_t value : {0U, 0xFFFFFFFFU, words[i] + 1, words[i] - 1, words[i] ^ 0x10000U, words[i] ^ 0x20U}) {
       std::vector<uint32_t> changed = words;
       changed[i] = value;
-      for (const auto* recipe : {&*unclamp, &*scale}) {
-        const auto report = recipe->Execute(ToBytes(changed));
+      for (const Recipe& recipe : parsed) {
+        const auto report = recipe.Execute(ToBytes(changed));
         if (!report) Check(!report.error().empty(), "an error has a message");
       }
     }
@@ -867,9 +1229,13 @@ int main(int argc, char** argv) {
   CheckEmission();
   CheckSteps();
   CheckResources(argv[1]);
+  CheckAdditions(argv[1]);
+  CheckReads();
   CheckErrors();
-  CheckBroken(kWhole);
-  CheckBroken(ReadText(std::filesystem::path(argv[1]) / "dxvk3_3.spvasm"));
+  const std::filesystem::path folder = argv[1];
+  CheckBroken(kWhole, {kUnclamp, kScale});
+  CheckBroken(ReadText(folder / "dxvk3_3.spvasm"), {kUnclamp, kScale});
+  CheckBroken(ReadText(folder / "material.spvasm"), {ReadText(folder.parent_path().parent_path() / "recipes" / "spirv_material_hdr.recipe.yml")});
   if (argc > 2) CheckFolder(argv[2]);
   if (failures == 0) std::cout << "spirv_recipe_test passed\n";
   return failures == 0 ? 0 : 1;

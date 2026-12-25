@@ -1,8 +1,10 @@
 #include <dxp/spirv/step/ApplyRuleStep.hpp>
 
+#include <DirectXPackedVector.h>
 #include <spirv/unified1/spirv.h>
 
 #include <algorithm>
+#include <bit>
 #include <expected>
 #include <format>
 #include <map>
@@ -36,8 +38,25 @@ void CollectCaptures(const EmitValue& value, std::vector<std::string>& names) {
   for (const EmitValue& operand : value.operands) CollectCaptures(operand, names);
 }
 
-EmitValue ValueOf(const EmitPattern& pattern) {
-  return {.op = pattern.op, .capture = pattern.capture, .constant = pattern.constant, .type = pattern.type, .operands = pattern.operands};
+uint64_t BitsOf(dxp::ComponentType type, double value) {
+  switch (type) {
+    case dxp::ComponentType::F16:
+      return DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(value));
+    case dxp::ComponentType::F32:
+      return std::bit_cast<uint32_t>(static_cast<float>(value));
+    case dxp::ComponentType::F64:
+      return std::bit_cast<uint64_t>(value);
+    case dxp::ComponentType::I8:
+      return static_cast<uint8_t>(static_cast<int64_t>(value));
+    case dxp::ComponentType::I16:
+      return static_cast<uint16_t>(static_cast<int64_t>(value));
+    case dxp::ComponentType::I32:
+      return static_cast<uint32_t>(static_cast<int64_t>(value));
+    case dxp::ComponentType::I64:
+      return static_cast<uint64_t>(static_cast<int64_t>(value));
+    default:
+      return static_cast<uint64_t>(value);
+  }
 }
 
 /// @brief The first place where the result of an instruction can be used.
@@ -61,9 +80,9 @@ class Rewrite {
   std::expected<void, std::string> Apply(std::map<Component, Component>& redirected) {
     const auto place = FindPlace();
     if (!place) return std::unexpected(place.error());
-    const EmitContext emit{.program = program_, .before = *place, .owner = owner_, .variables = ctx_.variables, .resolve = [this](const std::string& name) { return FindValue(name); }};
+    const EmitContext emit{.execution = ctx_, .program = program_, .before = *place, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }};
     for (const EmitPattern& pattern : rule_.emit) {
-      auto value = Emit(ValueOf(pattern), emit);
+      auto value = Emit(pattern, emit);
       if (!value) return std::unexpected(std::move(value.error()));
       if (!pattern.replace_captured.empty()) {
         if (auto replaced = Replace(pattern.replace_captured, *value, emit, redirected); !replaced) return replaced;
@@ -112,7 +131,7 @@ class Rewrite {
     std::vector<uint32_t> places;
     std::vector<std::string> names;
     for (const EmitPattern& pattern : rule_.emit) {
-      CollectCaptures(ValueOf(pattern), names);
+      CollectCaptures(pattern, names);
       if (pattern.replace_captured.empty() || rule_.match.feeds) continue;
       const auto id = FindReplaced(pattern.replace_captured);
       if (!id) return std::unexpected(id.error());
@@ -160,9 +179,36 @@ class Rewrite {
   std::map<std::string, EmittedValue> emitted_;
 };
 
+/// @brief Tells the host about captured constants and descriptors.
+void Export(const std::string& name, const std::vector<Component>& components, ExecutionContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  dxp::ImmediateValue immediate{.name = name, .type = program.ScalarType(program.TypeAt(program.TypeOf(components[0].id), components[0].path))};
+  for (const Component& component : components) {
+    if (const auto number = program.ConstantValue(component)) immediate.raw_values.push_back(BitsOf(immediate.type, *number));
+  }
+  if (immediate.raw_values.size() == components.size()) {
+    ctx.immediate_exports[name] = std::move(immediate);
+    return;
+  }
+  const auto resource = program.FindResource(program.Trace(components[0]));
+  if (!resource) return;
+  const Instruction& variable = program.Instructions()[program.FindDefinition(resource->variable)];
+  const Instruction* type = program.FindDescriptorType(variable);
+  dxp::ResourceUsage usage{.handle = name, .register_index = resource->binding, .space = resource->set};
+  if (variable.operands[0] == SpvStorageClassStorageBuffer || (type != nullptr && type->opcode == SpvOpTypeImage && type->operands[5] == 2)) {
+    usage.binding_class = BindingClass::Uav;
+  } else if (variable.operands[0] == SpvStorageClassUniform) {
+    usage.binding_class = type != nullptr && program.FindDecoration(type->id, SpvDecorationBufferBlock) ? BindingClass::Uav : BindingClass::CBuffer;
+  } else {
+    usage.binding_class = type != nullptr && type->opcode == SpvOpTypeSampler ? BindingClass::Sampler : BindingClass::Texture;
+  }
+  ctx.resource_exports[name] = std::move(usage);
+}
+
 void PublishCaptures(const std::vector<MatchResult>& matches, ExecutionContext& ctx) {
   for (const MatchResult& match : matches) {
     for (const auto& [name, components] : match.captures) {
+      Export(name, components, ctx);
       const auto [it, added] = ctx.captures.try_emplace(name, CapturedValue{.components = components});
       if (!added && it->second.components != components) it->second.ambiguous = true;
     }
@@ -209,6 +255,13 @@ std::expected<void, std::string> Validate(const ApplyRuleStep& step, ValidationC
   if (!ctx.names.insert(step.name).second) return std::unexpected("the name '" + step.name + "' is taken by another step");
   if (auto valid = ValidateCondition<ApplyRuleStep::Results>(step.condition, ctx); !valid) return valid;
   return ValidateRule(step.rule, ctx);
+}
+
+std::expected<void, std::string> ResolveCBufferReferences(const ApplyRuleStep& step, const dxp::detail::CBufferLayouts& layouts) {
+  for (const EmitPattern& emit : step.rule.emit) {
+    if (auto valid = ValidateFields(emit, layouts); !valid) return valid;
+  }
+  return {};
 }
 
 std::string DescribeOutcome(const ApplyRuleStep& step, const dxp::ApplyRuleResults& results, const ExecutionContext& /*ctx*/) {

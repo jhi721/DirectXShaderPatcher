@@ -35,6 +35,12 @@ std::expected<void, std::string> AddCapture(const std::string& name, const Valid
 }
 
 std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, const ValidationContext& ctx, Names& captures) {
+  if (pattern.resource) {
+    if (!pattern.op.empty() || pattern.constant || !pattern.operands.empty()) return std::unexpected("a pattern with a resource has no op, constant or operands");
+    if (pattern.resource->offset) {
+      if (auto valid = ValidateConstant(*pattern.resource->offset); !valid) return valid;
+    }
+  }
   if (!pattern.op.empty()) {
     if (pattern.constant) return std::unexpected(std::format("a pattern has either a constant or the op '{}'", pattern.op));
     if (auto valid = common::ValidateMatchOp(pattern.op, pattern.operands.size(), !pattern.capture.empty(), false); !valid) return valid;
@@ -54,27 +60,30 @@ std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, co
   return {};
 }
 
-/// @brief For EmitValue and EmitPattern.
-template <typename Value>
-std::expected<void, std::string> ValidateEmit(const Value& value, const ValidationContext& ctx, const Names& captures, const Names& emits) {
-  const int kinds = static_cast<int>(!value.op.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value());
-  if (kinds != 1) return std::unexpected("an emitted value needs one of op, capture and constant");
+/// @brief `captures`: what it can name, with the earlier emits.
+std::expected<void, std::string> ValidateEmit(const EmitValue& value, const ValidationContext& ctx, const Names& captures) {
+  const int kinds = static_cast<int>(!value.op.empty()) + static_cast<int>(!value.function.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value()) + static_cast<int>(!value.resource.empty());
+  if (kinds != 1) return std::unexpected("an emitted value needs one of op, function, capture, constant and resource");
   if (!value.op.empty()) {
     if (auto valid = common::ValidateEmitOp(value.op, value.operands.size(), value.type.has_value()); !valid) return valid;
+  } else if (!value.function.empty()) {
+    const auto params = ctx.template_params.find(value.function);
+    if (params == ctx.template_params.end()) return std::unexpected(std::format("the function '{}' isn't declared before", value.function));
+    if (params->second.size() != value.operands.size()) return std::unexpected(std::format("'{}' has {} parameters, not {}", value.function, params->second.size(), value.operands.size()));
   } else if (!value.operands.empty()) {
-    return std::unexpected("an emitted value with operands needs an op");
+    return std::unexpected("an emitted value with operands needs an op or a function");
   }
-  if (!value.capture.empty()) {
-    if (value.type) return std::unexpected("a captured value has its own type");
-    if (!captures.contains(value.capture) && !emits.contains(value.capture) && !ctx.operand_captures.contains(value.capture)) {
-      return std::unexpected(std::format("'{}' isn't captured or emitted before", value.capture));
-    }
-  }
+  if (value.type && value.op.empty() && !value.constant) return std::unexpected("only an op or a constant can have a type");
+  if (!value.resource.empty() && !ctx.handles.contains(value.resource)) return std::unexpected(std::format("the resource '{}' isn't added before", value.resource));
+  if (!value.field.empty() && value.resource.empty()) return std::unexpected("a field needs the resource it is in");
+  if (value.components.size() > 4 || value.components.find_first_not_of("xyzw") != std::string::npos) return std::unexpected("components are 1 to 4 of xyzw");
+  if (!value.components.empty() && value.constant) return std::unexpected("a constant has no components to pick");
+  if (!value.capture.empty() && !captures.contains(value.capture)) return std::unexpected(std::format("'{}' isn't captured or emitted before", value.capture));
   if (value.constant) {
     if (auto valid = ValidateConstant(*value.constant); !valid) return valid;
   }
   for (const EmitValue& operand : value.operands) {
-    if (auto valid = ValidateEmit(operand, ctx, captures, emits); !valid) return valid;
+    if (auto valid = ValidateEmit(operand, ctx, captures); !valid) return valid;
   }
   return {};
 }
@@ -120,22 +129,47 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContex
     return std::unexpected("feeds: components are some of xyzw");
   }
 
-  Names emits;
+  Names known = captures;  // With those of earlier steps, and the emits.
+  known.insert(ctx.operand_captures.begin(), ctx.operand_captures.end());
   bool replaces = false;
   for (const EmitPattern& emit : rule.emit) {
-    if (auto valid = ValidateEmit(emit, ctx, captures, emits); !valid) return valid;
+    if (auto valid = ValidateEmit(emit, ctx, known); !valid) return valid;
     if (!emit.replace_captured.empty()) {
       replaces = true;
       if (!captures.contains(emit.replace_captured)) return std::unexpected(std::format("replace_captured '{}' isn't captured by this rule", emit.replace_captured));
       if (match.feeds && emit.replace_captured != match.capture) return std::unexpected("with feeds only the capture of the matched instruction can be replaced");
     }
-    if (emit.name.empty()) continue;
-    if (captures.contains(emit.name) || ctx.operand_captures.contains(emit.name) || !emits.insert(emit.name).second) {
-      return std::unexpected(std::format("the name '{}' of an emit is taken", emit.name));
-    }
+    if (!emit.name.empty() && !known.insert(emit.name).second) return std::unexpected(std::format("the name '{}' of an emit is taken", emit.name));
   }
   if (!rule.emit.empty() && !replaces) return std::unexpected("emit replaces nothing: one needs replace_captured");
   ctx.operand_captures.insert(captures.begin(), captures.end());
+  return {};
+}
+
+std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& step, ValidationContext& ctx) {
+  Names known;
+  for (const std::string& param : step.params) {
+    if (param.empty() || !known.insert(param).second) return std::unexpected(std::format("the parameter '{}' has no name or a taken one", param));
+  }
+  for (const EmitPattern& emit : step.emit) {
+    if (auto valid = ValidateEmit(emit, ctx, known); !valid) return valid;
+    if (!emit.replace_captured.empty()) return std::unexpected("a function can't replace anything");
+    if (emit.name.empty() || !known.insert(emit.name).second) return std::unexpected(std::format("the emit '{}' has no name or a taken one", emit.name));
+  }
+  if (auto valid = ValidateEmit(step.result, ctx, known); !valid) return std::unexpected("return: " + valid.error());
+  ctx.template_params[step.name] = step.params;
+  return {};
+}
+
+std::expected<void, std::string> ValidateFields(const EmitValue& value, const dxp::detail::CBufferLayouts& layouts) {
+  if (!value.field.empty() && !value.resource.empty()) {
+    const auto layout = layouts.find(value.resource);
+    if (layout == layouts.end()) return std::unexpected(std::format("'{}' isn't a cbuffer that is added before", value.resource));
+    if (layout->second.FindField(value.field) == nullptr) return std::unexpected(std::format("'{}' has no field '{}'", value.resource, value.field));
+  }
+  for (const EmitValue& operand : value.operands) {
+    if (auto valid = ValidateFields(operand, layouts); !valid) return valid;
+  }
   return {};
 }
 

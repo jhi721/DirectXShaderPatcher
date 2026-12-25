@@ -24,6 +24,8 @@ struct Node {
   std::string capture;
   std::string match_capture;
   std::optional<std::vector<double>> constant;
+  std::optional<ResourcePattern> resource;
+  std::vector<double> offsets;  ///< Of the resource.
   std::vector<Node> operands;
   std::vector<Node> alternatives;  ///< For a group: any of them.
 };
@@ -112,6 +114,12 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
       if (!constant) return std::unexpected(std::move(constant.error()));
       node.constant = std::move(*constant);
     }
+    node.resource = pattern.resource;
+    if (pattern.resource && pattern.resource->offset) {
+      auto offsets = ResolveConstant(*pattern.resource->offset, variables);
+      if (!offsets) return std::unexpected(std::move(offsets.error()));
+      node.offsets = std::move(*offsets);
+    }
   }
   std::vector<Node> operands;
   for (const ValuePattern& operand : pattern.operands) {
@@ -194,6 +202,7 @@ class Matcher {
       if (!node.match_capture.empty() && !IsCaptured(node.match_capture, goal, captures)) return false;
       if (node.any_constant && !ctx_.program.ConstantValue(value)) return false;
       if (node.constant && !IsConstant(*node.constant, goal)) return false;
+      if (node.resource && !IsResource(node, goal)) return false;
       if (!node.capture.empty()) captures[node.capture] = {value};
       if (!node.alternatives.empty()) {
         return std::ranges::any_of(node.alternatives, [&](const Node& alternative) {
@@ -283,6 +292,14 @@ class Matcher {
     if (captured == nullptr || (captured->size() != 1 && captured->size() != goal.width)) return false;
     const Component wanted = ctx_.program.Trace((*captured)[captured->size() == 1 ? 0 : goal.lane]);
     return wanted == goal.value[0];
+  }
+
+  bool IsResource(const Node& node, const Goal& goal) const {
+    const auto read = ctx_.program.FindResource(goal.value[0]);
+    if (!read || read->set != node.resource->set || read->binding != node.resource->binding) return false;
+    if (node.offsets.empty()) return true;
+    if (node.offsets.size() != 1 && node.offsets.size() != goal.width) return false;
+    return read->offset && *read->offset == node.offsets[node.offsets.size() == 1 ? 0 : goal.lane];
   }
 
   bool IsConstant(const std::vector<double>& wanted, const Goal& goal) const {

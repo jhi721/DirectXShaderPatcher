@@ -27,12 +27,11 @@ variables. So a pattern describes a calculation, not a sequence of instructions.
 | kind | Purpose |
 |---|---|
 | `apply_rule` | Matches a calculation and rewrites it, or only captures values without `emit` |
+| `add_resource` | Declares textures, uniform buffers, samplers and built-in inputs that later rules can read |
+| `declare_function` | Names a calculation that later rules can emit |
 | `check_shader_version` | Matches when the module has the SPIR-V version `major`.`minor` |
 | `check_opcode_count` | Counts the instructions named in `opcodes` |
 | `check_resource_count` | Counts descriptors: `textures` (combined ones too), `samplers`, `cbuffers`, `uavs`, `total`. An array counts once |
-
-There are no steps yet that add resources or functions, and rules can't read
-textures or buffers that the shader doesn't read already.
 
 [Conditions](sm6_recipe_schema.md#conditions) use the results of earlier steps,
 for example `condition: {is: count.FMul}`.
@@ -82,7 +81,8 @@ GLSL.std.450 (`GLSL.Exp2`). Some names stand for what compilers use for the same
 | `op` | what calculates the value; without it any value fits |
 | `operands` | patterns for the first operands, the others are ignored. Two that can change places (`FMul`, `FAdd`, ...) match either way |
 | `constant` | a number, the name of an `env` variable, or a list of 1 to 4 of them, one for each component. Compared at the precision of the module's type |
-| `capture` | names the value, for `emit` and for later steps |
+| `resource` | what a descriptor has, see below |
+| `capture` | names the value, for `emit` and for later steps. A captured constant is reported in `RecipeReport::immediate_values`, one of a descriptor in `resource_usage` |
 | `match_capture` | the value has to be the one captured before, by an earlier operand or step |
 
 A value is followed to where it is calculated, component by component: through
@@ -92,6 +92,19 @@ of a matched instruction have to match.
 
 Function calls aren't followed yet, so a value that a function returns or gets
 as a parameter matches only a pattern without `op`.
+
+`resource: {set: 0, binding: 14}` fits a texture, a sampler, or a value of a buffer.
+For a value of a buffer `offset` says where it is, in bytes: a number, or a list with
+one for each component. It follows the decorations of the module, so it's the same
+as in D3D and doesn't depend on how the compiler splits the buffer into members:
+
+```yaml
+match:
+  op: FMul
+  operands:
+    - { op: ImageSampleImplicitLod, operands: [{ resource: { set: 0, binding: 3 } }] }
+    - { resource: { set: 0, binding: 0, offset: [16, 20, 24] }, capture: tint } # cb0[1].xyz
+```
 
 ### `feeds`
 
@@ -120,15 +133,27 @@ replaced then.
 
 ### `emit`
 
-Each entry, and each operand, is one of `op`, `capture` or `constant`.
+Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` or
+`resource`.
 
 - `capture` is a captured value or the `name` of an earlier entry.
 - Operands need the same type; constants get it from the others. `type` is only for
   conversions (`ConvertFToU`, `Bitcast`, ...), which need it, and for constants
   that aren't an operand.
 - Numbers and vectors can be mixed: a number is used for every component.
-- Only instructions that calculate a number from numbers can be emitted, not
-  samples, loads or stores.
+- `components: zyx` takes these components of the value, also of an `op` or a `function`.
+- `resource` with `field` reads a field of an added cbuffer, without one it is an
+  added input. `function` calls a declared one, with `operands` for its parameters.
+- Most instructions that calculate a number from numbers can be emitted, and these:
+
+| op | operands |
+|---|---|
+| `CompositeConstruct` | 2 to 4 numbers or vectors, for a vector of all of their components |
+| `ImageSampleImplicitLod` | an added texture, an added sampler, the coordinate. Pixel shaders only |
+| `ImageSampleExplicitLod` | the same and the mip level |
+| `ImageFetch` | an added texture, the coordinate and the mip level, as integers |
+
+  Reads of a texture have 4 components. A layer is the last component of the coordinate.
 - `replace_captured` names a capture of this rule. Without `feeds`, everything that
   uses it gets the new value, except the instructions of the match itself. It has
   to be the whole result of one instruction.
@@ -144,6 +169,73 @@ don't fit, or when a captured value isn't calculated on every way to the place
 where it is needed. A broken or cut module is an error too.
 
 DXP doesn't run a validator over the result. Use `spirv-val` when writing a recipe.
+
+## `add_resource`
+
+```yaml
+version: 1
+env:
+  added_set: 7
+steps:
+  - kind: add_resource
+    name: add_lut
+    textures:
+      - { handle: lut, set: added_set, binding: 45, kind: Texture3D }
+    samplers:
+      - { handle: linear_clamp, set: added_set, binding: 33 }
+    cbuffers:
+      - handle: settings
+        set: added_set
+        binding: 13
+        type: Settings
+        fields:
+          - { name: strength, type: F32, default: 1 }
+          - { name: tint, type: F32, width: 3 }
+    inputs:
+      - { handle: position, built_in: FragCoord }
+  - kind: apply_rule
+    name: grade
+    rule:
+      match: { op: saturate, capture: clamped, feeds: { output: 0, components: xyz } }
+      emit:
+        - { name: graded, op: ImageSampleExplicitLod, operands: [{ resource: lut }, { resource: linear_clamp }, { capture: clamped, components: xyz }, { constant: 0 }] }
+        - { name: tinted, op: FMul, operands: [{ capture: graded, components: xyz }, { resource: settings, field: tint }] }
+        - { op: CompositeConstruct, operands: [{ capture: tinted }, { capture: clamped, components: w }], replace_captured: clamped }
+```
+
+| list | fields |
+|---|---|
+| `textures` | `kind` (`Texture2D` by default, `Texture2DArray`, `Texture3D`, `TextureCube`), `element_type` (`F32` by default, `U32`, `I32`) |
+| `cbuffers` | `fields` (required), `type`, `size`: as in [resource declarations](resource_declarations.md#cbuffer-fields) |
+| `samplers` | |
+| `inputs` | `built_in`: `FragCoord`, `FrontFacing` (pixel shaders), `VertexIndex`, `InstanceIndex` (vertex shaders), `WorkgroupId`, `LocalInvocationId`, `GlobalInvocationId` (compute shaders). One that the shader has already is used |
+
+- Textures, cbuffers and samplers have a `handle`, `set` (0 by default), `binding`
+  (required, as a free one can't be known: the pipeline layout is the host's) and
+  [`meta`](resource_declarations.md). `set` and `binding` can be the name of an `env` variable.
+- The handle is also the variable's `OpName`.
+- Vulkan has one set of numbers for all kinds. A binding that is another kind of
+  resource in the module is an error, two variables of the same kind can share one.
+- The host adds the bindings to the pipeline layout. `RecipeReport::new_bindings` has
+  them: `register_index` is the binding, `space` the set.
+- With `required: false` the step leaves out what can't be added, with a warning.
+
+## `declare_function`
+
+```yaml
+- kind: declare_function
+  name: blend
+  params: [a, b, factor]
+  emit:
+    - { name: rest, op: FSub, operands: [{ constant: 1 }, { capture: factor }] }
+    - { name: first, op: FMul, operands: [{ capture: a }, { capture: rest }] }
+  return: { op: mad, operands: [{ capture: b }, { capture: factor }, { capture: first }] }
+```
+
+`emit: [{function: blend, operands: [{capture: x}, {capture: y}, {constant: 0.5, type: F32}], ...}]`
+calls it. The parameters are the only captures the function has, and they have no
+type: its instructions are made where it is called, so the same function works on
+numbers and vectors. It can call functions that are declared before it.
 
 ## C++
 

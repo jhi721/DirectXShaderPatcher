@@ -172,9 +172,7 @@ int RunInspectCommand(const char* backend, const char* recipe_path) {
     std::visit([&](const auto& v) { std::cout << "  " << name << " = " << std::boolalpha << v << "\n"; }, value);
   }
 
-  // SPIR-V recipes don't declare resources.
-  std::vector<dxp::ResourceDeclaration> declarations;
-  if constexpr (requires { recipe.GetDeclaredResources(); }) declarations = recipe.GetDeclaredResources();
+  const auto declarations = recipe.GetDeclaredResources();
   std::cout << "resources:" << (declarations.empty() ? " none\n" : "\n");
   for (const auto& declaration : declarations) {
     const auto [class_name, register_letter] = BindingClassName(declaration.binding_class);
