@@ -275,6 +275,15 @@ endfunction()
 dxp_add_spirv_test(spirv_program_test "${DXP_SPIRV_HEADERS_DIR}/spirv/unified1")
 dxp_add_spirv_test(spirv_recipe_test "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv")
 
+if(NOT DXP_ARCH STREQUAL "x86")
+    set(SPIRV_CLI_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/recipes/spirv_unclamp.recipe.yml")
+    add_test(NAME dxp_validate_spirv_recipe COMMAND dxp spirv validate "${SPIRV_CLI_RECIPE}")
+    add_test(NAME dxp_inspect_spirv_recipe COMMAND dxp spirv inspect "${SPIRV_CLI_RECIPE}")
+    add_test(NAME dxp_patch_spirv_recipe COMMAND dxp spirv patch "${SPIRV_CLI_RECIPE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv/dxc_1.spv" "${CMAKE_CURRENT_BINARY_DIR}/test-output/dxc_1.unclamp.cli.patched.spv")
+    set_tests_properties(dxp_patch_spirv_recipe PROPERTIES PASS_REGULAR_EXPRESSION "Patched SPIR-V shader")
+endif()
+
 # Benchmarks (conditional)
 if(DXP_BUILD_BENCHMARKS)
     add_executable(sm5_benchmarks

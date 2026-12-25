@@ -1,0 +1,13 @@
+version: 1
+steps:
+  - kind: apply_rule
+    name: remove_output_clamp
+    match_mode: match_all
+    rule:
+      match:
+        op: saturate
+        capture: clamped
+        operands: [{ capture: color }]
+        feeds: { output: 0, components: xyz }
+      emit:
+        - { capture: color, replace_captured: clamped }

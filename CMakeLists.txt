@@ -467,7 +467,7 @@ if(DXP_BUILD_RESHADE_ADDON AND WIN32)
     target_link_libraries(dxp_reshade_addon PRIVATE dxpatcher)
 endif()
 
-# Schema generator — regenerates docs/sm*_recipe_schema.json from the glaze meta
+# Schema generator — regenerates docs/*_recipe_schema.json from the glaze meta
 # that defines the actual YAML surface. Run as `gen_schema --check` in CI to keep
 # the committed schemas in sync (see the schema_sync ctest).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_schema.cpp" AND NOT DXP_ARCH STREQUAL "x86")
@@ -504,14 +504,19 @@ endif()
         @ONLY
     )
 
-    # Install public headers — SM5 always, SM6 x64 only (SM6 requires DXC/LLVM)
+    # Install public headers — SM5 and SPIR-V always, SM6 x64 only (SM6 requires DXC/LLVM)
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/dxp/spirv/"
+        DESTINATION "${DXP_SDK_ROOT}/${DXP_ARCH_SUBDIR}/include/dxp/spirv"
+        COMPONENT ${DXP_SDK_COMPONENT}
+    )
     install(
         DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/dxp/sm5/"
         DESTINATION "${DXP_SDK_ROOT}/${DXP_ARCH_SUBDIR}/include/dxp/sm5"
         COMPONENT ${DXP_SDK_COMPONENT}
     )
     if(DXP_ARCH STREQUAL "x86")
-        # x86: SM5 only, no DXC/LLVM
+        # x86: no SM6, no DXC/LLVM
     else()
         install(
             DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/dxp/sm6/"

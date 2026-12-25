@@ -1,0 +1,554 @@
+{
+   "type": "object",
+   "properties": {
+      "env": {
+         "type": "object",
+         "additionalProperties": {
+            "$ref": "#/$defs/std::variant<bool,int32_t,uint32_t,int64_t,uint64_t,double>"
+         }
+      },
+      "meta": {
+         "description": "Opaque metadata for hosts: any YAML value, reported verbatim and never interpreted by DXP."
+      },
+      "steps": {
+         "type": "array",
+         "items": {
+            "type": "object",
+            "oneOf": [
+               {
+                  "type": "object",
+                  "properties": {
+                     "condition": {
+                        "$ref": "#/$defs/dxp::ConditionData"
+                     },
+                     "kind": {
+                        "const": "apply_rule"
+                     },
+                     "match_mode": {
+                        "type": "string",
+                        "oneOf": [
+                           {
+                              "title": "first",
+                              "const": "first"
+                           },
+                           {
+                              "title": "last",
+                              "const": "last"
+                           },
+                           {
+                              "title": "match_all",
+                              "const": "match_all"
+                           }
+                        ]
+                     },
+                     "name": {
+                        "type": "string"
+                     },
+                     "required": {
+                        "type": "boolean"
+                     },
+                     "rule": {
+                        "type": "object",
+                        "properties": {
+                           "emit": {
+                              "type": "array",
+                              "items": {
+                                 "type": "object",
+                                 "properties": {
+                                    "capture": {
+                                       "type": "string"
+                                    },
+                                    "constant": {
+                                       "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
+                                    },
+                                    "name": {
+                                       "type": "string"
+                                    },
+                                    "op": {
+                                       "type": "string"
+                                    },
+                                    "operands": {
+                                       "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitValue>"
+                                    },
+                                    "replace_captured": {
+                                       "type": "string"
+                                    },
+                                    "type": {
+                                       "$ref": "#/$defs/dxp::ComponentType"
+                                    }
+                                 },
+                                 "additionalProperties": false
+                              }
+                           },
+                           "match": {
+                              "type": "object",
+                              "properties": {
+                                 "capture": {
+                                    "type": "string"
+                                 },
+                                 "feeds": {
+                                    "type": "object",
+                                    "properties": {
+                                       "components": {
+                                          "type": "string"
+                                       },
+                                       "output": {
+                                          "$ref": "#/$defs/uint32_t"
+                                       }
+                                    },
+                                    "additionalProperties": false
+                                 },
+                                 "op": {
+                                    "type": "string"
+                                 },
+                                 "operands": {
+                                    "$ref": "#/$defs/std::vector<dxp::spirv::step::ValuePattern>"
+                                 }
+                              },
+                              "additionalProperties": false
+                           }
+                        },
+                        "additionalProperties": false
+                     }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                     "kind"
+                  ],
+                  "title": "apply_rule"
+               },
+               {
+                  "type": "object",
+                  "properties": {
+                     "condition": {
+                        "$ref": "#/$defs/dxp::ConditionData"
+                     },
+                     "kind": {
+                        "const": "check_opcode_count"
+                     },
+                     "name": {
+                        "type": "string"
+                     },
+                     "opcodes": {
+                        "type": "array",
+                        "items": {
+                           "type": "string"
+                        }
+                     },
+                     "required": {
+                        "type": "boolean"
+                     }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                     "kind"
+                  ],
+                  "title": "check_opcode_count"
+               },
+               {
+                  "type": "object",
+                  "properties": {
+                     "condition": {
+                        "$ref": "#/$defs/dxp::ConditionData"
+                     },
+                     "kind": {
+                        "const": "check_resource_count"
+                     },
+                     "name": {
+                        "type": "string"
+                     },
+                     "required": {
+                        "type": "boolean"
+                     }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                     "kind"
+                  ],
+                  "title": "check_resource_count"
+               },
+               {
+                  "type": "object",
+                  "properties": {
+                     "condition": {
+                        "$ref": "#/$defs/dxp::ConditionData"
+                     },
+                     "kind": {
+                        "const": "check_shader_version"
+                     },
+                     "major": {
+                        "$ref": "#/$defs/int32_t"
+                     },
+                     "minor": {
+                        "$ref": "#/$defs/int32_t"
+                     },
+                     "name": {
+                        "type": "string"
+                     },
+                     "required": {
+                        "type": "boolean"
+                     }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                     "kind"
+                  ],
+                  "title": "check_shader_version"
+               }
+            ]
+         }
+      },
+      "version": {
+         "$ref": "#/$defs/uint32_t"
+      }
+   },
+   "additionalProperties": false,
+   "$defs": {
+      "dxp::ComponentType": {
+         "type": "string",
+         "oneOf": [
+            {
+               "title": "Invalid",
+               "const": "Invalid"
+            },
+            {
+               "title": "I1",
+               "const": "I1"
+            },
+            {
+               "title": "I16",
+               "const": "I16"
+            },
+            {
+               "title": "U16",
+               "const": "U16"
+            },
+            {
+               "title": "I32",
+               "const": "I32"
+            },
+            {
+               "title": "U32",
+               "const": "U32"
+            },
+            {
+               "title": "I64",
+               "const": "I64"
+            },
+            {
+               "title": "U64",
+               "const": "U64"
+            },
+            {
+               "title": "F16",
+               "const": "F16"
+            },
+            {
+               "title": "F32",
+               "const": "F32"
+            },
+            {
+               "title": "F64",
+               "const": "F64"
+            },
+            {
+               "title": "SNormF16",
+               "const": "SNormF16"
+            },
+            {
+               "title": "UNormF16",
+               "const": "UNormF16"
+            },
+            {
+               "title": "SNormF32",
+               "const": "SNormF32"
+            },
+            {
+               "title": "UNormF32",
+               "const": "UNormF32"
+            },
+            {
+               "title": "SNormF64",
+               "const": "SNormF64"
+            },
+            {
+               "title": "UNormF64",
+               "const": "UNormF64"
+            },
+            {
+               "title": "PackedS8x32",
+               "const": "PackedS8x32"
+            },
+            {
+               "title": "PackedU8x32",
+               "const": "PackedU8x32"
+            },
+            {
+               "title": "U8",
+               "const": "U8"
+            },
+            {
+               "title": "I8",
+               "const": "I8"
+            },
+            {
+               "title": "F8_E4M3FN",
+               "const": "F8_E4M3FN"
+            },
+            {
+               "title": "F8_E5M2",
+               "const": "F8_E5M2"
+            }
+         ]
+      },
+      "dxp::ConditionData": {
+         "type": "object",
+         "properties": {
+            "and": {
+               "$ref": "#/$defs/std::vector<dxp::ConditionData>"
+            },
+            "eq": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "gt": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "gte": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "is": {
+               "type": "string"
+            },
+            "lt": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "lte": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "ne": {
+               "$ref": "#/$defs/dxp::ConditionData::Comparison"
+            },
+            "not": {
+               "type": "boolean"
+            },
+            "or": {
+               "$ref": "#/$defs/std::vector<dxp::ConditionData>"
+            }
+         },
+         "additionalProperties": false
+      },
+      "dxp::ConditionData::Comparison": {
+         "type": "object",
+         "properties": {
+            "lhs": {
+               "$ref": "#/$defs/std::variant<std::string,bool,int32_t,uint32_t,int64_t,uint64_t,double>"
+            },
+            "rhs": {
+               "$ref": "#/$defs/std::variant<std::string,bool,int32_t,uint32_t,int64_t,uint64_t,double>"
+            }
+         },
+         "additionalProperties": false
+      },
+      "int32_t": {
+         "type": "integer",
+         "minimum": -2147483648,
+         "maximum": 2147483647
+      },
+      "std::variant<bool,int32_t,uint32_t,int64_t,uint64_t,double>": {
+         "type": [
+            "number",
+            "boolean"
+         ],
+         "oneOf": [
+            {
+               "type": "boolean",
+               "title": "bool"
+            },
+            {
+               "type": "integer",
+               "title": "int32_t",
+               "minimum": -2147483648,
+               "maximum": 2147483647
+            },
+            {
+               "type": "integer",
+               "title": "uint32_t",
+               "minimum": 0,
+               "maximum": 4294967295
+            },
+            {
+               "type": "integer",
+               "title": "int64_t",
+               "minimum": -9.223372036854776E18,
+               "maximum": 9.223372036854776E18
+            },
+            {
+               "type": "integer",
+               "title": "uint64_t",
+               "minimum": 0,
+               "maximum": 1.8446744073709552E19
+            },
+            {
+               "type": "number",
+               "title": "double",
+               "minimum": -1.7976931348623157E308,
+               "maximum": 1.7976931348623157E308
+            }
+         ]
+      },
+      "std::variant<std::string,bool,int32_t,uint32_t,int64_t,uint64_t,double>": {
+         "type": [
+            "number",
+            "string",
+            "boolean"
+         ],
+         "oneOf": [
+            {
+               "type": "string",
+               "title": "std::string"
+            },
+            {
+               "type": "boolean",
+               "title": "bool"
+            },
+            {
+               "type": "integer",
+               "title": "int32_t",
+               "minimum": -2147483648,
+               "maximum": 2147483647
+            },
+            {
+               "type": "integer",
+               "title": "uint32_t",
+               "minimum": 0,
+               "maximum": 4294967295
+            },
+            {
+               "type": "integer",
+               "title": "int64_t",
+               "minimum": -9.223372036854776E18,
+               "maximum": 9.223372036854776E18
+            },
+            {
+               "type": "integer",
+               "title": "uint64_t",
+               "minimum": 0,
+               "maximum": 1.8446744073709552E19
+            },
+            {
+               "type": "number",
+               "title": "double",
+               "minimum": -1.7976931348623157E308,
+               "maximum": 1.7976931348623157E308
+            }
+         ]
+      },
+      "std::variant<std::string,double,std::vector<std::variant<std::string,double>>>": {
+         "type": [
+            "number",
+            "string",
+            "array"
+         ],
+         "oneOf": [
+            {
+               "type": "string",
+               "title": "std::string"
+            },
+            {
+               "type": "number",
+               "title": "double",
+               "minimum": -1.7976931348623157E308,
+               "maximum": 1.7976931348623157E308
+            },
+            {
+               "type": "array",
+               "items": {
+                  "$ref": "#/$defs/std::variant<std::string,double>"
+               },
+               "title": "std::vector<std::variant<std::string,double>>"
+            }
+         ]
+      },
+      "std::variant<std::string,double>": {
+         "type": [
+            "number",
+            "string"
+         ],
+         "oneOf": [
+            {
+               "type": "string",
+               "title": "std::string"
+            },
+            {
+               "type": "number",
+               "title": "double",
+               "minimum": -1.7976931348623157E308,
+               "maximum": 1.7976931348623157E308
+            }
+         ]
+      },
+      "std::vector<dxp::ConditionData>": {
+         "type": "array",
+         "items": {
+            "$ref": "#/$defs/dxp::ConditionData"
+         }
+      },
+      "std::vector<dxp::spirv::step::EmitValue>": {
+         "type": "array",
+         "items": {
+            "type": "object",
+            "properties": {
+               "capture": {
+                  "type": "string"
+               },
+               "constant": {
+                  "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
+               },
+               "op": {
+                  "type": "string"
+               },
+               "operands": {
+                  "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitValue>"
+               },
+               "type": {
+                  "$ref": "#/$defs/dxp::ComponentType"
+               }
+            },
+            "additionalProperties": false
+         }
+      },
+      "std::vector<dxp::spirv::step::ValuePattern>": {
+         "type": "array",
+         "items": {
+            "type": "object",
+            "properties": {
+               "capture": {
+                  "type": "string"
+               },
+               "constant": {
+                  "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
+               },
+               "match_capture": {
+                  "type": "string"
+               },
+               "op": {
+                  "type": "string"
+               },
+               "operands": {
+                  "$ref": "#/$defs/std::vector<dxp::spirv::step::ValuePattern>"
+               }
+            },
+            "additionalProperties": false
+         }
+      },
+      "uint32_t": {
+         "type": "integer",
+         "minimum": 0,
+         "maximum": 4294967295
+      }
+   },
+   "title": "SPIR-V YAML Recipe Schema",
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "$id": "https://github.com/DirectXShaderPatcher/docs/spirv_recipe_schema.json",
+   "description": "JSON Schema for dxp::spirv YAML recipes: apply_rule, check_shader_version, check_opcode_count, and check_resource_count steps."
+}
