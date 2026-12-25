@@ -475,6 +475,12 @@ void CheckRejected(const std::string& text, const std::string& from, const std::
 }
 
 void CheckMessages() {
+  for (const auto& [decoration, name] : {std::pair(std::vector<uint32_t>{2U << 16 | 71U, 1}, "OpDecorate"), std::pair(std::vector<uint32_t>{3U << 16 | 72U, 1, 0}, "OpMemberDecorate")}) {
+    std::vector<uint32_t> words = ToWords(Assemble(kSimple));
+    words.insert(words.begin() + 5, decoration.begin(), decoration.end());
+    const auto program = ShaderProgram::FromBytes(ToBytes(words));
+    Check(!program && program.error() == std::format("an {} is too short", name), std::format("an {} without its decoration is rejected", name));
+  }
   CheckRejected(kLoop, "OpBranch %body", "OpBranch %next", "a branch goes to");
   CheckRejected(kLoop, "OpBranch %body\n", "", "a block has no end");
   CheckRejected(kLoop, "OpFunctionEnd\n", "", "its last function has no end");

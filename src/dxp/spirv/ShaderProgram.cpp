@@ -186,6 +186,10 @@ std::expected<void, std::string> ShaderProgram::Index() {
       const bool decoration = instruction.opcode == SpvOpModuleProcessed || instruction.opcode == SpvOpDecorationGroup || IsAnnotation(instruction.opcode);
       if (names_end_ != kNone && decorations_end_ == kNone && !decoration) decorations_end_ = i;
     }
+    // The table can't tell the decoration from its optional parameters.
+    if ((instruction.opcode == SpvOpDecorate && instruction.operands.size() < 2) || (instruction.opcode == SpvOpMemberDecorate && instruction.operands.size() < 3)) {
+      return std::unexpected(std::format("an Op{} is too short", info->name));
+    }
     if (instruction.opcode == SpvOpDecorate) {
       decorations_[{instruction.operands[0], kNone, instruction.operands[1]}] = instruction.operands.size() > 2 ? instruction.operands[2] : 0;
     } else if (instruction.opcode == SpvOpMemberDecorate) {
