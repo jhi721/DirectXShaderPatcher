@@ -276,19 +276,30 @@ set(DXP_SM6_SOURCES
   "src/dxp/sm6/step/common/Match.cpp"
 )
 
+# SPIR-V sources (always included, no DXC/LLVM)
+set(DXP_SPIRV_SOURCES
+  "src/dxp/spirv/InstructionInfo.cpp"
+  "src/dxp/spirv/ShaderProgram.cpp"
+)
+
 # Conditionally add SM6 based on architecture preset variable
 if(DXP_ARCH STREQUAL "x86")
-  message(STATUS "DXP: x86 build — SM5 only (no LLVM/DXIL dependency)")
+  message(STATUS "DXP: x86 build — SM5 + SPIR-V (no LLVM/DXIL dependency)")
 else()
   list(APPEND DXP_SOURCES ${DXP_SM6_SOURCES})
-  message(STATUS "DXP: x64 build — SM5 + SM6 enabled")
+  message(STATUS "DXP: x64 build — SM5 + SM6 + SPIR-V enabled")
 endif()
 
 add_library(dxpatcher STATIC
     "external/DirectXShaderCompiler/lib/DxilHash/DxilHash.cpp"
     ${DXP_SM5_SOURCES}
+    ${DXP_SPIRV_SOURCES}
     ${DXP_SOURCES}
 )
+
+# Only the headers with the numbers of SPIR-V's instructions, which come with DXC's submodule.
+set(DXP_SPIRV_HEADERS_DIR "${DXC_SOURCE_DIR}/external/SPIRV-Headers/include")
+target_include_directories(dxpatcher SYSTEM PRIVATE "${DXP_SPIRV_HEADERS_DIR}")
 
 target_include_directories(dxpatcher
     PUBLIC

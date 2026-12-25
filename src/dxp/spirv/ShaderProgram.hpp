@@ -1,0 +1,227 @@
+#pragma once
+
+#include <compare>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <limits>
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "dxp/ExportTypes.hpp"
+#include "dxp/StepResults.hpp"
+
+namespace dxp::spirv {
+
+/// @brief "No instruction", "no block".
+inline constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+
+/// @brief One number inside a value: the result id, and the indices down to the number. The path is empty for a scalar,
+/// and for a value that isn't made of numbers (an image).
+struct Component {
+  uint32_t id = 0;
+  std::vector<uint32_t> path;
+
+  auto operator<=>(const Component&) const = default;
+};
+
+struct Instruction {
+  uint32_t opcode = 0;                 ///< spv::Op, or kGlsl + the number of a GLSL.std.450 function.
+  uint32_t type = 0;                   ///< Result type id, 0 without a result.
+  uint32_t id = 0;                     ///< Result id, 0 without a result.
+  std::span<const uint32_t> operands;  ///< The words after those (and after a GLSL function's number).
+  uint32_t owner = 0;                  ///< Set for a while on inserted instructions, see ShaderProgram::Insert.
+};
+
+/// @brief A scalar or a vector of 2 to 4 of them.
+struct Shape {
+  uint32_t scalar = 0;  ///< The scalar type's id.
+  uint32_t count = 1;
+};
+
+/// @brief A value that depends on the way the program took: a phi, or a variable with several stores before the load.
+struct Merge {
+  std::vector<Component> sources;      ///< One per way, not traced further.
+  std::vector<uint32_t> instructions;  ///< For each source the label its phi names, or the store.
+  bool from_variable = false;
+};
+
+/// @brief A store to a variable or to a part of it.
+struct VariableStoreInfo {
+  uint32_t instruction = 0;
+  std::vector<uint32_t> path;  ///< Which part of the variable.
+};
+
+/// @brief A SPIR-V module, read as a graph of values and changed in place.
+///
+/// Instructions are addressed by their index in Instructions(). Changes are collected and made by Commit(), which
+/// renumbers the instructions; until then every query answers for the module before the changes. Loading rejects modules
+/// that are cut short or have ids, blocks or branches that can't be, so queries never leave the module. It doesn't
+/// replace spirv-val.
+class ShaderProgram {
+ public:
+  static std::expected<ShaderProgram, std::string> FromBytes(std::span<const uint8_t> bytes);
+  [[nodiscard]] std::vector<uint8_t> Serialize() const;
+
+  [[nodiscard]] uint32_t MajorVersion() const { return (header_[1] >> 16) & 0xFF; }
+  [[nodiscard]] uint32_t MinorVersion() const { return (header_[1] >> 8) & 0xFF; }
+  [[nodiscard]] std::span<const Instruction> Instructions() const { return instructions_; }
+
+  // ── Values ────────────────────────────────────────────────────────────────
+
+  /// @brief Index of the instruction that makes the id, or kNone.
+  [[nodiscard]] uint32_t FindDefinition(uint32_t id) const { return id < definitions_.size() ? definitions_[id] : kNone; }
+  /// @brief Type id of a value, 0 when it has none.
+  [[nodiscard]] uint32_t TypeOf(uint32_t id) const;
+  /// @brief nullopt for a type that is neither a scalar nor a vector.
+  [[nodiscard]] std::optional<Shape> ShapeOf(uint32_t type) const;
+  /// @brief I1, I8..I64, U8..U64, F16..F64, or Invalid.
+  [[nodiscard]] ComponentType ScalarType(uint32_t type) const;
+  /// @brief The component an operand gives to component `index` of a component-wise result.
+  [[nodiscard]] Component ComponentOf(uint32_t id, uint32_t index) const;
+  [[nodiscard]] std::vector<Component> ComponentsOf(uint32_t id) const;
+  /// @brief The value of a constant. nullopt for anything else, specialization constants included.
+  [[nodiscard]] std::optional<double> ConstantValue(const Component& component) const;
+  /// @brief Follows a component to the instruction that calculates it: through copies, vectors taken apart and put
+  /// together, and variables when only one store can reach the load. Calls aren't followed.
+  [[nodiscard]] Component Trace(Component component) const;
+  /// @brief The sources of a traced component that is a merge. nullopt for others, and when a source isn't known.
+  [[nodiscard]] std::optional<Merge> FindMerge(const Component& component) const;
+  /// @brief The reachable stores to a variable whose place in it is constant.
+  [[nodiscard]] std::vector<VariableStoreInfo> StoresTo(uint32_t variable) const;
+
+  // ── Control flow ──────────────────────────────────────────────────────────
+
+  [[nodiscard]] bool IsReachable(uint32_t instruction) const;
+  /// @brief Whether the instruction can use the id (its definition dominates it).
+  [[nodiscard]] bool IsAvailable(uint32_t id, uint32_t instruction) const;
+  /// @brief Where to insert what has to be calculated before the instruction's block ends.
+  [[nodiscard]] uint32_t BlockEnd(uint32_t instruction) const;
+  /// @brief Where a variable of the instruction's function is declared.
+  [[nodiscard]] uint32_t VariablesBegin(uint32_t instruction) const;
+
+  // ── Changes ───────────────────────────────────────────────────────────────
+
+  /// @brief The module's own type or constant when it has it, as it can't have most of them twice.
+  uint32_t AddType(uint32_t opcode, std::vector<uint32_t> operands);
+  uint32_t AddVectorType(uint32_t scalar, uint32_t count);
+  /// @brief 0 when the type isn't a scalar.
+  uint32_t AddConstant(uint32_t scalar, double value);
+  uint32_t AddConstantVector(uint32_t type, std::vector<uint32_t> components);
+  uint32_t NewId() { return bound_++; }
+  /// @brief Inserts before an instruction, after what was inserted there already. Returns the new id (0 without a type).
+  /// `owner`: Replace() with the same nonzero owner leaves this instruction's operands alone.
+  uint32_t Insert(uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
+  /// @brief As Insert, with an id from NewId().
+  void InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
+  /// @brief A scalar or vector of these components, for use at `before`. An existing id when one is just that.
+  uint32_t Compose(uint32_t before, std::span<const Component> components, uint32_t scalar, uint32_t owner = 0);
+  /// @brief Every use of `id` becomes `with`, which is inserted before `instruction`. Fails when a use comes earlier, or
+  /// when the id is replaced already.
+  std::expected<void, std::string> Replace(uint32_t id, uint32_t with, uint32_t instruction, uint32_t owner);
+  void SetOperand(uint32_t instruction, uint32_t operand, uint32_t id);
+  /// @brief Makes the changes. What only calculated values that lost their last use by them is removed, except `kept` ids.
+  std::expected<void, std::string> Commit(const std::unordered_set<uint32_t>& kept = {});
+
+ private:
+  static constexpr uint32_t kMany = kNone - 1;
+
+  struct Block {
+    uint32_t function = 0;
+    uint32_t begin = 0;  ///< Its label.
+    uint32_t end = 0;    ///< Its last instruction.
+    std::vector<uint32_t> predecessors;
+    std::vector<uint32_t> successors;
+    std::vector<uint32_t> calls;
+    uint32_t dominator = kNone;
+    uint32_t order = kNone;  ///< In reverse postorder, kNone when it is never reached.
+  };
+
+  struct Function {
+    uint32_t first_block = 0;
+    uint32_t end_block = 0;
+    bool entry_point = false;
+  };
+
+  /// @brief What a pointer points to.
+  struct Place {
+    uint32_t variable = 0;
+    std::vector<uint32_t> path;
+    bool exact = true;  ///< False after an index that isn't constant.
+  };
+
+  /// @brief Something that writes a variable: a store, or an instruction that may write anything to the place.
+  struct Write {
+    uint32_t instruction = 0;
+    bool store = false;
+    Place place;
+  };
+
+  struct Variable {
+    uint32_t storage = 0;
+    bool initialized = false;
+    bool escaped = false;                           ///< Some of its uses aren't understood.
+    uint32_t writer = kNone;                        ///< The function that writes it, kMany for several.
+    std::map<uint32_t, std::vector<Write>> writes;  ///< By block, in order.
+  };
+
+  /// @brief The stores that can be the last one before a load.
+  struct Reaching {
+    std::vector<Component> values;
+    std::vector<uint32_t> stores;
+    bool undefined = false;  ///< The load can come before any store.
+    bool unknown = false;
+  };
+
+  struct Insertion {
+    uint32_t before = 0;
+    Instruction instruction;
+  };
+
+  struct Replacement {
+    uint32_t with = 0;
+    uint32_t instruction = 0;  ///< `with` is there from it on.
+    uint32_t owner = 0;
+  };
+
+  std::expected<void, std::string> Index();
+  std::expected<void, std::string> IndexBlocks();
+  void IndexDominators(const Function& function);
+  void IndexVariables();
+  [[nodiscard]] Reaching FindReachingStores(uint32_t load, std::span<const uint32_t> path) const;
+  [[nodiscard]] const Instruction* FindType(uint32_t type) const;
+  /// @brief Whether `first` can run without `second` having run before it.
+  [[nodiscard]] bool ComesBefore(uint32_t first, uint32_t second) const;
+  std::span<const uint32_t> Keep(std::vector<uint32_t> operands) { return pool_.emplace_back(std::move(operands)); }
+  uint32_t Declare(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands);
+
+  std::vector<uint32_t> header_;
+  std::deque<std::vector<uint32_t>> pool_;  ///< Owns the operands of the instructions.
+  std::vector<Instruction> instructions_;
+  uint32_t bound_ = 0;
+  uint32_t library_ = 0;  ///< The first import of GLSL.std.450.
+  uint32_t memory_model_ = kNone;
+  uint32_t first_function_ = kNone;
+
+  std::vector<uint32_t> definitions_;  ///< By id.
+  std::vector<uint32_t> block_of_;     ///< By instruction.
+  std::vector<Block> blocks_;
+  std::vector<Function> functions_;
+  std::unordered_map<uint32_t, Variable> variables_;
+  std::unordered_map<uint32_t, Place> pointers_;
+  std::map<std::vector<uint32_t>, uint32_t> declared_;  ///< Types and constants, by opcode, type and operands.
+  mutable uint64_t blocks_visited_ = 0;                 ///< By FindReachingStores, to give up on a hostile module.
+
+  std::vector<Insertion> insertions_;
+  std::unordered_map<uint32_t, uint32_t> inserted_types_;            ///< Type by id.
+  std::unordered_map<uint32_t, Instruction> inserted_declarations_;  ///< By id.
+  std::unordered_map<uint32_t, Replacement> replacements_;
+  std::unordered_set<uint32_t> maybe_unused_;
+};
+
+}  // namespace dxp::spirv

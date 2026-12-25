@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace dxp::spirv {
+
+/// @brief Added to the number of a GLSL.std.450 function, so it is named and matched like an instruction.
+inline constexpr uint32_t kGlsl = 0x10000;
+
+/// @brief What the module editor and the matcher need to know about one instruction.
+struct InstructionInfo {
+  enum Traits : std::uint8_t {
+    kPure = 1,          ///< Only makes its result, so it can go when nothing uses that.
+    kEach = 2 | kPure,  ///< Component i of the result is made of component i of the operands, or of scalars.
+    kSwaps = 4,         ///< The first two operands can change places.
+  };
+
+  uint32_t opcode = 0;
+  std::string_view name;  ///< The specification's without "Op", or "GLSL.<Function>".
+  /// @brief The operand words: `t` the result type, `r` the result, `i` an id, `l` a literal. `?` after one: it can be
+  /// missing. `*` after one: any number of them. A list that mixes literals and labels (OpSwitch) is all `l`.
+  std::string_view operands;
+  std::uint8_t traits = 0;
+
+  [[nodiscard]] bool Is(Traits wanted) const { return (traits & wanted) == wanted; }
+};
+
+/// @brief All known instructions, sorted by opcode: what graphics and compute shaders of Vulkan 1.4 are made of,
+/// without vendor extensions. The rest of a module is passed through as it is.
+std::span<const InstructionInfo> GetInstructionInfos();
+/// @brief nullptr for an instruction that isn't known.
+const InstructionInfo* FindInstructionInfo(uint32_t opcode);
+const InstructionInfo* FindInstructionInfo(std::string_view name);
+
+}  // namespace dxp::spirv

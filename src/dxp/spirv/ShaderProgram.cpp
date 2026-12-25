@@ -1,0 +1,930 @@
+#include "dxp/spirv/ShaderProgram.hpp"
+
+#include <DirectXPackedVector.h>
+#include <spirv/unified1/GLSL.std.450.h>
+#include <spirv/unified1/spirv.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <format>
+#include <utility>
+
+#include "dxp/spirv/InstructionInfo.hpp"
+
+namespace dxp::spirv {
+namespace {
+
+constexpr size_t kHeaderWords = 5;
+constexpr size_t kBoundWord = 3;
+// The specification's own limit for a module's ids. This and the others keep a hostile module from taking all of the.
+// memory or time, real shaders stay far below them.
+constexpr uint32_t kMaxBound = 0x3FFFFF;
+constexpr uint32_t kMaxBlocks = 0xFFFF;  // Per function.
+constexpr uint64_t kMaxBlocksVisited = 50'000'000;
+constexpr uint32_t kMaxHops = 4096;
+constexpr size_t kMaxDepth = 255;  // Of nested structures.
+
+constexpr std::array<uint32_t, 4> kGlslName = {0x4C534C47, 0x6474732E, 0x3035342E, 0};  // "GLSL.std.450"
+
+/// @brief Instructions that only say something about others, so they don't keep an unused one.
+bool IsAnnotation(uint32_t opcode) {
+  switch (opcode) {
+    case SpvOpName:
+    case SpvOpMemberName:
+    case SpvOpDecorate:
+    case SpvOpMemberDecorate:
+    case SpvOpGroupDecorate:
+    case SpvOpGroupMemberDecorate:
+    case SpvOpDecorateId:
+    case SpvOpDecorateString:
+    case SpvOpMemberDecorateString:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsTerminator(uint32_t opcode) {
+  return (opcode >= SpvOpBranch && opcode <= SpvOpUnreachable) || opcode == SpvOpTerminateInvocation || opcode == SpvOpIgnoreIntersectionKHR || opcode == SpvOpTerminateRayKHR || opcode == SpvOpEmitMeshTasksEXT;
+}
+
+/// @brief Calls `use` with the index of each operand that is an id. False for an instruction that isn't known.
+template <typename Use>
+bool ForEachId(const Instruction& instruction, const Use& use) {
+  const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
+  if (info == nullptr) return false;
+  std::string_view kinds = info->operands;
+  while (kinds.starts_with('t') || kinds.starts_with('r')) kinds.remove_prefix(1);
+  for (uint32_t i = 0; i < instruction.operands.size() && !kinds.empty(); ++i) {
+    if (kinds[0] == 'i') use(i);
+    if (kinds.size() > 1 && kinds[1] == '*') continue;
+    kinds.remove_prefix(kinds.size() > 1 && kinds[1] == '?' ? 2 : 1);
+  }
+  return true;
+}
+
+size_t MinimumWords(std::string_view kinds) {
+  size_t count = 0;
+  for (size_t i = 0; i < kinds.size(); ++i) {
+    const bool optional = i + 1 < kinds.size() && (kinds[i + 1] == '?' || kinds[i + 1] == '*');
+    if (kinds[i] != '?' && kinds[i] != '*' && !optional) ++count;
+  }
+  return count;
+}
+
+bool StartsWith(std::span<const uint32_t> path, std::span<const uint32_t> start) {
+  return path.size() >= start.size() && std::ranges::equal(path.first(start.size()), start);
+}
+
+std::vector<uint32_t> Join(std::span<const uint32_t> first, std::span<const uint32_t> second) {
+  std::vector<uint32_t> joined(first.begin(), first.end());
+  joined.insert(joined.end(), second.begin(), second.end());
+  return joined;
+}
+
+std::vector<uint32_t> RestOf(std::span<const uint32_t> path, size_t from) {
+  const auto rest = path.subspan(from);
+  return {rest.begin(), rest.end()};
+}
+
+}  // namespace
+
+std::expected<ShaderProgram, std::string> ShaderProgram::FromBytes(std::span<const uint8_t> bytes) {
+  std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+  if (!words.empty()) std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint32_t));
+  if (words.size() < kHeaderWords || words[0] != SpvMagicNumber) return std::unexpected("not a SPIR-V module");
+  if (bytes.size() % sizeof(uint32_t) != 0) return std::unexpected("the SPIR-V module is cut short: its size isn't a multiple of 4");
+
+  ShaderProgram program;
+  program.bound_ = words[kBoundWord];
+  if (program.bound_ > kMaxBound) {
+    return std::unexpected(std::format("the module's id bound ({}) is over the limit of {}", program.bound_, kMaxBound));
+  }
+  program.header_.assign(words.begin(), words.begin() + kHeaderWords);
+  const std::span<const uint32_t> code = program.Keep(std::move(words));
+  std::unordered_set<uint32_t> libraries;
+  for (size_t at = kHeaderWords; at < code.size();) {
+    const size_t word_count = code[at] >> SpvWordCountShift;
+    if (word_count == 0 || word_count > code.size() - at) {
+      return std::unexpected(std::format("the module is cut short in the instruction at word {}", at));
+    }
+    Instruction instruction = {.opcode = code[at] & SpvOpCodeMask, .operands = code.subspan(at + 1, word_count - 1)};
+    const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
+    if (info != nullptr) {
+      if (instruction.operands.size() < MinimumWords(info->operands)) {
+        return std::unexpected(std::format("the Op{} at word {} is too short", info->name, at));
+      }
+      const bool typed = info->operands.starts_with('t');
+      const bool has_result = info->operands.substr(typed ? 1 : 0).starts_with('r');
+      if (typed) instruction.type = instruction.operands[0];
+      if (has_result) instruction.id = instruction.operands[typed ? 1 : 0];
+      if ((typed && instruction.type == 0) || (has_result && instruction.id == 0)) {
+        return std::unexpected(std::format("the Op{} at word {} has the id 0", info->name, at));
+      }
+      instruction.operands = instruction.operands.subspan((typed ? 1 : 0) + (has_result ? 1 : 0));
+    }
+    if (instruction.opcode == SpvOpExtInst && libraries.contains(instruction.operands[0])) {
+      const uint32_t function = instruction.operands[1];
+      if (const InstructionInfo* glsl = function < kGlsl ? FindInstructionInfo(kGlsl | function) : nullptr) {
+        if (instruction.operands.size() < MinimumWords(glsl->operands)) {
+          return std::unexpected(std::format("the {} at word {} is too short", glsl->name, at));
+        }
+        instruction.opcode = glsl->opcode;
+        instruction.operands = instruction.operands.subspan(2);
+      }
+    }
+    if (instruction.opcode == SpvOpExtInstImport && std::ranges::equal(instruction.operands, kGlslName)) {
+      libraries.insert(instruction.id);
+      if (program.library_ == 0) program.library_ = instruction.id;
+    }
+    program.instructions_.push_back(instruction);
+    at += word_count;
+  }
+  if (auto indexed = program.Index(); !indexed) return std::unexpected(std::move(indexed.error()));
+  return program;
+}
+
+std::expected<void, std::string> ShaderProgram::Index() {
+  definitions_.assign(bound_, kNone);
+  declared_.clear();
+  memory_model_ = first_function_ = kNone;
+  for (uint32_t i = 0; i < instructions_.size(); ++i) {
+    const Instruction& instruction = instructions_[i];
+    const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
+    if (!info) continue;
+    bool in_bounds = instruction.type < bound_ && instruction.id < bound_;
+    if (info->operands.starts_with('t') || info->operands.starts_with('r')) in_bounds &= instruction.id != 0;
+    ForEachId(instruction, [&](uint32_t operand) { in_bounds &= instruction.operands[operand] != 0 && instruction.operands[operand] < bound_; });
+    if (!in_bounds)
+      return std::unexpected(std::format("an Op{} has an id outside the module's bound", info->name));
+    if (instruction.opcode == SpvOpMemoryModel) memory_model_ = i;
+    if (instruction.opcode == SpvOpFunction && first_function_ == kNone) first_function_ = i;
+    if (instruction.id == 0) continue;
+    if (definitions_[instruction.id] != kNone)
+      return std::unexpected(std::format("the id {} is defined twice", instruction.id));
+    definitions_[instruction.id] = i;
+    // Structures and arrays can be there twice with other decorations, the rest can't.
+    if (first_function_ == kNone && instruction.opcode >= SpvOpTypeVoid && instruction.opcode <= SpvOpConstantComposite && instruction.opcode != SpvOpTypeStruct && instruction.opcode != SpvOpTypeArray && instruction.opcode != SpvOpTypeRuntimeArray) {
+      const std::array<uint32_t, 2> key = {instruction.opcode, instruction.type};
+      declared_.try_emplace(Join(key, instruction.operands), instruction.id);
+    }
+  }
+  if (memory_model_ == kNone || first_function_ == kNone || first_function_ < memory_model_)
+    return std::unexpected("the module has no memory model or no function");
+  if (std::expected<void, std::string> indexed = IndexBlocks(); !indexed) return indexed;
+  for (const Function& function : functions_) IndexDominators(function);
+  IndexVariables();
+  return {};
+}
+
+std::expected<void, std::string> ShaderProgram::IndexBlocks() {
+  blocks_.clear();
+  functions_.clear();
+  block_of_.assign(instructions_.size(), kNone);
+  std::unordered_set<uint32_t> entry_points;
+  bool in_function = false, in_block = false;
+  for (uint32_t i = 0; i < instructions_.size(); ++i) {
+    const Instruction& instruction = instructions_[i];
+    if (instruction.opcode == SpvOpEntryPoint) entry_points.insert(instruction.operands[1]);
+    if (i < first_function_) continue;
+    if (instruction.opcode == SpvOpFunction) {
+      if (in_function) return std::unexpected("a function has no end");
+      in_function = true;
+      functions_.push_back({.first_block = static_cast<uint32_t>(blocks_.size()), .end_block = static_cast<uint32_t>(blocks_.size()), .entry_point = entry_points.contains(instruction.id)});
+      continue;
+    }
+    if (instruction.opcode == SpvOpLabel) {
+      if (!in_function || in_block) return std::unexpected("a block has no end or no function");
+      if (blocks_.size() - functions_.back().first_block >= kMaxBlocks)
+        return std::unexpected(std::format("a function has more than {} blocks", kMaxBlocks));
+      in_block = true;
+      blocks_.push_back({.function = static_cast<uint32_t>(functions_.size() - 1), .begin = i});
+      functions_.back().end_block = static_cast<uint32_t>(blocks_.size());
+    }
+    if (instruction.opcode == SpvOpFunctionEnd) {
+      if (!in_function || in_block) return std::unexpected("a block has no end or no function");
+      in_function = false;
+      continue;
+    }
+    if (!in_block) continue;
+    block_of_[i] = static_cast<uint32_t>(blocks_.size() - 1);
+    if (instruction.opcode == SpvOpFunctionCall) blocks_.back().calls.push_back(i);
+    if (IsTerminator(instruction.opcode)) {
+      blocks_.back().end = i;
+      in_block = false;
+    }
+  }
+  if (in_function) return std::unexpected("the module is cut short: its last function has no end");
+
+  for (uint32_t i = 0; i < blocks_.size(); ++i) {
+    const Instruction& last = instructions_[blocks_[i].end];
+    std::vector<uint32_t> targets;
+    if (last.opcode == SpvOpBranch)
+      targets = {last.operands[0]};
+    else if (last.opcode == SpvOpBranchConditional)
+      targets = {last.operands[1], last.operands[2]};
+    else if (last.opcode == SpvOpSwitch) {
+      targets = {last.operands[1]};
+      const ComponentType selector = ScalarType(TypeOf(last.operands[0]));
+      const size_t literal = selector == ComponentType::I64 || selector == ComponentType::U64 ? 2 : 1;
+      for (size_t at = 2 + literal; at < last.operands.size(); at += literal + 1) targets.push_back(last.operands[at]);
+    }
+    std::ranges::sort(targets);
+    targets.erase(std::ranges::unique(targets).begin(), targets.end());
+    for (const uint32_t target : targets) {
+      const uint32_t label = FindDefinition(target);
+      const uint32_t block = label != kNone && instructions_[label].opcode == SpvOpLabel ? block_of_[label] : kNone;
+      if (block == kNone || blocks_[block].function != blocks_[i].function)
+        return std::unexpected("a branch goes to something that isn't a block of its function");
+      blocks_[i].successors.push_back(block);
+      blocks_[block].predecessors.push_back(i);
+    }
+  }
+  return {};
+}
+
+// Cooper, Harvey and Kennedy's "A Simple, Fast Dominance Algorithm".
+void ShaderProgram::IndexDominators(const Function& function) {
+  if (function.first_block == function.end_block) return;
+  std::vector<uint32_t> postorder;
+  std::vector<bool> seen(function.end_block - function.first_block);
+  std::vector<std::pair<uint32_t, size_t>> stack = {{function.first_block, 0}};
+  seen[0] = true;
+  while (!stack.empty()) {
+    auto& [block, next] = stack.back();
+    if (next == blocks_[block].successors.size()) {
+      postorder.push_back(block);
+      stack.pop_back();
+      continue;
+    }
+    const uint32_t successor = blocks_[block].successors[next++];
+    if (seen[successor - function.first_block]) continue;
+    seen[successor - function.first_block] = true;
+    stack.push_back({successor, 0});
+  }
+  std::ranges::reverse(postorder);
+  for (uint32_t i = 0; i < postorder.size(); ++i) blocks_[postorder[i]].order = i;
+  blocks_[function.first_block].dominator = function.first_block;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const uint32_t block : std::span(postorder).subspan(1)) {
+      uint32_t dominator = kNone;
+      for (uint32_t other : blocks_[block].predecessors) {
+        if (blocks_[other].dominator == kNone) continue;
+        if (dominator == kNone) {
+          dominator = other;
+          continue;
+        }
+        while (other != dominator) {
+          uint32_t& later = blocks_[other].order > blocks_[dominator].order ? other : dominator;
+          later = blocks_[later].dominator;
+        }
+      }
+      changed |= std::exchange(blocks_[block].dominator, dominator) != dominator;
+    }
+  }
+}
+
+void ShaderProgram::IndexVariables() {
+  variables_.clear();
+  pointers_.clear();
+  bool shared_outputs = false;  // With other invocations, which can write them at any time.
+  for (uint32_t i = 0; i < instructions_.size(); ++i) {
+    const Instruction& instruction = instructions_[i];
+    const uint32_t block = block_of_[i];
+    if (instruction.opcode == SpvOpEntryPoint) {
+      const uint32_t model = instruction.operands[0];
+      shared_outputs |= model == SpvExecutionModelTessellationControl || model == SpvExecutionModelMeshEXT || model == SpvExecutionModelMeshNV;
+    }
+    if (instruction.opcode == SpvOpVariable) {
+      variables_[instruction.id] = {.storage = instruction.operands[0], .initialized = instruction.operands.size() > 1};
+      pointers_[instruction.id] = {.variable = instruction.id};
+      continue;
+    }
+    if (block == kNone) continue;
+    const auto find = [&](size_t operand) -> const Place* {
+      const auto it = operand < instruction.operands.size() ? pointers_.find(instruction.operands[operand]) : pointers_.end();
+      return it != pointers_.end() ? &it->second : nullptr;
+    };
+    const auto add_write = [&](const Place& place, bool store) {
+      Variable& variable = variables_[place.variable];
+      const uint32_t function = blocks_[block].function;
+      variable.writer = variable.writer == kNone || variable.writer == function ? function : kMany;
+      variable.writes[block].push_back({i, store, place});
+    };
+    const auto escape = [&](size_t operand) {
+      if (const Place* place = find(operand)) variables_[place->variable].escaped = true;
+    };
+    switch (instruction.opcode) {
+      case SpvOpLoad:
+        if (instruction.operands.size() > 1 && instruction.operands[1] & SpvMemoryAccessVolatileMask) escape(0);
+        break;
+      case SpvOpStore:
+        if (instruction.operands.size() > 2 && instruction.operands[2] & SpvMemoryAccessVolatileMask) escape(0);
+        escape(1);
+        if (const Place* place = find(0)) add_write(*place, true);
+        break;
+      case SpvOpAccessChain:
+      case SpvOpInBoundsAccessChain:
+      case SpvOpCopyObject:
+        if (const Place* base = find(0)) {
+          Place place = *base;
+          for (const uint32_t index : instruction.operands.subspan(1)) {
+            // Only of the module's constants: what a load gets isn't known before all variables are.
+            const uint32_t definition = FindDefinition(index);
+            const bool constant_index = definition != kNone && definition < first_function_;
+            const std::optional<double> constant = constant_index ? ConstantValue({index}) : std::nullopt;
+            place.exact = constant && *constant >= 0.0 && *constant < static_cast<double>(kNone);
+            if (!place.exact) break;
+            place.path.push_back(static_cast<uint32_t>(*constant));
+          }
+          pointers_[instruction.id] = std::move(place);
+        }
+        break;
+      case SpvOpCopyMemory:
+      case SpvOpFunctionCall:
+      case kGlsl + GLSLstd450Modf:  // Modf and Frexp write their second operand.
+      case kGlsl + GLSLstd450Frexp:
+        for (size_t operand = 0; operand < (instruction.opcode == SpvOpCopyMemory ? 1 : instruction.operands.size()); ++operand) {
+          if (const Place* place = find(operand)) add_write(*place, false);
+        }
+        break;
+      default:
+        // Also the literals: a use too many only keeps the variable from being followed.
+        for (size_t operand = 0; operand < instruction.operands.size(); ++operand) escape(operand);
+        break;
+    }
+  }
+  if (!shared_outputs) return;
+  for (auto& [id, variable] : variables_) variable.escaped |= variable.storage == SpvStorageClassOutput;
+}
+
+uint32_t ShaderProgram::TypeOf(uint32_t id) const {
+  if (const auto it = inserted_types_.find(id); it != inserted_types_.end()) return it->second;
+  const uint32_t definition = FindDefinition(id);
+  return definition != kNone ? instructions_[definition].type : 0;
+}
+
+const Instruction* ShaderProgram::FindType(uint32_t type) const {
+  if (const auto added = inserted_declarations_.find(type); added != inserted_declarations_.end()) return &added->second;
+  const uint32_t definition = FindDefinition(type);
+  return definition != kNone ? &instructions_[definition] : nullptr;
+}
+
+std::optional<Shape> ShaderProgram::ShapeOf(uint32_t type) const {
+  const Instruction* declaration = FindType(type);
+  if (declaration == nullptr) return std::nullopt;
+  switch (declaration->opcode) {
+    case SpvOpTypeVector:
+      if (declaration->operands[1] < 2 || declaration->operands[1] > 4) return std::nullopt;
+      return Shape{.scalar = declaration->operands[0], .count = declaration->operands[1]};
+    case SpvOpTypeBool:
+    case SpvOpTypeInt:
+    case SpvOpTypeFloat:
+      return Shape{.scalar = type, .count = 1};
+    default:
+      return std::nullopt;
+  }
+}
+
+ComponentType ShaderProgram::ScalarType(uint32_t type) const {
+  const Instruction* declaration = FindType(type);
+  if (declaration == nullptr) return ComponentType::Invalid;
+  if (declaration->opcode == SpvOpTypeBool) return ComponentType::I1;
+  if (declaration->opcode == SpvOpTypeInt) {
+    const bool is_signed = declaration->operands[1] != 0;
+    switch (declaration->operands[0]) {
+      case 8:
+        return is_signed ? ComponentType::I8 : ComponentType::U8;
+      case 16:
+        return is_signed ? ComponentType::I16 : ComponentType::U16;
+      case 32:
+        return is_signed ? ComponentType::I32 : ComponentType::U32;
+      case 64:
+        return is_signed ? ComponentType::I64 : ComponentType::U64;
+      default:
+        return ComponentType::Invalid;
+    }
+  }
+  // A second operand names another encoding, like bfloat16.
+  if (declaration->opcode == SpvOpTypeFloat && declaration->operands.size() == 1) {
+    switch (declaration->operands[0]) {
+      case 16:
+        return ComponentType::F16;
+      case 32:
+        return ComponentType::F32;
+      case 64:
+        return ComponentType::F64;
+      default:
+        return ComponentType::Invalid;
+    }
+  }
+  return ComponentType::Invalid;
+}
+
+Component ShaderProgram::ComponentOf(uint32_t id, uint32_t index) const {
+  const std::optional<Shape> shape = ShapeOf(TypeOf(id));
+  return shape && shape->count > 1 ? Component{id, {index}} : Component{id};
+}
+
+std::vector<Component> ShaderProgram::ComponentsOf(uint32_t id) const {
+  std::vector<Component> components;
+  const std::optional<Shape> shape = ShapeOf(TypeOf(id));
+  for (uint32_t i = 0; i < (shape ? shape->count : 1); ++i) components.push_back(ComponentOf(id, i));
+  return components;
+}
+
+std::optional<double> ShaderProgram::ConstantValue(const Component& component) const {
+  const Component traced = Trace(component);
+  const uint32_t definition = FindDefinition(traced.id);
+  if (definition == kNone) return std::nullopt;
+  const Instruction& instruction = instructions_[definition];
+  if (instruction.opcode == SpvOpConstantNull) {
+    const auto shape = ShapeOf(instruction.type);
+    return shape && traced.path.empty() == (shape->count == 1) ? std::optional(0.0) : std::nullopt;
+  }
+  if (!traced.path.empty()) return std::nullopt;
+  if (instruction.opcode == SpvOpConstantTrue) return 1.0;
+  if (instruction.opcode == SpvOpConstantFalse) return 0.0;
+  if (instruction.opcode != SpvOpConstant) return std::nullopt;
+  const uint32_t low = instruction.operands[0];
+  const ComponentType type = ScalarType(instruction.type);
+  uint64_t wide = low;
+  if (type == ComponentType::I64 || type == ComponentType::U64 || type == ComponentType::F64) {
+    if (instruction.operands.size() < 2) return std::nullopt;
+    wide |= static_cast<uint64_t>(instruction.operands[1]) << 32;
+  }
+  switch (type) {
+    case ComponentType::U8:
+    case ComponentType::U16:
+    case ComponentType::U32:
+      return static_cast<double>(low);
+    case ComponentType::I8:
+    case ComponentType::I16:
+    case ComponentType::I32:
+      return static_cast<double>(static_cast<int32_t>(low));  // Narrower ones are sign extended in the module.
+    case ComponentType::U64:
+      return static_cast<double>(wide);
+    case ComponentType::I64:
+      return static_cast<double>(static_cast<int64_t>(wide));
+    case ComponentType::F16:
+      return DirectX::PackedVector::XMConvertHalfToFloat(static_cast<uint16_t>(low));
+    case ComponentType::F32:
+      return std::bit_cast<float>(low);
+    case ComponentType::F64:
+      return std::bit_cast<double>(wide);
+    default:
+      return std::nullopt;
+  }
+}
+
+Component ShaderProgram::Trace(Component component) const {
+  // A valid module has no circle without a phi, a broken one can.
+  for (uint32_t hop = 0; hop < kMaxHops && component.path.size() <= kMaxDepth; ++hop) {
+    const uint32_t definition = FindDefinition(component.id);
+    if (definition == kNone) return component;
+    const Instruction& instruction = instructions_[definition];
+    const std::vector<uint32_t>& path = component.path;
+    switch (instruction.opcode) {
+      case SpvOpCopyObject:         component.id = instruction.operands[0]; continue;
+      case SpvOpCompositeConstruct:
+      case SpvOpConstantComposite:  {
+        if (path.empty()) return component;
+        uint32_t index = path[0], operand = 0;
+        // A vector can be made of vectors.
+        const bool vector = ShapeOf(instruction.type).has_value();
+        uint32_t count = 1;
+        for (; operand < instruction.operands.size(); ++operand) {
+          const std::optional<Shape> shape = vector ? ShapeOf(TypeOf(instruction.operands[operand])) : std::nullopt;
+          count = shape ? shape->count : 1;
+          if (index < count) break;
+          index -= count;
+        }
+        if (operand == instruction.operands.size()) return component;
+        component = count > 1 ? Component{instruction.operands[operand], {index}} : Component{instruction.operands[operand], RestOf(path, 1)};
+        continue;
+      }
+      case SpvOpCompositeExtract: component = {instruction.operands[0], Join(instruction.operands.subspan(1), path)}; continue;
+      case SpvOpCompositeInsert:  {
+        const std::span<const uint32_t> place = instruction.operands.subspan(2);
+        if (StartsWith(path, place))
+          component = {instruction.operands[0], RestOf(path, place.size())};
+        else if (StartsWith(place, path))
+          return component;
+        else
+          component.id = instruction.operands[1];
+        continue;
+      }
+      case SpvOpVectorShuffle: {
+        if (path.size() != 1 || path[0] + 2 >= instruction.operands.size()) return component;
+        const std::optional<Shape> first = ShapeOf(TypeOf(instruction.operands[0]));
+        const uint32_t picked = instruction.operands[2 + path[0]];
+        if (!first || picked == kNone) return component;
+        component = picked < first->count ? Component{instruction.operands[0], {picked}} : Component{instruction.operands[1], {picked - first->count}};
+        continue;
+      }
+      case SpvOpLoad: {
+        Reaching reaching = FindReachingStores(definition, path);
+        if (reaching.unknown || reaching.undefined || reaching.values.size() != 1) return component;
+        component = std::move(reaching.values[0]);
+        continue;
+      }
+      default: return component;
+    }
+  }
+  return component;
+}
+
+// Backwards from the load to the stores that are the last ones on some way to it.
+ShaderProgram::Reaching ShaderProgram::FindReachingStores(uint32_t load, std::span<const uint32_t> path) const {
+  Reaching reaching;
+  const auto pointer = pointers_.find(instructions_[load].operands[0]);
+  if (pointer == pointers_.end() || !pointer->second.exact || block_of_[load] == kNone || !IsReachable(load))
+    return {.unknown = true};
+  const Variable& variable = variables_.at(pointer->second.variable);
+  if (variable.escaped || (variable.storage != SpvStorageClassFunction && variable.storage != SpvStorageClassPrivate && variable.storage != SpvStorageClassOutput))
+    return {.unknown = true};
+  const std::vector<uint32_t> wanted = Join(pointer->second.path, path);
+  const uint32_t function = blocks_[block_of_[load]].function;
+  // A call can't write a variable of the function that wasn't passed to it, nor one that only this function writes.
+  const bool in_calls = variable.storage != SpvStorageClassFunction && variable.writer != function && variable.writer != kNone;
+  // Adds what is written in the block before the instruction. False if nothing is.
+  const auto scan = [&](uint32_t block, uint32_t before) {
+    uint32_t call = kNone;
+    if (in_calls) {
+      const auto after = std::ranges::lower_bound(blocks_[block].calls, before);
+      call = after != blocks_[block].calls.begin() ? *(after - 1) : kNone;
+    }
+    const auto writes = variable.writes.find(block);
+    const std::span<const Write> written = writes != variable.writes.end() ? std::span<const Write>(writes->second) : std::span<const Write>();
+    for (size_t i = written.size(); i-- > 0;) {
+      const Write& write = written[i];
+      if (write.instruction >= before) continue;
+      if (call != kNone && call > write.instruction) break;
+      if (!StartsWith(wanted, write.place.path)) {
+        // Another part of the variable, unless it's a part of what is wanted.
+        if (!StartsWith(write.place.path, wanted)) continue;
+        reaching.unknown = true;
+        return true;
+      }
+      if (!write.store || !write.place.exact) {
+        reaching.unknown = true;
+        return true;
+      }
+      if (!std::ranges::contains(reaching.stores, write.instruction)) {
+        reaching.stores.push_back(write.instruction);
+        reaching.values.push_back({instructions_[write.instruction].operands[1], RestOf(wanted, write.place.path.size())});
+      }
+      return true;
+    }
+    reaching.unknown |= call != kNone;
+    return call != kNone;
+  };
+  std::vector<uint32_t> waiting;
+  std::unordered_set<uint32_t> seen;
+  const auto go_back = [&](uint32_t block) {
+    if (block == functions_[function].first_block) {
+      // Nothing wrote it yet, unless another function did.
+      const bool first = variable.storage == SpvStorageClassFunction || functions_[function].entry_point;
+      reaching.undefined |= first && !variable.initialized;
+      reaching.unknown |= !first || variable.initialized;
+    }
+    for (const uint32_t predecessor : blocks_[block].predecessors) {
+      if (blocks_[predecessor].order != kNone && seen.insert(predecessor).second) waiting.push_back(predecessor);
+    }
+  };
+  if (!scan(block_of_[load], load)) go_back(block_of_[load]);
+  while (!waiting.empty() && !reaching.unknown) {
+    if (++blocks_visited_ > kMaxBlocksVisited)
+      return {.unknown = true};
+    const uint32_t block = waiting.back();
+    waiting.pop_back();
+    if (!scan(block, kNone)) go_back(block);
+  }
+  return reaching;
+}
+
+std::optional<Merge> ShaderProgram::FindMerge(const Component& component) const {
+  const uint32_t definition = FindDefinition(component.id);
+  if (definition == kNone) return std::nullopt;
+  const Instruction& instruction = instructions_[definition];
+  Merge merge;
+  if (instruction.opcode == SpvOpPhi) {
+    for (size_t i = 0; i + 1 < instruction.operands.size(); i += 2) {
+      const uint32_t label = FindDefinition(instruction.operands[i + 1]);
+      if (label == kNone || instructions_[label].opcode != SpvOpLabel) return std::nullopt;
+      merge.sources.push_back({instruction.operands[i], component.path});
+      merge.instructions.push_back(label);
+    }
+    return merge;
+  }
+  if (instruction.opcode != SpvOpLoad) return std::nullopt;
+  Reaching reaching = FindReachingStores(definition, component.path);
+  if (reaching.unknown || reaching.values.empty()) return std::nullopt;
+  return Merge{.sources = std::move(reaching.values), .instructions = std::move(reaching.stores), .from_variable = true};
+}
+
+std::vector<VariableStoreInfo> ShaderProgram::StoresTo(uint32_t variable) const {
+  std::vector<VariableStoreInfo> stores;
+  const auto it = variables_.find(variable);
+  if (it == variables_.end()) return stores;
+  for (const auto& [block, writes] : it->second.writes) {
+    for (const Write& write : writes) {
+      if (write.store && write.place.exact && blocks_[block].order != kNone)
+        stores.push_back({write.instruction, write.place.path});
+    }
+  }
+  return stores;
+}
+
+bool ShaderProgram::IsReachable(uint32_t instruction) const {
+  return block_of_[instruction] != kNone && blocks_[block_of_[instruction]].order != kNone;
+}
+
+bool ShaderProgram::IsAvailable(uint32_t id, uint32_t instruction) const {
+  const uint32_t definition = FindDefinition(id);
+  if (definition == kNone) return false;
+  if (block_of_[definition] == kNone)
+    return definition < first_function_;  // Not the parameters of functions, which are followed no further.
+  uint32_t block = block_of_[instruction];
+  if (block_of_[definition] == block) return definition < instruction;
+  if (block == kNone || blocks_[block].order == kNone || !IsReachable(definition) || blocks_[block].function != blocks_[block_of_[definition]].function)
+    return false;
+  while (blocks_[block].order > blocks_[block_of_[definition]].order) block = blocks_[block].dominator;
+  return block == block_of_[definition];
+}
+
+uint32_t ShaderProgram::BlockEnd(uint32_t instruction) const {
+  const Block& block = blocks_[block_of_[instruction]];
+  const uint32_t before = instructions_[block.end - 1].opcode;
+  return before == SpvOpSelectionMerge || before == SpvOpLoopMerge ? block.end - 1 : block.end;
+}
+
+uint32_t ShaderProgram::VariablesBegin(uint32_t instruction) const {
+  return blocks_[functions_[blocks_[block_of_[instruction]].function].first_block].begin + 1;
+}
+
+uint32_t ShaderProgram::Declare(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
+  const std::array<uint32_t, 2> key = {opcode, type};
+  const auto [it, added] = declared_.try_emplace(Join(key, operands), bound_);
+  if (added) {
+    const uint32_t id = NewId();
+    InsertAs(id, first_function_, opcode, type, std::move(operands));
+    inserted_declarations_[id] = insertions_.back().instruction;
+  }
+  return it->second;
+}
+
+uint32_t ShaderProgram::AddType(uint32_t opcode, std::vector<uint32_t> operands) {
+  return Declare(opcode, 0, std::move(operands));
+}
+
+uint32_t ShaderProgram::AddVectorType(uint32_t scalar, uint32_t count) {
+  return count == 1 ? scalar : AddType(SpvOpTypeVector, {scalar, count});
+}
+
+uint32_t ShaderProgram::AddConstant(uint32_t scalar, double value) {
+  const auto narrow = [&](uint32_t bits) { return Declare(SpvOpConstant, scalar, {bits}); };
+  const auto wide = [&](uint64_t bits) {
+    return Declare(SpvOpConstant, scalar, {static_cast<uint32_t>(bits), static_cast<uint32_t>(bits >> 32)});
+  };
+  const uint64_t integer = value < 0.0 ? static_cast<uint64_t>(static_cast<int64_t>(value)) : static_cast<uint64_t>(value);
+  switch (ScalarType(scalar)) {
+    case ComponentType::I1:
+      return Declare(value != 0.0 ? SpvOpConstantTrue : SpvOpConstantFalse, scalar, {});
+    case ComponentType::I8:
+    case ComponentType::I16:
+    case ComponentType::I32:
+    case ComponentType::U32:
+      return narrow(static_cast<uint32_t>(integer));
+    // The unused bits of an unsigned one are 0.
+    case ComponentType::U8:
+      return narrow(static_cast<uint8_t>(integer));
+    case ComponentType::U16:
+      return narrow(static_cast<uint16_t>(integer));
+    case ComponentType::I64:
+    case ComponentType::U64:
+      return wide(integer);
+    case ComponentType::F16:
+      return narrow(DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(value)));
+    case ComponentType::F32:
+      return narrow(std::bit_cast<uint32_t>(static_cast<float>(value)));
+    case ComponentType::F64:
+      return wide(std::bit_cast<uint64_t>(value));
+    default:
+      return 0;
+  }
+}
+
+uint32_t ShaderProgram::AddConstantVector(uint32_t type, std::vector<uint32_t> components) {
+  return Declare(SpvOpConstantComposite, type, std::move(components));
+}
+
+uint32_t ShaderProgram::Insert(uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner) {
+  const uint32_t id = type != 0 ? NewId() : 0;
+  InsertAs(id, before, opcode, type, std::move(operands), owner);
+  return id;
+}
+
+void ShaderProgram::InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner) {
+  if (opcode >= kGlsl && library_ == 0) {
+    library_ = NewId();
+    insertions_.push_back({memory_model_, {.opcode = SpvOpExtInstImport, .id = library_, .operands = kGlslName}});
+  }
+  if (id != 0) inserted_types_[id] = type;
+  insertions_.push_back({before, {.opcode = opcode, .type = type, .id = id, .operands = Keep(std::move(operands)), .owner = owner}});
+}
+
+uint32_t ShaderProgram::Compose(uint32_t before, std::span<const Component> components, uint32_t scalar, uint32_t owner) {
+  const uint32_t type = AddVectorType(scalar, static_cast<uint32_t>(components.size()));
+  const Component& first = components[0];
+  if (components.size() > 1 && std::ranges::equal(components, ComponentsOf(first.id))) return first.id;
+  // Of two vectors at most: one instruction.
+  std::vector<uint32_t> vectors;
+  for (const Component& component : components) {
+    const std::optional<Shape> shape = ShapeOf(TypeOf(component.id));
+    if (component.path.size() != 1 || !shape || shape->count == 1)
+      vectors.resize(3);
+    else if (!std::ranges::contains(vectors, component.id))
+      vectors.push_back(component.id);
+  }
+  if (components.size() > 1 && vectors.size() <= 2) {
+    std::vector<uint32_t> operands = {vectors[0], vectors.back()};
+    for (const Component& component : components)
+      operands.push_back(component.path[0] + (component.id != vectors[0] ? ShapeOf(TypeOf(vectors[0]))->count : 0));
+    return Insert(before, SpvOpVectorShuffle, type, std::move(operands), owner);
+  }
+  std::vector<uint32_t> scalars;
+  for (const Component& component : components) {
+    const std::array<uint32_t, 1> id = {component.id};
+    scalars.push_back(component.path.empty() ? component.id : Insert(before, SpvOpCompositeExtract, scalar, Join(id, component.path), owner));
+  }
+  return components.size() == 1 ? scalars[0] : Insert(before, SpvOpCompositeConstruct, type, std::move(scalars), owner);
+}
+
+bool ShaderProgram::ComesBefore(uint32_t first, uint32_t second) const {
+  if (!IsReachable(first)) return false;
+  if (block_of_[first] == block_of_[second]) return first < second;
+  return !IsAvailable(instructions_[blocks_[block_of_[second]].begin].id, first);
+}
+
+std::expected<void, std::string> ShaderProgram::Replace(uint32_t id, uint32_t with, uint32_t instruction, uint32_t owner) {
+  if (id == with) return {};
+  if (!IsReachable(instruction)) return std::unexpected("the instruction that replaces the value is never reached");
+  if (!replacements_.try_emplace(id, Replacement{.with = with, .instruction = instruction, .owner = owner}).second) {
+    return std::unexpected("the same value is replaced twice");
+  }
+  maybe_unused_.insert(id);
+  for (uint32_t i = first_function_; i < instructions_.size(); ++i) {
+    const Instruction& user = instructions_[i];
+    bool early = false;
+    const bool known = ForEachId(user, [&](uint32_t operand) {
+      if (user.operands[operand] != id) return;
+      uint32_t at = i;
+      if (user.opcode == SpvOpPhi && operand + 1 < user.operands.size()) {
+        // It is used at the end of the block it comes from.
+        const uint32_t label = FindDefinition(user.operands[operand + 1]);
+        if (label != kNone && block_of_[label] != kNone) at = blocks_[block_of_[label]].end;
+      }
+      early |= ComesBefore(at, instruction);
+    });
+    if (!known && std::ranges::contains(user.operands, id)) {
+      return std::unexpected(std::format("the replaced value may be used by an unknown instruction (opcode {})", user.opcode));
+    }
+    if (early) return std::unexpected("the replaced value is also used before the instruction that replaces it");
+  }
+  return {};
+}
+
+void ShaderProgram::SetOperand(uint32_t instruction, uint32_t operand, uint32_t id) {
+  const std::span<const uint32_t> old = instructions_[instruction].operands;
+  std::vector<uint32_t> operands(old.begin(), old.end());
+  maybe_unused_.insert(std::exchange(operands[operand], id));
+  instructions_[instruction].operands = Keep(std::move(operands));
+}
+
+std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<uint32_t>& kept) {
+  if (bound_ > kMaxBound) return std::unexpected("the module has too many ids");
+
+  // What goes to the same place stays in the order it was inserted in.
+  std::ranges::stable_sort(insertions_, {}, &Insertion::before);
+  std::vector<Instruction> changed;
+  std::vector<uint32_t> inserted_before;
+  changed.reserve(instructions_.size() + insertions_.size());
+  inserted_before.reserve(changed.capacity());
+  for (size_t i = 0, next = 0; i < instructions_.size(); ++i) {
+    for (; next < insertions_.size() && insertions_[next].before == i; ++next) {
+      changed.push_back(insertions_[next].instruction);
+      inserted_before.push_back(insertions_[next].before);
+    }
+    changed.push_back(instructions_[i]);
+    inserted_before.push_back(kNone);
+  }
+  std::vector<uint32_t> made(bound_, kNone);
+  for (uint32_t i = 0; i < changed.size(); ++i) {
+    if (changed[i].id != 0) made[changed[i].id] = i;
+  }
+
+  std::vector<uint32_t> uses(bound_);
+  bool early = false;
+  bool circular = false;
+  for (uint32_t i = 0; i < changed.size(); ++i) {
+    Instruction& instruction = changed[i];
+    if (IsAnnotation(instruction.opcode)) continue;
+    std::vector<uint32_t> operands;
+    const bool known = ForEachId(instruction, [&](uint32_t operand) {
+      uint32_t id = instruction.operands[operand];
+      // The value it is replaced with can be replaced too. By the same owner it isn't: that means the old value.
+      uint32_t owner = instruction.owner;
+      uint32_t at = inserted_before[i];
+      size_t steps = 0;
+      for (auto it = replacements_.find(id); it != replacements_.end(); it = replacements_.find(id)) {
+        const Replacement& replacement = it->second;
+        if (owner != 0 && owner == replacement.owner) break;
+        if (++steps > replacements_.size()) {
+          circular = true;
+          break;
+        }
+        // Replace() has checked the module's own uses.
+        if (at != kNone && at >= first_function_) {
+          const bool same_place = at == replacement.instruction && inserted_before[i] != kNone;
+          early |= same_place ? inserted_types_.contains(replacement.with) && made[replacement.with] > i : ComesBefore(at, replacement.instruction);
+        }
+        if (inserted_before[i] == kNone) at = replacement.instruction;
+        id = replacement.with;
+        owner = replacement.owner;
+      }
+      if (id == instruction.operands[operand]) return;
+      if (operands.empty()) operands.assign(instruction.operands.begin(), instruction.operands.end());
+      operands[operand] = id;
+    });
+    if (!operands.empty()) instruction.operands = Keep(std::move(operands));
+    instruction.owner = 0;
+    if (known) {
+      ForEachId(instruction, [&](uint32_t operand) { ++uses[instruction.operands[operand]]; });
+    } else {
+      for (const uint32_t word : instruction.operands) {
+        if (word < bound_) ++uses[word];
+      }
+    }
+  }
+  if (circular) return std::unexpected("values are replaced with each other");
+  if (early) return std::unexpected("a replaced value is also used by a rewrite before the instruction that replaces it");
+
+  // Constants and variables aren't pure in the table: the instructions that name them outside of functions keep working.
+  std::vector<bool> removed(bound_);
+  std::vector<uint32_t> waiting(maybe_unused_.begin(), maybe_unused_.end());
+  while (!waiting.empty()) {
+    const uint32_t id = waiting.back();
+    waiting.pop_back();
+    if (uses[id] != 0 || removed[id] || made[id] == kNone || kept.contains(id)) continue;
+    const Instruction& instruction = changed[made[id]];
+    const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
+    if (info == nullptr || !info->Is(InstructionInfo::kPure)) continue;
+    if (instruction.opcode == SpvOpLoad && instruction.operands.size() > 1 && (instruction.operands[1] & SpvMemoryAccessVolatileMask) != 0) continue;
+    removed[id] = true;
+    ForEachId(instruction, [&](uint32_t operand) {
+      --uses[instruction.operands[operand]];
+      waiting.push_back(instruction.operands[operand]);
+    });
+  }
+  for (Instruction& instruction : changed) {
+    if (instruction.opcode != SpvOpGroupDecorate) continue;
+    std::vector<uint32_t> operands(instruction.operands.begin(), instruction.operands.end());
+    if (std::erase_if(operands, [&](uint32_t id) { return removed[id]; }) != 0) instruction.operands = Keep(std::move(operands));
+  }
+  std::erase_if(changed, [&](const Instruction& instruction) {
+    return IsAnnotation(instruction.opcode) ? removed[instruction.operands[0]] : instruction.id != 0 && removed[instruction.id];
+  });
+
+  instructions_ = std::move(changed);
+  insertions_.clear();
+  inserted_types_.clear();
+  inserted_declarations_.clear();
+  replacements_.clear();
+  maybe_unused_.clear();
+  blocks_visited_ = 0;
+  return Index();
+}
+
+std::vector<uint8_t> ShaderProgram::Serialize() const {
+  std::vector<uint32_t> words = header_;
+  words[kBoundWord] = bound_;
+  for (const Instruction& instruction : instructions_) {
+    const size_t begin = words.size();
+    const bool glsl = instruction.opcode >= kGlsl;
+    words.push_back(glsl ? static_cast<uint32_t>(SpvOpExtInst) : instruction.opcode);
+    if (instruction.type != 0) words.push_back(instruction.type);
+    if (instruction.id != 0) words.push_back(instruction.id);
+    if (glsl) words.insert(words.end(), {library_, instruction.opcode - kGlsl});
+    words.insert(words.end(), instruction.operands.begin(), instruction.operands.end());
+    words[begin] |= static_cast<uint32_t>(words.size() - begin) << SpvWordCountShift;
+  }
+  std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
+  std::memcpy(bytes.data(), words.data(), bytes.size());
+  return bytes;
+}
+
+}  // namespace dxp::spirv

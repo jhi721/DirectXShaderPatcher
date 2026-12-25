@@ -264,6 +264,16 @@ if(WIN32 AND NOT DXP_ARCH STREQUAL "x86")
     endif()
 endif()
 
+# SPIR-V: SPIRV-Tools, which DXC brings, assembles the modules and validates the results.
+function(dxp_add_spirv_test NAME)
+    dxp_add_test(${NAME} "${NAME}.cpp" ${ARGN})
+    if(TARGET ${NAME})
+        target_include_directories(${NAME} SYSTEM PRIVATE "${DXC_SOURCE_DIR}/external/SPIRV-Tools/include")
+        target_link_libraries(${NAME} PRIVATE SPIRV-Tools)
+    endif()
+endfunction()
+dxp_add_spirv_test(spirv_program_test "${DXP_SPIRV_HEADERS_DIR}/spirv/unified1")
+
 # Benchmarks (conditional)
 if(DXP_BUILD_BENCHMARKS)
     add_executable(sm5_benchmarks
