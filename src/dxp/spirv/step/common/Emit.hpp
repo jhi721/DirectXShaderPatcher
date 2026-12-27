@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -12,14 +13,21 @@
 #include "dxp/spirv/ExecutionContext.hpp"
 #include "dxp/spirv/ShaderProgram.hpp"
 #include "dxp/spirv/step/common/Rule.hpp"
+#include "dxp/ValidationContext.hpp"
 
 namespace dxp::spirv::step::common {
 
-/// @brief A scalar or a vector, a component each.
+/// @brief A scalar or a vector, a component each. It has none for an instruction without a result.
 struct EmittedValue {
   std::vector<Component> components;
   uint32_t scalar = 0;    ///< Its type.
   bool constant = false;  ///< Its components are constants of the module.
+};
+
+/// @brief What an entry of a rule made. A store and the like have instructions and no value, which isn't a failure.
+struct EmitResult {
+  std::optional<EmittedValue> value;
+  std::vector<Instruction> instructions;  ///< Those inserted at `before`, in order. None for a value that is there already.
 };
 
 /// @brief What emission needs. It only adds instructions, `apply_rule` decides where and what they replace.
@@ -32,10 +40,16 @@ struct EmitContext {
   std::function<std::expected<EmittedValue, std::string>(const std::string& name)> resolve;
 };
 
-std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const EmitContext& ctx);
+std::expected<EmitResult, std::string> EmitInstruction(const EmitPattern& pattern, const EmitContext& ctx);
 
 /// @brief The value as one id, for use at `ctx.before`. A scalar is repeated for `width` components.
 uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitContext& ctx);
+
+/// @brief Whether a value or one of its operands does something besides making a value: it writes memory or an output,
+/// orders or ends invocations. A rule with one doesn't have to replace anything.
+bool EmitHasEffect(const EmitValue& value, const dxp::ValidationContext& context);
+/// @brief False for an instruction or a function without a result.
+bool EmitHasValue(const EmitValue& value, const dxp::ValidationContext& context);
 
 /// @brief Checks an `op` that can be emitted and its number of operands.
 std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed);

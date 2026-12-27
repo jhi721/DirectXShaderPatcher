@@ -23,8 +23,8 @@
 
 namespace dxp::spirv::step {
 using common::ComposeValue;
-using common::Emit;
 using common::EmitContext;
+using common::EmitInstruction;
 using common::EmittedValue;
 using common::FindMatches;
 using common::FindOutputFlow;
@@ -72,12 +72,13 @@ class Rewrite {
     if (auto found = FindPlace(); !found) return found;
     const EmitContext emit{.execution = ctx_, .program = program_, .before = place_.before, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }};
     for (const EmitPattern& pattern : rule_.emit) {
-      auto value = Emit(pattern, emit);
-      if (!value) return std::unexpected(std::move(value.error()));
+      auto result = EmitInstruction(pattern, emit);
+      if (!result) return std::unexpected(std::move(result.error()));
+      if (!result->value) continue;
       if (!pattern.replace_captured.empty()) {
-        if (auto replaced = Replace(pattern.replace_captured, *value, emit, redirected); !replaced) return replaced;
+        if (auto replaced = Replace(pattern.replace_captured, *result->value, emit, redirected); !replaced) return replaced;
       }
-      if (!pattern.name.empty()) emitted_.emplace(pattern.name, std::move(*value));
+      if (!pattern.name.empty()) emitted_.emplace(pattern.name, std::move(*result->value));
     }
     return {};
   }

@@ -60,10 +60,16 @@ std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, co
   return {};
 }
 
+int CountKinds(const EmitValue& value) {
+  return static_cast<int>(!value.op.empty()) + static_cast<int>(!value.function.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value()) + static_cast<int>(!value.resource.empty());
+}
+
+/// @brief Of an instruction or a function.
+const std::string& NameOf(const EmitValue& value) { return value.op.empty() ? value.function : value.op; }
+
 /// @brief `captures`: what it can name, with the earlier emits.
 std::expected<void, std::string> ValidateEmit(const EmitValue& value, const ValidationContext& ctx, const Names& captures) {
-  const int kinds = static_cast<int>(!value.op.empty()) + static_cast<int>(!value.function.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value()) + static_cast<int>(!value.resource.empty());
-  if (kinds != 1) return std::unexpected("an emitted value needs one of op, function, capture, constant and resource");
+  if (CountKinds(value) != 1) return std::unexpected("an emitted value needs one of op, function, capture, constant and resource");
   if (!value.op.empty()) {
     if (auto valid = common::ValidateEmitOp(value.op, value.operands.size(), value.type.has_value()); !valid) return valid;
   } else if (!value.function.empty()) {
@@ -78,17 +84,23 @@ std::expected<void, std::string> ValidateEmit(const EmitValue& value, const Vali
   if (!value.field.empty() && value.resource.empty()) return std::unexpected("a field needs the resource it is in");
   if (value.components.size() > 4 || value.components.find_first_not_of("xyzw") != std::string::npos) return std::unexpected("components are 1 to 4 of xyzw");
   if (!value.components.empty() && value.constant) return std::unexpected("a constant has no components to pick");
+  if (!value.components.empty() && !common::EmitHasValue(value, ctx)) return std::unexpected(std::format("'{}' has no result, so it has no components to pick", NameOf(value)));
   if (!value.capture.empty() && !captures.contains(value.capture)) return std::unexpected(std::format("'{}' isn't captured or emitted before", value.capture));
   if (value.constant) {
     if (auto valid = ValidateConstant(*value.constant); !valid) return valid;
   }
   for (const EmitValue& operand : value.operands) {
     if (auto valid = ValidateEmit(operand, ctx, captures); !valid) return valid;
+    if (!common::EmitHasValue(operand, ctx)) return std::unexpected(std::format("'{}' has no result, so it can't be an operand", NameOf(operand)));
   }
   return {};
 }
 
 }  // namespace
+
+bool IsEmpty(const EmitValue& value) {
+  return CountKinds(value) == 0 && value.field.empty() && value.components.empty() && !value.type && value.operands.empty();
+}
 
 std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& constant, const std::unordered_map<std::string, PrimitiveValue>& variables) {
   std::vector<double> values;
@@ -132,8 +144,13 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContex
   Names known = captures;  // With those of earlier steps, and the emits.
   known.insert(ctx.operand_captures.begin(), ctx.operand_captures.end());
   bool replaces = false;
+  bool has_effect = false;
   for (const EmitPattern& emit : rule.emit) {
     if (auto valid = ValidateEmit(emit, ctx, known); !valid) return valid;
+    has_effect |= common::EmitHasEffect(emit, ctx);
+    if (!common::EmitHasValue(emit, ctx) && (!emit.name.empty() || !emit.replace_captured.empty())) {
+      return std::unexpected(std::format("'{}' has no result, so it can't have a name or replace a value", NameOf(emit)));
+    }
     if (!emit.replace_captured.empty()) {
       replaces = true;
       if (!captures.contains(emit.replace_captured)) return std::unexpected(std::format("replace_captured '{}' isn't captured by this rule", emit.replace_captured));
@@ -141,7 +158,7 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContex
     }
     if (!emit.name.empty() && !known.insert(emit.name).second) return std::unexpected(std::format("the name '{}' of an emit is taken", emit.name));
   }
-  if (!rule.emit.empty() && !replaces) return std::unexpected("emit replaces nothing: one needs replace_captured");
+  if (!rule.emit.empty() && !replaces && !has_effect) return std::unexpected("emit replaces nothing: one needs replace_captured");
   ctx.operand_captures.insert(captures.begin(), captures.end());
   return {};
 }
@@ -151,12 +168,25 @@ std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& ste
   for (const std::string& param : step.params) {
     if (param.empty() || !known.insert(param).second) return std::unexpected(std::format("the parameter '{}' has no name or a taken one", param));
   }
+  bool has_effect = false;
   for (const EmitPattern& emit : step.emit) {
     if (auto valid = ValidateEmit(emit, ctx, known); !valid) return valid;
     if (!emit.replace_captured.empty()) return std::unexpected("a function can't replace anything");
+    has_effect |= common::EmitHasEffect(emit, ctx);
+    if (!common::EmitHasValue(emit, ctx)) {
+      if (!emit.name.empty()) return std::unexpected(std::format("'{}' has no result, so it can't have a name or replace a value", NameOf(emit)));
+      continue;
+    }
     if (emit.name.empty() || !known.insert(emit.name).second) return std::unexpected(std::format("the emit '{}' has no name or a taken one", emit.name));
   }
-  if (auto valid = ValidateEmit(step.result, ctx, known); !valid) return std::unexpected("return: " + valid.error());
+  if (has_effect && IsEmpty(step.result)) {
+    ctx.void_functions.insert(step.name);
+  } else {
+    if (auto valid = ValidateEmit(step.result, ctx, known); !valid) return std::unexpected("return: " + valid.error());
+    if (!common::EmitHasValue(step.result, ctx)) return std::unexpected(std::format("return: '{}' has no result", NameOf(step.result)));
+    has_effect |= common::EmitHasEffect(step.result, ctx);
+  }
+  if (has_effect) ctx.output_writing_functions.insert(step.name);
   ctx.template_params[step.name] = step.params;
   return {};
 }

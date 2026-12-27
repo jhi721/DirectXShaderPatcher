@@ -18,6 +18,9 @@ namespace dxp::spirv::step {
 std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& constant,
                                                                 const std::unordered_map<std::string, PrimitiveValue>& variables);
 
+/// @brief Whether nothing is asked for, as for the `return` of a function that has none.
+bool IsEmpty(const EmitValue& value);
+
 /// @brief Checks everything about a rule that doesn't depend on the module, and registers its captures for later steps.
 std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContext& ctx);
 std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& step, ValidationContext& ctx);

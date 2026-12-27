@@ -148,7 +148,27 @@ constexpr ImageRead kImageReads[] = {
     {.op = "ImageFetch", .operands = 3},
 };
 
+/// @brief Instructions that do something besides making a value. Those without one can only be an entry of `emit`.
+struct Effect {
+  std::string_view op;
+  size_t operands = 0;
+  bool has_value = false;
+  std::expected<EmittedValue, std::string> (*make)(const EmitValue& value, const EmitContext& ctx) = nullptr;
+};
+
+constexpr Effect kEffects[] = {
+    {.op = "Nop", .make = [](const EmitValue&, const EmitContext& ctx) -> std::expected<EmittedValue, std::string> {
+       ctx.program.Insert(ctx.before, SpvOpNop, 0, {}, ctx.owner);
+       return EmittedValue{};
+     }},
+};
+
 constexpr std::string_view kConstruct = "CompositeConstruct";
+
+const Effect* FindEffect(std::string_view op) {
+  const auto* found = std::ranges::find(kEffects, op, &Effect::op);
+  return found != std::end(kEffects) ? found : nullptr;
+}
 
 const ImageRead* FindImageRead(std::string_view op) {
   const auto* found = std::ranges::find(kImageReads, op, &ImageRead::op);
@@ -247,6 +267,8 @@ EmitValue MakeNumber(double number) {
 
 /// @brief A constant that gets the type of what it is used with.
 bool IsUntyped(const EmitValue& value) { return value.constant && !value.type; }
+
+std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const EmitContext& ctx);
 
 /// @brief The value, or a constant of this type.
 std::expected<EmittedValue, std::string> EmitAs(const EmitValue& value, uint32_t scalar, const EmitContext& ctx) {
@@ -392,9 +414,9 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitValue& value, co
   for (const EmitPattern& pattern : function.emit) {
     auto emitted = emit(pattern);
     if (!emitted) return emitted;
-    values.emplace(pattern.name, std::move(*emitted));
+    if (!pattern.name.empty()) values.emplace(pattern.name, std::move(*emitted));
   }
-  return emit(function.result);
+  return IsEmpty(function.result) ? EmittedValue{} : emit(function.result);
 }
 
 std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const EmitContext& ctx) {
@@ -404,6 +426,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
 
   if (value.op == kConstruct) return EmitConstruct(value, ctx);
   if (const ImageRead* read = FindImageRead(value.op)) return EmitImageRead(value, *read, ctx);
+  if (const Effect* effect = FindEffect(value.op)) return effect->make(value, ctx);
 
   ShaderProgram& program = ctx.program;
   const Signature& signature = *FindSignature(value.op);
@@ -478,8 +501,6 @@ std::expected<EmittedValue, std::string> EmitWhole(const EmitValue& value, const
   return MakeConstant(ctx.program, *numbers, *scalar);
 }
 
-}  // namespace
-
 std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const EmitContext& ctx) {
   auto emitted = EmitWhole(value, ctx);
   if (!emitted || value.components.empty()) return emitted;
@@ -491,6 +512,30 @@ std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const Emit
   }
   emitted->components = std::move(picked);
   return emitted;
+}
+
+}  // namespace
+
+std::expected<EmitResult, std::string> EmitInstruction(const EmitPattern& pattern, const EmitContext& ctx) {
+  const size_t first = ctx.program.Insertions().size();
+  auto emitted = Emit(pattern, ctx);
+  if (!emitted) return std::unexpected(std::move(emitted.error()));
+  EmitResult result;
+  if (!emitted->components.empty()) result.value = std::move(*emitted);
+  for (const Insertion& insertion : ctx.program.Insertions().subspan(first)) {
+    if (insertion.before == ctx.before) result.instructions.push_back(insertion.instruction);
+  }
+  return result;
+}
+
+bool EmitHasEffect(const EmitValue& value, const dxp::ValidationContext& context) {
+  return FindEffect(value.op) != nullptr || context.output_writing_functions.contains(value.function) || std::ranges::any_of(value.operands, [&](const EmitValue& operand) { return EmitHasEffect(operand, context); });
+}
+
+bool EmitHasValue(const EmitValue& value, const dxp::ValidationContext& context) {
+  if (!value.function.empty()) return !context.void_functions.contains(value.function);
+  const Effect* effect = FindEffect(value.op);
+  return effect == nullptr || effect->has_value;
 }
 
 uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitContext& ctx) {
@@ -505,6 +550,7 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
 std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed) {
   size_t wanted = 0;
   bool needs_type = false;
+  bool has_value = true;
   if (op == "saturate") {
     wanted = 1;
   } else if (op == "mad") {
@@ -514,6 +560,9 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
     wanted = operands;
   } else if (const ImageRead* read = FindImageRead(op)) {
     wanted = read->operands;
+  } else if (const Effect* effect = FindEffect(op)) {
+    wanted = effect->operands;
+    has_value = effect->has_value;
   } else if (const Signature* signature = FindSignature(op)) {
     wanted = signature->operands.size();
     needs_type = signature->result != '=' && signature->result != 'b';
@@ -521,7 +570,8 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
     return std::unexpected(std::format("'{}' can't be emitted", op));
   }
   if (operands != wanted) return std::unexpected(std::format("'{}' has {} operands, not {}", op, wanted, operands));
-  if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a type" : "has the type of its operands"));
+  if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a type" : has_value ? "has the type of its operands"
+                                                                                                                     : "has no result, so it has no type"));
   return {};
 }
 

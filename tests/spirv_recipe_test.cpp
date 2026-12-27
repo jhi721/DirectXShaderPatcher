@@ -1107,6 +1107,66 @@ OpStore %out %sum
   CheckError(Rule("      match: {op: FAdd, operands: [{op: FMul, capture: product}, {constant: 1}]}\n      emit: [{constant: 1, type: F32, replace_captured: product}]\n"), parts, "made of parts of other values");
 }
 
+// ── Instructions without a result ───────────────────────────────────────────
+
+void CheckEffects() {
+  const std::string effect = Rule(kSum + "      emit: [{op: Nop}]\n");
+  const std::string body = Color("OpStore %out %color\n");
+  for (const spv_target_env version : kVersions) {
+    const Bytes module = Assemble(Module(body), version);
+    CheckValid(module, "a module for an effect");
+    const RecipeReport report = Apply(effect, module, "an effect doesn't replace anything");
+    const auto program = ShaderProgram::FromBytes(report.output_bytes);
+    const auto count = [](const auto& it) { return std::ranges::count(it->Instructions(), 0U, &dxp::spirv::Instruction::opcode); };
+    Check(program && count(program) == 1, "it is in the module");
+    Check(report.modified && Draw(module, 1) == Draw(report.output_bytes, 1), "the pixels stay");
+    Check(report.added_capabilities.empty() && report.added_extensions.empty(), "nothing is declared for it");
+
+    // Next to a replacement, and in functions with and without a result.
+    const std::string functions =
+        "  - {kind: declare_function, name: act, params: [], emit: [{op: Nop}, {op: Nop}]}\n"
+        "  - {kind: declare_function, name: half, params: [x], emit: [{function: act}], return: {op: FMul, operands: [{capture: x}, {constant: 0.5}]}}\n";
+    const std::string rule = "  - kind: apply_rule\n    name: rule\n    rule:\n" + kSum;
+    const auto run = [&](const std::string& emit, ptrdiff_t effects, const std::string& what) {
+      const auto result = Run("version: 1\nsteps:\n" + functions + rule + "      emit: " + emit, module);
+      Check(result.has_value(), what + ": " + (result ? "" : result.error()));
+      if (!result) return module;
+      CheckValid(result->output_bytes, what);
+      const auto changed = ShaderProgram::FromBytes(result->output_bytes);
+      Check(changed && count(changed) == effects, what + ": all of its effects are in the module");
+      return result->output_bytes;
+    };
+    run("[{function: act}]\n", 2, "a function without a result");
+    run("[{function: half, operands: [{capture: sum}]}]\n", 2, "a function with an effect and an unused result");
+    run("[{op: FNegate, operands: [{function: half, operands: [{capture: sum}]}]}]\n", 2, "an effect in an operand");
+    const Bytes both = run("[{op: Nop}, {name: x, function: half, operands: [{capture: sum}]}, {op: Nop}, {op: FNegate, operands: [{capture: x}], replace_captured: sum}]\n", 4, "effects next to a replacement");
+    CheckPixels(module, both, "effects next to a replacement", [](std::vector<double> old, const auto&) {
+      for (size_t i = 0; i < 4; ++i) old[i] *= -0.5;
+      return old;
+    });
+  }
+
+  const Bytes module = Assemble(Module(body));
+  const auto error = [&](const std::string& emit, const std::string& message) { CheckError(Rule(kSum + "      emit: [" + emit + "]\n"), module, message); };
+  error("{op: FNegate, operands: [{capture: sum}]}", "emit replaces nothing: one needs replace_captured");
+  error("{name: x, op: Nop}", "'Nop' has no result, so it can't have a name or replace a value");
+  error("{op: Nop, replace_captured: sum}", "'Nop' has no result, so it can't have a name or replace a value");
+  error("{op: FNegate, operands: [{op: Nop}], replace_captured: sum}", "'Nop' has no result, so it can't be an operand");
+  error("{op: Nop, components: x}", "'Nop' has no result, so it has no components to pick");
+  error("{op: Nop, type: F32}", "'Nop' has no result, so it has no type");
+  error("{op: Nop, operands: [{capture: sum}]}", "'Nop' has 0 operands, not 1");
+  const auto declares = [&](const std::string& function, const std::string& emit, const std::string& message) {
+    CheckError("version: 1\nsteps:\n  - {kind: declare_function, name: f, params: [], " + function + "}\n  - kind: apply_rule\n    name: rule\n    rule:\n" + kSum + "      emit: [" + emit + "]\n", module, message);
+  };
+  declares("emit: [{op: Nop}]", "{function: f, replace_captured: sum}", "'f' has no result, so it can't have a name or replace a value");
+  declares("emit: [{op: Nop}]", "{op: FNegate, operands: [{function: f}], replace_captured: sum}", "'f' has no result, so it can't be an operand");
+  declares("emit: [{name: x, op: Nop}]", "{function: f}", "'Nop' has no result, so it can't have a name or replace a value");
+  declares("emit: [{op: Nop}], return: {op: Nop}", "{function: f}", "return: 'Nop' has no result");
+  declares("emit: [{op: Nop}], return: {components: x}", "{function: f}", "return: an emitted value needs one of op, function, capture, constant and resource");
+  declares("emit: [{name: x, constant: 1, type: F32}]", "{function: f, replace_captured: sum}", "return: an emitted value needs one of op, function, capture, constant and resource");
+  declares("emit: [{name: x, constant: 1, type: F32}], return: {capture: x}", "{function: f}", "emit replaces nothing: one needs replace_captured");
+}
+
 // ── Other modules ───────────────────────────────────────────────────────────
 
 const std::string kGamma = Rule(R"(      match: {op: GLSL.Pow, capture: power, operands: [{capture: x}]}
@@ -1197,6 +1257,7 @@ int main(int argc, char** argv) {
   CheckReads();
   CheckCalls(argv[1]);
   CheckErrors();
+  CheckEffects();
   CheckTypes();
   const std::filesystem::path folder = argv[1];
   CheckBroken(kWhole, {kUnclamp, kScale});

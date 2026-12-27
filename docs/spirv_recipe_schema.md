@@ -58,7 +58,7 @@ steps:
 |---|---|
 | `match_mode` | `first` (default), `last` or `match_all`, in the order of the module |
 | `rule.match` | one instruction, with patterns for its operands |
-| `rule.emit` | optional list of values to make; at least one needs `replace_captured` |
+| `rule.emit` | optional list of values to make; at least one needs `replace_captured` or an effect |
 
 ### Names of instructions
 
@@ -165,6 +165,14 @@ Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` 
 | `ImageFetch` | an added texture, the coordinate and the mip level, as integers |
 
   Reads of a texture have 4 components. A layer is the last component of the coordinate.
+- Some instructions have an effect, and no result. They can only be an entry of `emit`,
+  without `name` and `replace_captured`, and a rule with one doesn't have to replace
+  anything. They always stay in the shader, with what they use:
+
+| op | operands |
+|---|---|
+| `Nop` | none. It does nothing, but shows where a rule matches |
+
 - `replace_captured` names a capture of this rule. Without `feeds`, everything that
   uses it gets the new value, except the instructions of the match itself. It has
   to be the whole result of one instruction.
@@ -248,6 +256,9 @@ calls it. The parameters are the only captures the function has, and they have n
 type: its instructions are made where it is called, so the same function works on
 numbers and vectors. It can call functions that are declared before it.
 
+A function can have instructions with an effect in its `emit`, without a `name`. Then
+`return` is optional, and a function without it is called like such an instruction.
+
 ## C++
 
 ```cpp
@@ -257,3 +268,9 @@ const auto recipe = dxp::spirv::Recipe::ParseFromFile("unclamp.recipe.yml");
 const auto report = recipe->Execute(module_bytes);  // std::span<const uint8_t>
 if (report && report->modified) UseModule(report->output_bytes);
 ```
+
+A changed module can need more than the game's. `RecipeReport::added_capabilities`
+and `added_extensions` have what it declares and the input doesn't, by the names of
+the specification (`Geometry`, `SPV_KHR_storage_buffer_storage_class`). The host
+checks that the device has the features and extensions for them enabled before it
+uses the module. `dxp spirv patch` prints them.
