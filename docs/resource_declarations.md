@@ -14,6 +14,7 @@ resources and never interprets `meta`.
 |---|---|---|
 | `Recipe::GetDeclaredResources()` | right after parsing, no shader needed | every `add_resource` declaration: step, handle, class, type, explicit register/space (`space` is `0` when none is written, and unset when an `env` variable gives it), cbuffer layout, `meta`, and `conditional` (the step has a `condition` or `required: false`) |
 | `RecipeReport::new_bindings` | after `Execute` | what the run actually added, with the assigned register and space plus the same type info and `meta` |
+| `RecipeReport::added_capabilities`, `added_extensions` | after `Execute` | SPIR-V only: what the patched module declares and the input doesn't, see [SPIR-V recipes](spirv_recipe_schema.md#c) |
 
 Type info (`dxp::ResourceTypeInfo`) carries `dimension`, `element_type` and
 `vector_width` (SM6 textures and UAVs), `structure_stride` (structured buffers)

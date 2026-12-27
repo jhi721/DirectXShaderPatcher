@@ -18,6 +18,8 @@ struct RecipeReport {
   std::unordered_map<std::string, ImmediateValue> immediate_values;  ///< Typed exports: immediate values found during pattern matching.
   PatchContainerReport output_container;                             ///< Report of the serialized output container.
   std::vector<uint8_t> output_bytes;                                 ///< Raw output bytes (DXBC/DXIL container).
+  std::vector<std::string> added_capabilities;                       ///< SPIR-V: the capabilities the output declares and the input doesn't, by their name in the specification. The device has to have them enabled.
+  std::vector<std::string> added_extensions;                         ///< SPIR-V: the same for its extensions (SPV_...).
   bool modified = false;                                             ///< True when a step actually rewrote the program (vs. a pass-through of the input bytes).
 };
 

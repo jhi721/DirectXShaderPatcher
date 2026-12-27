@@ -358,6 +358,8 @@ int RunPatchSpirvCommand(const char* input_path, const char* recipe_path, const 
 
   if (patch_result.value().modified) {
     std::cout << "Patched SPIR-V shader written to: " << output_path << "\n";
+    for (const std::string& capability : patch_result.value().added_capabilities) std::cout << "  added capability: " << capability << "\n";
+    for (const std::string& extension : patch_result.value().added_extensions) std::cout << "  added extension: " << extension << "\n";
   } else {
     std::cout << "No rules matched — output identical to input: " << output_path << "\n";
   }

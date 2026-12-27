@@ -1,4 +1,8 @@
 #include <dxp/spirv/Recipe.hpp>
+
+#define SPV_ENABLE_UTILITY_CODE  // SpvCapabilityToString
+#include <spirv/unified1/spirv.h>
+
 #include "dxp/RecipeEngine.hpp"
 #include "dxp/spirv/ExecutionContext.hpp"
 #include "dxp/spirv/Recipe_impl.hpp"
@@ -65,6 +69,8 @@ auto Recipe::Execute(std::span<const uint8_t> input,
           // Nothing keeps the captured values anymore.
           if (auto committed = ctx.program.Commit(); !committed) return std::unexpected(std::move(committed.error()));
           output.output_bytes = ctx.program.Serialize();
+          for (const uint32_t capability : ctx.program.AddedCapabilities()) output.added_capabilities.emplace_back(SpvCapabilityToString(static_cast<SpvCapability>(capability)));
+          output.added_extensions = ctx.program.AddedExtensions();
         } else {
           output.output_bytes.assign(input_bytes.begin(), input_bytes.end());
         }
