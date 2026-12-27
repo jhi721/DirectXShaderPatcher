@@ -33,7 +33,7 @@ class Interpreter {
   Interpreter(const dxp::spirv::ShaderProgram& program, uint32_t seed, bool clamps = true)
       : program_(program), code_(program.Instructions()), seed_(seed), clamps_(clamps) {}
 
-  /// @brief The outputs by variable id.
+  /// @brief The outputs by variable id. None when the shader discards the pixel.
   std::map<uint32_t, Value> Run() {
     uint32_t entry = 0;
     for (uint32_t i = 0; i < code_.size(); ++i) {
@@ -43,7 +43,11 @@ class Interpreter {
       if (it.opcode == SpvOpLabel) labels_[it.id] = i;
       if (functions_.empty()) Declare(it);
     }
-    Call(entry, {});
+    try {
+      Call(entry, {});
+    } catch (const Killed&) {
+      return {};
+    }
     std::map<uint32_t, Value> outputs;
     for (const auto& it : code_) {
       if (it.opcode == SpvOpVariable && it.operands[0] == SpvStorageClassOutput) outputs[it.id] = memory_[it.id];
@@ -53,6 +57,7 @@ class Interpreter {
 
  private:
   using Instruction = dxp::spirv::Instruction;
+  struct Killed {};
 
   [[noreturn]] static void Fail(const std::string& what) { throw std::runtime_error("interpreter: " + what); }
 
@@ -319,6 +324,7 @@ class Interpreter {
         case SpvOpLabel:
           block = it.id;
           break;
+        case SpvOpNop:
         case SpvOpLine:
         case SpvOpNoLine:
         case SpvOpLoopMerge:
@@ -359,6 +365,8 @@ class Interpreter {
         }
         case SpvOpDemoteToHelperInvocation:
           break;
+        case SpvOpKill:
+          throw Killed();
         case SpvOpReturn:
           return {};
         case SpvOpReturnValue:

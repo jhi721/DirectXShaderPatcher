@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <deque>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -76,6 +78,20 @@ struct ResourceRead {
   std::optional<uint32_t> offset;  ///< In bytes. Unset for an image or a sampler, and when it isn't constant.
 };
 
+/// @brief An instruction that isn't in the module yet.
+struct Insertion {
+  /// @brief The order a module needs, for what goes to the same place.
+  enum class Section : std::uint8_t {
+    Capability,
+    Extension,
+    Other,
+    Function,
+  };
+  uint32_t before = 0;
+  Instruction instruction;
+  Section section = Section::Other;
+};
+
 /// @brief A SPIR-V module, read as a graph of values and changed in place.
 ///
 /// Instructions are addressed by their index in Instructions(). Changes are collected and made by Commit(), which
@@ -100,6 +116,10 @@ class ShaderProgram {
   [[nodiscard]] std::span<const Instruction> Instructions() const { return instructions_; }
 
   [[nodiscard]] uint32_t FirstFunction() const { return first_function_; }
+
+  /// @brief Whether the module declares the capability, or one that brings it along.
+  [[nodiscard]] bool HasCapability(uint32_t capability) const;
+  [[nodiscard]] bool HasExtension(std::string_view extension) const { return extensions_.contains(extension); }
 
   // ── Values ────────────────────────────────────────────────────────────────
 
@@ -154,6 +174,14 @@ class ShaderProgram {
 
   // ── Changes ───────────────────────────────────────────────────────────────
 
+  /// @brief Declares a capability. False when the module has it already.
+  bool AddCapability(uint32_t capability);
+  /// @brief Declares an extension of SPIR-V. False when the module has it already. The caller knows from which version on
+  /// what it needs is a part of SPIR-V.
+  bool AddExtension(std::string_view extension);
+  /// @brief What AddCapability() and AddExtension() have declared, in all commits.
+  [[nodiscard]] const std::vector<uint32_t>& AddedCapabilities() const { return added_capabilities_; }
+  [[nodiscard]] const std::vector<std::string>& AddedExtensions() const { return added_extensions_; }
   /// @brief The module's own type or constant when it has it, as it can't have most of them twice.
   uint32_t AddType(uint32_t opcode, std::vector<uint32_t> operands);
   uint32_t AddVectorType(uint32_t scalar, uint32_t count);
@@ -171,10 +199,16 @@ class ShaderProgram {
   void AddToInterface(uint32_t variable);
   uint32_t NewId() { return bound_++; }
   /// @brief Inserts before an instruction, after what was inserted there already. Returns the new id (0 without a type).
-  /// `owner`: Replace() with the same nonzero owner leaves this instruction's operands alone.
+  /// `owner`: Replace() with the same nonzero owner leaves this instruction's operands alone. An instruction without a
+  /// result (a store, a barrier) always stays, and so does what it uses.
   uint32_t Insert(uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
   /// @brief As Insert, with an id from NewId().
   void InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
+  /// @brief Ends the invocation where the bool is true. OpKill has to end a block, so this calls a function that has it:
+  /// the blocks around stay as they are.
+  void InsertKill(uint32_t before, uint32_t condition, uint32_t owner = 0);
+  /// @brief What is inserted so far, for the next Commit().
+  [[nodiscard]] std::span<const Insertion> Insertions() const { return insertions_; }
   /// @brief A scalar or vector of these components, for use at `before`. An existing id when one is just that.
   uint32_t Compose(uint32_t before, std::span<const Component> components, uint32_t scalar, uint32_t owner = 0);
   /// @brief Every use of `id` becomes `with`, which is inserted before `instruction`. Fails when a use comes earlier, or
@@ -240,17 +274,13 @@ class ShaderProgram {
     bool unknown = false;
   };
 
-  struct Insertion {
-    uint32_t before = 0;
-    Instruction instruction;
-  };
-
   struct Replacement {
     uint32_t with = 0;
     uint32_t instruction = 0;  ///< `with` is there from it on.
     uint32_t owner = 0;
   };
 
+  void InsertInto(Insertion::Section section, uint32_t before, Instruction instruction, std::vector<uint32_t> operands);
   std::expected<void, std::string> Index();
   std::expected<void, std::string> IndexBlocks();
   void IndexDominators(const Function& function);
@@ -273,11 +303,19 @@ class ShaderProgram {
   std::deque<std::vector<uint32_t>> pool_;  ///< Owns the operands of the instructions.
   std::vector<Instruction> instructions_;
   uint32_t bound_ = 0;
-  uint32_t library_ = 0;  ///< The first import of GLSL.std.450.
+  uint32_t library_ = 0;               ///< The first import of GLSL.std.450.
+  uint32_t kill_ = 0;                  ///< The function of InsertKill().
+  uint32_t capabilities_end_ = kNone;  ///< Where a capability can be inserted.
+  uint32_t extensions_end_ = kNone;    ///< Where an extension can be inserted.
   uint32_t memory_model_ = kNone;
   uint32_t first_function_ = kNone;
   uint32_t names_end_ = kNone;        ///< Where a name can be inserted.
   uint32_t decorations_end_ = kNone;  ///< Where a decoration can be inserted.
+
+  std::unordered_set<uint32_t> capabilities_;  ///< With those they bring along.
+  std::set<std::string, std::less<>> extensions_;
+  std::vector<uint32_t> added_capabilities_;
+  std::vector<std::string> added_extensions_;
 
   std::vector<uint32_t> definitions_;  ///< By id.
   std::vector<uint32_t> block_of_;     ///< By instruction.

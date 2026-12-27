@@ -92,6 +92,48 @@ size_t MinimumWords(std::string_view kinds) {
   return count;
 }
 
+/// @brief The capabilities that a graphics or compute shader has with another one. It isn't complete: without a row the
+/// capability is declared besides the other one, which is allowed.
+constexpr std::pair<uint32_t, uint32_t> kBroughtAlong[] = {
+    {SpvCapabilityShader, SpvCapabilityMatrix},
+    {SpvCapabilityInt64Atomics, SpvCapabilityInt64},
+    {SpvCapabilityTessellationPointSize, SpvCapabilityTessellation},
+    {SpvCapabilityGeometryPointSize, SpvCapabilityGeometry},
+    {SpvCapabilityImageCubeArray, SpvCapabilitySampledCubeArray},
+    {SpvCapabilityImage1D, SpvCapabilitySampled1D},
+    {SpvCapabilityImageBuffer, SpvCapabilitySampledBuffer},
+    {SpvCapabilityGeometryStreams, SpvCapabilityGeometry},
+    {SpvCapabilityMultiViewport, SpvCapabilityGeometry},
+    {SpvCapabilityUniformAndStorageBuffer16BitAccess, SpvCapabilityStorageBuffer16BitAccess},
+    {SpvCapabilityVariablePointers, SpvCapabilityVariablePointersStorageBuffer},
+    {SpvCapabilityUniformAndStorageBuffer8BitAccess, SpvCapabilityStorageBuffer8BitAccess},
+    {SpvCapabilityShaderViewportIndexLayerEXT, SpvCapabilityMultiViewport},
+    {SpvCapabilityInputAttachmentArrayDynamicIndexing, SpvCapabilityInputAttachment},
+    {SpvCapabilityUniformTexelBufferArrayDynamicIndexing, SpvCapabilitySampledBuffer},
+    {SpvCapabilityStorageTexelBufferArrayDynamicIndexing, SpvCapabilityImageBuffer},
+    {SpvCapabilityUniformTexelBufferArrayNonUniformIndexing, SpvCapabilitySampledBuffer},
+    {SpvCapabilityStorageTexelBufferArrayNonUniformIndexing, SpvCapabilityImageBuffer},
+};
+
+void AddWithBroughtAlong(uint32_t capability, std::unordered_set<uint32_t>& capabilities) {
+  if (!capabilities.insert(capability).second) return;
+  for (const auto& [declared, brought] : kBroughtAlong) {
+    if (declared == capability) AddWithBroughtAlong(brought, capabilities);
+  }
+}
+
+/// @brief Appends a literal string, which ends with a 0 and fills its last word.
+void AppendText(std::vector<uint32_t>& operands, std::string_view text) {
+  const size_t begin = operands.size();
+  operands.resize(begin + (text.size() / sizeof(uint32_t)) + 1);
+  std::memcpy(&operands[begin], text.data(), text.size());
+}
+
+std::string ReadText(std::span<const uint32_t> operands) {
+  const std::string text(reinterpret_cast<const char*>(operands.data()), operands.size_bytes());
+  return text.substr(0, text.find('\0'));
+}
+
 bool StartsWith(std::span<const uint32_t> path, std::span<const uint32_t> start) {
   return path.size() >= start.size() && std::ranges::equal(path.first(start.size()), start);
 }
@@ -168,11 +210,18 @@ std::expected<void, std::string> ShaderProgram::Index() {
   definitions_.assign(bound_, kNone);
   declared_.clear();
   decorations_.clear();
+  capabilities_.clear();
+  extensions_.clear();
+  capabilities_end_ = extensions_end_ = kNone;
   memory_model_ = first_function_ = names_end_ = decorations_end_ = kNone;
   for (uint32_t i = 0; i < instructions_.size(); ++i) {
     const Instruction& instruction = instructions_[i];
+    if (capabilities_end_ == kNone && instruction.opcode != SpvOpCapability) capabilities_end_ = i;
+    if (extensions_end_ == kNone && instruction.opcode != SpvOpCapability && instruction.opcode != SpvOpExtension) extensions_end_ = i;
     const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
     if (!info) continue;
+    if (instruction.opcode == SpvOpCapability) AddWithBroughtAlong(instruction.operands[0], capabilities_);
+    if (instruction.opcode == SpvOpExtension) extensions_.insert(ReadText(instruction.operands));
     bool in_bounds = instruction.type < bound_ && instruction.id < bound_;
     if (info->operands.starts_with('t') || info->operands.starts_with('r')) in_bounds &= instruction.id != 0;
     ForEachId(instruction, [&](uint32_t operand) { in_bounds &= instruction.operands[operand] != 0 && instruction.operands[operand] < bound_; });
@@ -989,6 +1038,25 @@ std::vector<std::vector<uint32_t>> ShaderProgram::CallsTo(uint32_t instruction) 
   return found;
 }
 
+bool ShaderProgram::HasCapability(uint32_t capability) const { return capabilities_.contains(capability); }
+
+bool ShaderProgram::AddCapability(uint32_t capability) {
+  if (HasCapability(capability)) return false;
+  AddWithBroughtAlong(capability, capabilities_);
+  added_capabilities_.push_back(capability);
+  InsertInto(Insertion::Section::Capability, capabilities_end_, {.opcode = SpvOpCapability}, {capability});
+  return true;
+}
+
+bool ShaderProgram::AddExtension(std::string_view extension) {
+  if (!extensions_.emplace(extension).second) return false;
+  added_extensions_.emplace_back(extension);
+  std::vector<uint32_t> operands;
+  AppendText(operands, extension);
+  InsertInto(Insertion::Section::Extension, extensions_end_, {.opcode = SpvOpExtension}, std::move(operands));
+  return true;
+}
+
 uint32_t ShaderProgram::Declare(uint32_t opcode, uint32_t type, std::vector<uint32_t> operands) {
   const std::array<uint32_t, 2> key = {opcode, type};
   const auto [it, added] = declared_.try_emplace(Join(key, operands), bound_);
@@ -1061,9 +1129,7 @@ uint32_t ShaderProgram::AddPrivateVariable(uint32_t type) {
 void ShaderProgram::AddName(uint32_t id, std::string_view name, uint32_t member) {
   std::vector<uint32_t> operands = {id};
   if (member != kNone) operands.push_back(member);
-  const size_t begin = operands.size();
-  operands.resize(begin + (name.size() / sizeof(uint32_t)) + 1);
-  std::memcpy(&operands[begin], name.data(), name.size());
+  AppendText(operands, name);
   InsertAs(0, names_end_, member != kNone ? SpvOpMemberName : SpvOpName, 0, std::move(operands));
 }
 
@@ -1099,8 +1165,39 @@ void ShaderProgram::InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint
     library_ = NewId();
     insertions_.push_back({memory_model_, {.opcode = SpvOpExtInstImport, .id = library_, .operands = kGlslName}});
   }
-  if (id != 0) inserted_types_[id] = type;
-  insertions_.push_back({before, {.opcode = opcode, .type = type, .id = id, .operands = Keep(std::move(operands)), .owner = owner}});
+  InsertInto(Insertion::Section::Other, before, {.opcode = opcode, .type = type, .id = id, .owner = owner}, std::move(operands));
+}
+
+void ShaderProgram::InsertInto(Insertion::Section section, uint32_t before, Instruction instruction, std::vector<uint32_t> operands) {
+  instruction.operands = Keep(std::move(operands));
+  if (instruction.id != 0) inserted_types_[instruction.id] = instruction.type;
+  insertions_.push_back({before, instruction, section});
+}
+
+// SPIRV-Tools' WrapOpKill moves an OpKill into a function too.
+void ShaderProgram::InsertKill(uint32_t before, uint32_t condition, uint32_t owner) {
+  const uint32_t nothing = AddType(SpvOpTypeVoid, {});
+  if (kill_ == 0) {
+    const uint32_t boolean = AddType(SpvOpTypeBool, {});
+    const uint32_t type = AddType(SpvOpTypeFunction, {nothing, boolean});
+    const auto add = [&](uint32_t opcode, uint32_t result, uint32_t id, std::vector<uint32_t> operands) {
+      InsertInto(Insertion::Section::Function, first_function_, {.opcode = opcode, .type = result, .id = id}, std::move(operands));
+      return id;
+    };
+    kill_ = add(SpvOpFunction, nothing, NewId(), {SpvFunctionControlMaskNone, type});
+    const uint32_t parameter = add(SpvOpFunctionParameter, boolean, NewId(), {});
+    const uint32_t kill = NewId();
+    const uint32_t end = NewId();
+    add(SpvOpLabel, 0, NewId(), {});
+    add(SpvOpSelectionMerge, 0, 0, {end, SpvSelectionControlMaskNone});
+    add(SpvOpBranchConditional, 0, 0, {parameter, kill, end});
+    add(SpvOpLabel, 0, kill, {});
+    add(SpvOpKill, 0, 0, {});
+    add(SpvOpLabel, 0, end, {});
+    add(SpvOpReturn, 0, 0, {});
+    add(SpvOpFunctionEnd, 0, 0, {});
+  }
+  Insert(before, SpvOpFunctionCall, nothing, {kill_, condition}, owner);
 }
 
 uint32_t ShaderProgram::Compose(uint32_t before, std::span<const Component> components, uint32_t scalar, uint32_t owner) {
@@ -1175,7 +1272,8 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
   if (bound_ > kMaxBound) return std::unexpected("the module has too many ids");
 
   // What goes to the same place stays in the order it was inserted in.
-  std::ranges::stable_sort(insertions_, {}, &Insertion::before);
+  std::ranges::stable_sort(insertions_, {}, [](const Insertion& insertion) { return std::pair(insertion.before, insertion.section); });
+  if (!insertions_.empty() && insertions_.back().before >= instructions_.size()) return std::unexpected("an instruction is inserted outside of a block");
   std::vector<Instruction> changed;
   std::vector<uint32_t> inserted_before;
   changed.reserve(instructions_.size() + insertions_.size());
@@ -1187,6 +1285,16 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
     }
     changed.push_back(instructions_[i]);
     inserted_before.push_back(kNone);
+  }
+  bool in_block = false;
+  for (size_t i = 0; i < changed.size(); ++i) {
+    const uint32_t opcode = changed[i].opcode;
+    const bool ends = IsTerminator(opcode);
+    if (inserted_before[i] != kNone && inserted_before[i] > first_function_ && !in_block) return std::unexpected("an instruction is inserted outside of a block");
+    if (inserted_before[i] != kNone && ends && i + 1 < changed.size() && changed[i + 1].opcode != SpvOpLabel && changed[i + 1].opcode != SpvOpFunctionEnd) {
+      return std::unexpected("an instruction that ends a block is inserted into one");
+    }
+    in_block = opcode == SpvOpLabel || (in_block && !ends);
   }
   std::vector<uint32_t> made(bound_, kNone);
   for (uint32_t i = 0; i < changed.size(); ++i) {

@@ -2,18 +2,21 @@
 // and modules that are cut short or broken.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
 #include <glaze/glaze.hpp>
 
 #include "src/dxp/spirv/InstructionInfo.hpp"
+#include "tests/helper/SpirvInterpreter.hpp"
 #include "tests/helper/SpirvTestHelper.hpp"
 
 // Not in the unnamed namespace, glaze needs them to have a linkage.
@@ -29,8 +32,21 @@ struct GrammarInstruction {
   std::vector<GrammarOperand> operands;
 };
 
+struct GrammarEnumerant {
+  std::string enumerant;
+  std::vector<std::string> aliases;
+  glz::raw_json value;  // A number, or a text for a bit.
+  std::vector<std::string> capabilities;
+};
+
+struct GrammarKind {
+  std::string kind;
+  std::vector<GrammarEnumerant> enumerants;
+};
+
 struct Grammar {
   std::vector<GrammarInstruction> instructions;
+  std::vector<GrammarKind> operand_kinds;
 };
 
 using namespace spirv_test;
@@ -47,6 +63,12 @@ constexpr uint32_t kFAdd = 129;
 constexpr uint32_t kFMul = 133;
 constexpr uint32_t kLoad = 61;
 constexpr uint32_t kExp2 = kGlsl | 29;
+constexpr uint32_t kStore = 62;
+constexpr uint32_t kAccessChain = 65;
+constexpr uint32_t kImageWrite = 99;
+constexpr uint32_t kMemoryBarrier = 225;
+constexpr uint32_t kKill = 252;
+constexpr uint32_t kFunction = 54;
 
 // ── The table ───────────────────────────────────────────────────────────────
 
@@ -412,6 +434,241 @@ OpStore %out %color
   }
 }
 
+// ── Capabilities and extensions ─────────────────────────────────────────────
+
+ShaderProgram Declaring(const std::string& capability) {
+  auto program = ShaderProgram::FromBytes(Assemble("OpCapability " + capability + "\nOpMemoryModel Logical GLSL450\n%void = OpTypeVoid\n%type = OpTypeFunction %void\n%main = OpFunction %void None %type\n%entry = OpLabel\nOpReturn\nOpFunctionEnd\n", SPV_ENV_UNIVERSAL_1_6));
+  Check(program.has_value(), program ? "" : program.error());
+  return std::move(*program);
+}
+
+// What the grammar says a capability brings along is a set the editor may know only a part of.
+void CheckCapabilities(const std::filesystem::path& folder) {
+  Grammar grammar;
+  std::string text;
+  static_cast<void>(glz::read_file_json<glz::opts{.error_on_unknown_keys = false}>(grammar, (folder / "spirv.core.grammar.json").string(), text));
+  const auto kind = std::ranges::find(grammar.operand_kinds, "Capability", &GrammarKind::kind);
+  Check(kind != grammar.operand_kinds.end(), "the grammar has capabilities");
+  if (kind == grammar.operand_kinds.end()) return;
+  std::map<std::string, const GrammarEnumerant*> all;
+  for (const GrammarEnumerant& it : kind->enumerants) all[it.enumerant] = &it;
+  const auto number = [&](const std::string& name) { return static_cast<uint32_t>(std::stoul(all.at(name)->value.str)); };
+  size_t known = 0;
+  for (const auto& [name, enumerant] : all) {
+    std::vector<std::string> brought = {name};
+    for (size_t i = 0; i < brought.size(); ++i) {
+      for (const std::string& next : all.at(brought[i])->capabilities) {
+        if (!std::ranges::contains(brought, next)) brought.push_back(next);
+      }
+    }
+    const ShaderProgram program = Declaring(name);
+    for (const auto& [other, unused] : all) {
+      if (!program.HasCapability(number(other))) continue;
+      Check(std::ranges::contains(brought, other), std::format("{} doesn't bring {} along", name, other));
+      ++known;
+    }
+  }
+  Check(known > all.size() + 10, "some capabilities bring others along");
+  for (const auto& [name, brought] : {std::pair("Image1D", "Sampled1D"), std::pair("ImageBuffer", "SampledBuffer"), std::pair("ImageCubeArray", "SampledCubeArray"), std::pair("MultiViewport", "Geometry"), std::pair("ShaderViewportIndexLayerEXT", "Geometry")}) {
+    Check(Declaring(name).HasCapability(number(brought)), std::format("{} brings {} along", name, brought));
+  }
+}
+
+std::vector<uint32_t> Opcodes(const ShaderProgram& program, size_t count) {
+  std::vector<uint32_t> opcodes;
+  for (const auto& instruction : program.Instructions().first(count)) opcodes.push_back(instruction.opcode);
+  return opcodes;
+}
+
+void CheckDeclarations() {
+  constexpr uint32_t kGeometry = 2;
+  constexpr uint32_t kSampledBuffer = 46;
+  constexpr uint32_t kImageBuffer = 47;
+  constexpr uint32_t kExtension = 10;
+  constexpr uint32_t kImport = 11;
+  constexpr uint32_t kMemoryModel = 14;
+  constexpr uint32_t kCapability = 17;
+  const std::string simple = Module(Names({"color", "second"}), "", "%color = OpLoad %vec4 %in\n%second = OpFMul %vec4 %color %color\nOpStore %out %second\n");
+  std::string no_import = simple;
+  no_import.erase(no_import.find("%glsl"), no_import.find("OpMemoryModel") - no_import.find("%glsl"));
+  for (const spv_target_env version : kVersions) {
+    // All sections are empty, and get what they need in one commit, whatever comes first.
+    ShaderProgram program = Load(no_import, version);
+    const uint32_t second = program.FindDefinition(Named(program, "second"));
+    const uint32_t color = Named(program, "color");
+    const uint32_t power = program.Insert(second, kExp2, program.TypeOf(color), {color});
+    Check(program.Replace(Named(program, "second"), power, second, 0).has_value(), "replace with a GLSL function");
+    Check(!program.HasExtension("SPV_KHR_storage_buffer_storage_class") && program.AddExtension("SPV_KHR_storage_buffer_storage_class"), "a new extension is added");
+    Check(program.HasExtension("SPV_KHR_storage_buffer_storage_class") && !program.AddExtension("SPV_KHR_storage_buffer_storage_class"), "but once");
+    Check(!program.HasCapability(kImageBuffer) && program.AddCapability(kImageBuffer), "a new capability is added");
+    Check(!program.AddCapability(kImageBuffer) && !program.AddCapability(kSampledBuffer), "but once, and not what it brings along");
+    Check(!program.AddCapability(1), "nor what the module has");
+    Finish(program, "declare in empty sections");
+    Check(Opcodes(program, 5) == std::vector<uint32_t>{kCapability, kCapability, kExtension, kImport, kMemoryModel}, "each is in its section");
+    Check(!program.AddCapability(kImageBuffer) && !program.AddExtension("SPV_KHR_storage_buffer_storage_class"), "neither again after a commit");
+
+    // Into sections that have something.
+    Check(program.AddExtension("SPV_KHR_multiview") && program.AddCapability(kGeometry), "a second one of each");
+    Finish(program, "declare in sections in use");
+    Check(Opcodes(program, 7) == std::vector<uint32_t>{kCapability, kCapability, kCapability, kExtension, kExtension, kImport, kMemoryModel}, "each is at the end of its section");
+    Check(program.AddedCapabilities() == std::vector<uint32_t>{kImageBuffer, kGeometry}, "the added capabilities");
+    Check(program.AddedExtensions() == std::vector<std::string>{"SPV_KHR_storage_buffer_storage_class", "SPV_KHR_multiview"}, "the added extensions");
+    const auto read = ShaderProgram::FromBytes(program.Serialize());
+    Check(read && read->HasExtension("SPV_KHR_multiview") && read->HasExtension("SPV_KHR_storage_buffer_storage_class") && read->HasCapability(kSampledBuffer), "a module's own are known");
+    Check(read && read->AddedCapabilities().empty() && read->AddedExtensions().empty(), "and aren't added ones");
+  }
+}
+
+// ── Instructions without a result ───────────────────────────────────────────
+
+const std::string kEffects = Module(Names({"color", "first", "second", "last", "own", "shared", "out"}), "%shared = OpVariable %private Private\n",
+                                    R"(%own = OpVariable %local Function
+%color = OpLoad %vec4 %in
+OpStore %own %color
+OpStore %shared %color
+%first = OpLoad %vec4 %own
+%second = OpLoad %vec4 %shared
+%last = OpFAdd %vec4 %first %second
+OpStore %out %last
+)");
+
+void CheckStores() {
+  for (const spv_target_env version : kVersions) {
+    // From 1.4 on the entry point lists the private variable too.
+    const std::string text = version == SPV_ENV_UNIVERSAL_1_0 ? kEffects : std::string(kEffects).replace(kEffects.find("%in %out\n"), 9, "%in %out %shared\n");
+    ShaderProgram program = Load(text, version);
+    const auto id = [&](const char* name) { return Named(program, name); };
+    const uint32_t color = id("color");
+    const uint32_t scalar = program.ShapeOf(program.TypeOf(color))->scalar;
+    Check(program.Trace({id("first"), {1}}) == Component{color, {1}} && program.Trace({id("second"), {1}}) == Component{color, {1}}, "the module's own stores");
+
+    // The whole of one variable, and a component of the other. Nothing else uses the values.
+    const uint32_t first = program.FindDefinition(id("first"));
+    const uint32_t doubled = program.Insert(first, kFAdd, program.TypeOf(color), {color, color});
+    Check(program.Insert(first, kStore, 0, {id("own"), doubled}) == 0, "a store has no id");
+    const uint32_t pointer = program.AddType(32, {6, scalar});
+    const uint32_t index = program.AddConstant(program.AddType(21, {32, 1}), 1.0);
+    const uint32_t part = program.Insert(first, kAccessChain, pointer, {id("shared"), index});
+    program.Insert(first, kStore, 0, {part, program.AddConstant(scalar, 0.25)});
+    Finish(program, "insert stores");
+    Check(Count(program, kStore) == 5 && program.FindDefinition(doubled) != kNone && program.FindDefinition(part) != kNone, "stores stay, with what only they use");
+    Check(program.Trace({id("first"), {1}}) == Component{doubled, {1}}, "a later step sees the store of a value");
+    Check(program.ConstantValue({id("second"), {1}}) == 0.25, "and of a component");
+    Check(program.Trace({id("second"), {0}}) == Component{color, {0}}, "which leaves the others");
+    Check(program.StoresTo(id("own")).size() == 2 && program.StoresTo(id("shared")).size() == 2, "all stores to a variable");
+
+    // An output, in another commit.
+    program.Insert(program.BlockEnd(program.FindDefinition(id("last"))), kStore, 0, {id("out"), doubled});
+    Finish(program, "store after another commit");
+    Check(Count(program, kStore) == 6, "another store");
+  }
+
+  // A rewrite can store the value it replaces, which then has no other use.
+  ShaderProgram stored = Load(Module(Names({"color", "old", "own"}), "", "%own = OpVariable %local Function\n%color = OpLoad %vec4 %in\n%old = OpFMul %vec4 %color %color\nOpStore %out %old\n"));
+  const uint32_t old = Named(stored, "old");
+  const uint32_t after_old = stored.FindDefinition(old) + 1;
+  stored.Insert(after_old, kStore, 0, {Named(stored, "own"), old}, 1);
+  Check(stored.Replace(old, Named(stored, "color"), after_old, 1).has_value(), "replace a stored value");
+  Finish(stored, "store a replaced value");
+  Check(stored.FindDefinition(old) != kNone && stored.StoresTo(Named(stored, "own")).size() == 1, "a store keeps the value it writes");
+
+  // One way through the shader gets the inserted store, so there are two sources.
+  ShaderProgram loop = Load(kLoop);
+  const uint32_t next = loop.FindDefinition(Named(loop, "next"));
+  const uint32_t top = Named(loop, "top");
+  const auto before = loop.FindMerge(loop.Trace({top, {0}}));
+  const uint32_t color = Named(loop, "color");
+  const uint32_t value = loop.Instructions()[loop.FindDefinition(top)].operands[0];
+  const uint32_t half = loop.Insert(loop.BlockEnd(next), kFMul, loop.TypeOf(color), {color, color});
+  loop.Insert(loop.BlockEnd(next), kStore, 0, {value, half});
+  Finish(loop, "store in a loop");
+  const auto after = loop.FindMerge(loop.Trace({Named(loop, "top"), {0}}));
+  Check(before && after && after->sources.size() == 2 && std::ranges::contains(after->sources, Component{half, {0}}), "a loop's load gets the inserted store of the last round");
+}
+
+void CheckOtherEffects() {
+  for (const spv_target_env version : kVersions) {
+    std::string text = Module(Names({"color", "image", "at"}) + "OpDecorate %image DescriptorSet 0\nOpDecorate %image Binding 1\n",
+                              "%ivec2 = OpTypeVector %int 2\n%at = OpConstantComposite %ivec2 %zero %two\n%image_type = OpTypeImage %float 2D 0 0 0 2 Rgba16f\n"
+                              "%image_pointer = OpTypePointer UniformConstant %image_type\n%image = OpVariable %image_pointer UniformConstant\n",
+                              "%color = OpLoad %vec4 %in\nOpStore %out %color\n");
+    if (version != SPV_ENV_UNIVERSAL_1_0) text.replace(text.find("%in %out\n"), 9, "%in %out %image\n");
+    ShaderProgram program = Load(text, version);
+    const uint32_t color = Named(program, "color");
+    const uint32_t end = program.BlockEnd(program.FindDefinition(color));
+    const uint32_t doubled = program.Insert(end, kFAdd, program.TypeOf(color), {color, color});
+    const uint32_t image = program.Insert(end, kLoad, program.Instructions()[program.FindDefinition(program.TypeOf(Named(program, "image")))].operands[1], {Named(program, "image")});
+    program.Insert(end, kImageWrite, 0, {image, Named(program, "at"), doubled});
+    const uint32_t integer = program.AddType(21, {32, 1});
+    program.Insert(end, kMemoryBarrier, 0, {program.AddConstant(integer, 1.0), program.AddConstant(integer, 2048.0 + 8.0)});
+    Finish(program, "write an image");
+    Check(Count(program, kImageWrite) == 1 && Count(program, kMemoryBarrier) == 1 && program.FindDefinition(doubled) != kNone, "a write and a barrier stay, with what they use");
+  }
+}
+
+// The outputs' numbers, none for a pixel that is discarded.
+std::vector<double> Draw(const ShaderProgram& program, uint32_t seed) {
+  std::vector<double> numbers;
+  for (const auto& [id, value] : Interpreter(program, seed).Run()) {
+    for (const Value& part : value.parts) numbers.push_back(part.number);
+  }
+  return numbers;
+}
+
+void CheckKill() {
+  constexpr uint32_t kLessThan = 184;
+  for (const spv_target_env version : kVersions) {
+    for (const std::string* text : {&kSimple, &kLoop}) {
+      const ShaderProgram old = Load(*text, version);
+      ShaderProgram program = Load(*text, version);
+      const uint32_t color = Named(program, "color");
+      const uint32_t scalar = program.ShapeOf(program.TypeOf(color))->scalar;
+      const uint32_t half = program.AddConstant(scalar, 0.5);
+      // In the loop the second one is in its body.
+      const uint32_t first = program.FindDefinition(color) + 1;
+      const uint32_t second = program.FindDefinition(Named(program, text == &kSimple ? "second" : "next"));
+      for (const auto& [before, component] : {std::pair(first, 0U), std::pair(second, 1U)}) {
+        const uint32_t number = program.Compose(before, std::vector<Component>{{color, {component}}}, scalar);
+        program.InsertKill(before, program.Insert(before, kLessThan, program.AddType(20, {}), {number, half}));
+      }
+      Finish(program, "discard pixels");
+      Check(Count(program, kKill) == 1 && Count(program, kFunction) == Count(old, kFunction) + 1, "all use one function");
+      if (text == &kLoop) continue;  // Its condition is constant, it doesn't end.
+      uint32_t killed = 0;
+      for (uint32_t seed = 1; seed <= 24; ++seed) {
+        const std::map<uint32_t, Value> outputs = Interpreter(old, seed).Run();
+        const std::vector<double> drawn = Draw(program, seed);
+        killed += static_cast<uint32_t>(drawn.empty());
+        Check(drawn.empty() || drawn == Draw(old, seed), "a pixel that stays is as it was");
+        // `second` is the input to the power of 4.
+        const auto root = [&](size_t i) { return std::sqrt(std::sqrt(outputs.begin()->second.parts.at(i).number)); };
+        if (!drawn.empty()) Check(root(0) > 0.499 && root(1) > 0.499, "a dark pixel is discarded");
+      }
+      Check(killed > 0 && killed < 24, "some pixels are discarded");
+
+      // Another commit uses the function that is there.
+      program.InsertKill(program.FindDefinition(Named(program, "second")), program.AddConstant(program.AddType(20, {}), 0.0));
+      Finish(program, "discard in another commit");
+      Check(Count(program, kKill) == 1, "the function stays the only one");
+    }
+  }
+}
+
+void CheckMisplaced() {
+  const auto fails = [](const std::string& text, const auto& change, std::string_view message) {
+    ShaderProgram program = Load(text);
+    change(program);
+    const auto committed = program.Commit();
+    Check(!committed && committed.error() == message, std::format("\"{}\" is the error, not \"{}\"", message, committed ? "none" : committed.error()));
+  };
+  constexpr std::string_view kOutside = "an instruction is inserted outside of a block";
+  constexpr std::string_view kEnds = "an instruction that ends a block is inserted into one";
+  fails(kSimple, [](ShaderProgram& program) { program.Insert(program.FindDefinition(Named(program, "second")), kKill, 0, {}); }, kEnds);
+  fails(kSimple, [](ShaderProgram& program) { program.Insert(program.FirstFunction() + 1, 0, 0, {}); }, kOutside);
+  fails(kLoop, [](ShaderProgram& program) { program.Insert(program.FindDefinition(Named(program, "body")), 0, 0, {}); }, kOutside);
+  fails(kSimple, [](ShaderProgram& program) { program.Insert(static_cast<uint32_t>(program.Instructions().size()), 0, 0, {}); }, kOutside);
+}
+
 // ── Broken modules ──────────────────────────────────────────────────────────
 
 // Asks for everything a recipe can ask for. It only has to end, and to stay inside the module.
@@ -508,6 +765,12 @@ int main(int argc, char** argv) {
   CheckVariables();
   CheckControlFlow();
   CheckChanges();
+  CheckCapabilities(argv[1]);
+  CheckDeclarations();
+  CheckStores();
+  CheckOtherEffects();
+  CheckKill();
+  CheckMisplaced();
   CheckMessages();
   CheckBroken(kLoop);
   CheckBroken(kSimple);

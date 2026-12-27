@@ -54,6 +54,9 @@ inline std::vector<uint8_t> Assemble(const std::string& text, spv_target_env ver
   return ToBytes(words);
 }
 
+/// @brief The oldest SPIR-V, which some games ship, and one where an entry point lists all of its variables.
+inline constexpr spv_target_env kVersions[] = {SPV_ENV_UNIVERSAL_1_0, SPV_ENV_UNIVERSAL_1_6};
+
 /// @brief Whether the module is valid for Vulkan.
 inline bool IsValid(std::span<const uint8_t> bytes) {
   const std::vector<uint32_t> words = ToWords(bytes);
