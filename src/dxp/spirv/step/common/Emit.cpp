@@ -1061,8 +1061,9 @@ struct MemoryPlace {
   bool is_buffer = false;
   std::vector<uint32_t> indices;  ///< Ids, from the pointer to `type`.
   uint32_t type = 0;
-  uint64_t offset = 0;  ///< In bytes.
-  uint32_t word = 0;    ///< Or an id: the index in an array of words.
+  std::vector<uint32_t> numbers;  ///< Of the vector there, for a value that isn't all of it. Empty for the whole one.
+  uint64_t offset = 0;            ///< In bytes.
+  uint32_t word = 0;              ///< Or an id: the index in an array of words.
 };
 
 /// @brief A pointer from which one of the shader's own buffers is reached: the variable, or an element of an array of them.
@@ -1082,9 +1083,26 @@ std::expected<uint32_t, std::string> PointToBlock(const std::string& name, uint3
   return InsertAccess(non_uniform, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {storage, block}), {variable, index}, ctx);
 }
 
+/// @brief Goes on from what the pointer points to, to the part of it that a loaded value is. Returns the way to that part.
+std::expected<std::vector<uint32_t>, std::string> EnterLoaded(MemoryPlace& place, const std::vector<Component>& value, ShaderProgram& program) {
+  std::vector<uint32_t> way = value[0].path;
+  if (!way.empty()) way.pop_back();
+  const bool is_vector = !value[0].path.empty() && program.ShapeOf(program.TypeAt(place.type, way)).has_value();
+  const auto is_there = [&](const Component& component) { return component.id == value[0].id && component.path.size() == way.size() + 1 && std::ranges::starts_with(component.path, way); };
+  if (value.size() > 1 && (!is_vector || !std::ranges::all_of(value, is_there))) return std::unexpected(std::format("'{}' is made of parts of other values", place.name));
+  if (is_vector) {
+    for (const Component& component : value) place.numbers.push_back(component.path.back());
+  } else {
+    way = value[0].path;
+  }
+  for (const uint32_t index : way) place.indices.push_back(AddIndex(program, index));
+  place.type = program.TypeAt(place.type, way);
+  return way;
+}
+
 /// @brief What operand 0 names, without a place in it.
 std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, bool whole, const EmitContext& ctx) {
-  const ShaderProgram& program = ctx.program;
+  ShaderProgram& program = ctx.program;
   MemoryPlace place{.name = operand.handle.empty() ? operand.capture : operand.handle};
   if (place.name.empty()) return std::unexpected("operand 0 isn't a buffer");
   if (!operand.handle.empty()) {
@@ -1102,7 +1120,9 @@ std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, b
   if (!captured) return std::unexpected(captured.error());
   place.pointer = captured->id;
   // The value of a buffer is as good as the pointer it is loaded from.
-  if (const Instruction* made = FindDeclaration(program, captured->id); made != nullptr && made->opcode == SpvOpLoad) place.pointer = made->operands[0];
+  const Instruction* made = FindDeclaration(program, captured->id);
+  const bool loaded = made != nullptr && made->opcode == SpvOpLoad;
+  if (loaded) place.pointer = made->operands[0];
   const Instruction* type = FindDeclaration(program, program.TypeOf(place.pointer));
   const auto fail = [&] { return std::unexpected(std::format("'{}' isn't {}", place.name, whole ? "a buffer" : "a pointer to a buffer or to shared memory")); };
   if (type == nullptr || type->opcode != SpvOpTypePointer) return fail();
@@ -1111,8 +1131,17 @@ std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, b
   place.non_uniform = IsNonUniform(program, place.pointer);
   const bool is_buffer = place.storage == SpvStorageClassStorageBuffer || place.storage == SpvStorageClassUniform;
   if (!is_buffer && (whole || (place.storage != SpvStorageClassWorkgroup && place.storage != SpvStorageClassImage))) return fail();
-  const auto part = program.FindVariable(program.Trace({place.pointer, {}, captured->calls}));
+  std::vector<uint32_t> inside;
+  if (!whole && loaded && program.ScalarType(program.TypeAt(made->type, captured->path)) != ComponentType::Invalid) {
+    const auto value = ctx.resolve(place.name);
+    if (!value) return std::unexpected(value.error());
+    auto entered = EnterLoaded(place, value->components, program);
+    if (!entered) return std::unexpected(entered.error());
+    inside = std::move(*entered);
+  }
+  auto part = program.FindVariable(program.Trace({place.pointer, {}, captured->calls}));
   if (part) {
+    if (part->exact) part->path.append_range(inside);
     place.variable = part->variable;
     const Instruction& variable = *FindDeclaration(program, part->variable);
     const Instruction* block = is_buffer ? program.FindDescriptorType(variable) : nullptr;
@@ -1195,6 +1224,13 @@ struct NumberPointer {
   uint32_t scalar = 0;
 };
 
+/// @brief The number of components behind a pointer, 1 for a buffer: how many are read without `components`.
+size_t WidthOf(const MemoryPlace& place, const ShaderProgram& program) {
+  if (!place.numbers.empty()) return place.numbers.size();
+  const auto shape = place.is_buffer ? std::nullopt : program.ShapeOf(place.type);
+  return shape ? shape->count : 1;
+}
+
 /// @brief A pointer to the number that is `component` after the place.
 std::expected<NumberPointer, std::string> PointToNumber(const MemoryPlace& place, uint32_t component, const EmitContext& ctx) {
   ShaderProgram& program = ctx.program;
@@ -1204,9 +1240,9 @@ std::expected<NumberPointer, std::string> PointToNumber(const MemoryPlace& place
   if (!place.is_buffer) {
     const auto shape = program.ShapeOf(place.type);
     if (!shape) return std::unexpected(std::format("'{}' isn't a number or a vector", place.name));
-    if (component >= shape->count) return std::unexpected(std::format("'{}' has {} components and no '{}'", place.name, shape->count, "xyzw"[component]));
+    if (component >= WidthOf(place, program)) return std::unexpected(std::format("'{}' has {} components and no '{}'", place.name, WidthOf(place, program), "xyzw"[component]));
     scalar = shape->scalar;
-    if (shape->count > 1) operands.push_back(AddIndex(program, component));
+    if (shape->count > 1) operands.push_back(AddIndex(program, place.numbers.empty() ? component : place.numbers[component]));
   } else if (place.word != 0) {
     const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
     operands.push_back(component == 0 ? place.word : program.Insert(ctx.before, SpvOpIAdd, number, {place.word, AddIndex(program, component)}, ctx.owner));
@@ -1260,12 +1296,6 @@ EmittedValue Reinterpret(const EmittedValue& value, uint32_t scalar, const EmitC
   return {.components = ctx.program.ComponentsOf(id), .scalar = scalar};
 }
 
-/// @brief The number of components behind a pointer, 1 for a buffer: how many are read without `components`.
-size_t WidthOf(const MemoryPlace& place, const ShaderProgram& program) {
-  const auto shape = place.is_buffer ? std::nullopt : program.ShapeOf(place.type);
-  return shape ? shape->count : 1;
-}
-
 std::expected<EmittedValue, std::string> EmitLoad(const EmitOperand& value, const EmitContext& ctx) {
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
   ShaderProgram& program = ctx.program;
@@ -1308,6 +1338,7 @@ std::expected<EmittedValue, std::string> EmitStore(const EmitOperand& value, con
   for (size_t i = 0; i < components->size(); ++i) {
     if (std::ranges::count(*components, (*components)[i]) != 1) return fail(std::format("'{}' has the component '{}' twice", place->name, "xyzw"[(*components)[i]]));
   }
+  if (std::ranges::any_of(place->numbers, [&](uint32_t each) { return std::ranges::count(place->numbers, each) != 1; })) return fail(std::format("'{}' has the same number twice", place->name));
   const EmittedValue numbers = Reinterpret(*stored, number->scalar, ctx);
   for (size_t i = 0; i < components->size(); ++i) {
     const auto to = i == 0 ? number : PointToNumber(*place, (*components)[i], ctx);

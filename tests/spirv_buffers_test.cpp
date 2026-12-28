@@ -271,6 +271,59 @@ void TestOwnPlace() {
   }
 }
 
+/// @brief A captured value can be some numbers of what the shader loads. Those are read and written, and no others.
+void TestOwnNumbers() {
+  const auto recipe = [](const std::string& emit, bool replaces = false, const std::string& resource = "resource: {binding: 0}, ") {
+    return Steps(OwnRule("opcode: FMul, capture: product, operands: [{" + resource + "capture: part}, {constant: 2}]", emit + (replaces ? ", replace_captured: product" : ""), replaces ? "replace" : "after"));
+  };
+  const auto body = [](const std::string& part, const std::string& scale, const std::string& then, const std::string& result = "%product") {
+    const bool one = scale == "%f2";
+    return "%place = OpAccessChain %to_vec4 %own %n2 %n1\n%stored = OpLoad %vec4 %place\n%part = " + part + "\n%product = OpFMul " + (one ? "%float" : "%vec2") + " %part " + scale + "\n" + then + (one ? "%all = OpCompositeConstruct %vec4 " + result + " %f1 %f1 %f1\n" : "%all = OpCompositeConstruct %vec4 " + result + " %f1 %f1\n") + "OpStore %out %all\n";
+  };
+  const auto module = [](const std::string& text) { return Assemble(Replaced(WithOwn(text), "%own = OpVariable", "%two = OpConstantComposite %vec2 %f2 %f2\n%f9 = OpConstant %float 9\n%f3 = OpConstant %float 3\n%to_float = OpTypePointer Uniform %float\n%u1 = OpConstant %uint 1\n%own = OpVariable")); };
+  const std::string y = "OpCompositeExtract %float %stored 1";
+  const std::string zy = "OpVectorShuffle %vec2 %stored %stored 2 1";
+  const std::string to_y = "%py = OpAccessChain %to_float %place %n1\n";
+  const std::string to_z = "%pz = OpAccessChain %to_float %place %n2\n";
+  const auto one = [&](const std::string& emit, bool replaces, const std::string& then, const std::string& result = "%product") { CheckDoes(recipe(emit, replaces), module(body(y, "%f2", "")), module(body(y, "%f2", then, result)), emit); };
+  const auto two = [&](const std::string& emit, bool replaces, const std::string& then, const std::string& result = "%product") { CheckDoes(recipe(emit, replaces), module(body(zy, "%two", "")), module(body(zy, "%two", then, result)), emit); };
+  one("opcode: Store, operands: [{capture: part}, {constant: 9}]", false, to_y + "OpStore %py %f9\n");
+  one("opcode: Store, operands: [{capture: part, components: x}, {capture: product}]", false, to_y + "OpStore %py %product\n");
+  for (const std::string components : {"", ", components: x"}) one("opcode: Load, operands: [{capture: part" + components + "}]", true, to_y + "%read = OpLoad %float %py\n", "%read");
+  one("opcode: AtomicExchange, operands: [{capture: part}, {constant: 9}]", false, to_y + "%old = OpAtomicExchange %float %py %u1 %u0 %f9\n");
+  two("opcode: Store, operands: [{capture: part}, {constant: [9, 3]}]", false, to_z + to_y + "OpStore %pz %f9\nOpStore %py %f3\n");
+  two("opcode: Store, operands: [{capture: part, components: y}, {constant: 9}]", false, to_y + "OpStore %py %f9\n");
+  two("opcode: Load, operands: [{capture: part}]", true, to_z + to_y + "%rz = OpLoad %float %pz\n%ry = OpLoad %float %py\n%read = OpCompositeConstruct %vec2 %rz %ry\n", "%read");
+  two("opcode: AtomicExchange, operands: [{capture: part, components: y}, {constant: 9}]", false, to_y + "%old = OpAtomicExchange %float %py %u1 %u0 %f9\n");
+  // Of a row of a matrix that is loaded whole, and of an element with members.
+  const std::string pointers = "%to_mat2 = OpTypePointer Uniform %mat2\n%own = OpVariable";
+  const auto with_matrix = [&](const std::string& then) { return Assemble(Replaced(Replaced(WithOwn("%place = OpAccessChain %to_mat2 %own %n1\n%stored = OpLoad %mat2 %place\n%part = OpCompositeExtract %float %stored 1 0\n%product = OpFMul %float %part %f2\n" + then + "%all = OpCompositeConstruct %vec4 %product %f1 %f1 %f1\nOpStore %out %all\n"), "%own = OpVariable", pointers), "%own = OpVariable", "%f9 = OpConstant %float 9\n%to_float = OpTypePointer Uniform %float\n%own = OpVariable")); };
+  const std::string nine = "opcode: Store, operands: [{capture: part}, {constant: 9}]";
+  CheckDoes(recipe(nine), with_matrix(""), with_matrix("%number = OpAccessChain %to_float %place %n1 %n0\nOpStore %number %f9\n"), "a number of a matrix");
+  const auto with_item = [&](const std::string& part, const std::string& then, const std::string& decoration = "") {
+    const std::string text = WithOwn("%place = OpAccessChain %to_item %own %n2 %n1\n%stored = OpLoad %item %place\n%part = OpCompositeExtract %float %stored " + part + "\n%product = OpFMul %float %part %f2\n" + then + "%all = OpCompositeConstruct %vec4 %product %f1 %f1 %f1\nOpStore %out %all\n");
+    const std::string typed = Replaced(Replaced(text, "%colors = OpTypeRuntimeArray %vec4", "%item = OpTypeStruct %vec3 %float\n%colors = OpTypeRuntimeArray %item"), "%own = OpVariable", "%to_item = OpTypePointer Uniform %item\n%f9 = OpConstant %float 9\n%to_float = OpTypePointer Uniform %float\n%own = OpVariable");
+    return Assemble(Replaced(typed, "OpDecorate %block BufferBlock\n", "OpDecorate %block BufferBlock\nOpMemberDecorate %item 0 Offset 0\nOpMemberDecorate %item 1 Offset 12\n" + decoration));
+  };
+  CheckDoes(recipe(nine), with_item("1", ""), with_item("1", "%number = OpAccessChain %to_float %place %n1\nOpStore %number %f9\n"), "a member of an element");
+  CheckDoes(recipe(nine), with_item("0 2", ""), with_item("0 2", "%number = OpAccessChain %to_float %place %n0 %n2\nOpStore %number %f9\n"), "a number of an element's member");
+  // A block that is loaded whole, with a member that can only be read.
+  const auto with_block = [&](const std::string& part) {
+    const std::string text = Replaced(WithOwn("%stored = OpLoad %block %own\n%part = OpCompositeExtract %float %stored " + part + "\n%product = OpFMul %float %part %f2\n%all = OpCompositeConstruct %vec4 %product %f1 %f1 %f1\nOpStore %out %all\n"), "%colors = OpTypeRuntimeArray %vec4", "%colors = OpTypeArray %vec4 %n2");
+    return Assemble(Replaced(text, "OpMemberDecorate %block 2 Offset 48\n", "OpMemberDecorate %block 2 Offset 48\nOpMemberDecorate %block 2 NonWritable\n"));
+  };
+  Check(Run(recipe(nine), with_block("1 0 1")).has_value(), "a member of a loaded block is written");
+  CheckError(recipe(nine), with_block("2 1 3"), "apply_rule 'rule': can't emit 'Store': 'part' is read-only (NonWritable)");
+
+  const auto fails = [&](const std::string& emit, const std::string& part, const std::string& message) { CheckError(recipe(emit, false, ""), module(body(part, part.contains("%vec2") ? "%two" : "%f2", "")), "apply_rule 'rule': can't emit " + message); };
+  fails("opcode: Store, operands: [{capture: part, components: y}, {constant: 9}]", y, "'Store': 'part' has 1 components and no 'y'");
+  fails("opcode: Store, operands: [{capture: part}, {constant: [1, 2]}]", y, "'Store': the value has 2 components, not 1");
+  fails("opcode: AtomicExchange, operands: [{capture: part}, {constant: 9}]", zy, "'AtomicExchange': 'part' is a vector, components picks one of its numbers");
+  fails(nine, "OpVectorShuffle %vec2 %stored %stored 1 1", "'Store': 'part' has the same number twice");
+  fails(nine, "OpVectorShuffle %vec2 %stored %color 1 4", "'Store': 'part' is made of parts of other values");
+  fails(nine, "OpCompositeConstruct %vec2 %f1 %f2", "'Store': 'part' isn't a pointer to a buffer or to shared memory");
+}
+
 // ── Barriers ────────────────────────────────────────────────────────────────
 
 /// @brief D3D's `sync` with the numbers that DXC writes for it.
@@ -471,6 +524,7 @@ int main(int argc, char** argv) {
   TestAgain();
   TestPlace();
   TestOwnPlace();
+  TestOwnNumbers();
   CheckOwn(OwnCases(), argv[1]);
   TestBarriers(argv[1]);
   TestErrors(argv[1]);
