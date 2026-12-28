@@ -205,14 +205,14 @@ std::string_view NameOf(dxp::ComponentType type) {
 }
 
 /// @brief An output has the fields of an input, but no interpolation.
-AddResourceStep::Input AsInput(const AddResourceStep::Output& output) {
+AddResourceStep::InputDecl AsInput(const AddResourceStep::OutputDecl& output) {
   return {.handle = output.handle, .built_in = output.built_in, .location = output.location, .component = output.component, .comp_type = output.comp_type, .vector_size = output.vector_size, .interp_mode = std::nullopt};
 }
 
 /// @brief All descriptors with their class and type.
 template <typename Visit>
 void ForEachDescriptor(const AddResourceStep& step, const Visit& visit) {
-  const auto class_of = [](const AddResourceStep::Texture& texture, BindingClass image) {
+  const auto class_of = [](const AddResourceStep::TextureDecl& texture, BindingClass image) {
     if (texture.kind == ResourceKind::RawBuffer) return BindingClass::RawResource;
     return texture.kind == ResourceKind::StructuredBuffer ? BindingClass::StructuredResource : image;
   };
@@ -304,10 +304,10 @@ class Addition {
     }
   }
 
-  std::expected<void, std::string> Add(const AddResourceStep::Texture& texture) { return AddTexture(texture, nullptr); }
-  std::expected<void, std::string> Add(const AddResourceStep::Uav& uav) { return AddTexture(uav, &uav); }
+  std::expected<void, std::string> Add(const AddResourceStep::TextureDecl& texture) { return AddTexture(texture, nullptr); }
+  std::expected<void, std::string> Add(const AddResourceStep::UavDecl& uav) { return AddTexture(uav, &uav); }
 
-  std::expected<void, std::string> Add(const AddResourceStep::CBuffer& cbuffer) {
+  std::expected<void, std::string> Add(const AddResourceStep::CBufferDecl& cbuffer) {
     const auto place = FindPlace(cbuffer, {.storage = SpvStorageClassUniform, .type = SpvOpTypeStruct});
     if (!place) return std::unexpected(place.error());
     std::vector<uint32_t> members;
@@ -330,8 +330,8 @@ class Addition {
     return {};
   }
 
-  std::expected<void, std::string> Add(const AddResourceStep::Input& input) { return AddValue(input, SpvStorageClassInput); }
-  std::expected<void, std::string> Add(const AddResourceStep::Output& output) { return AddValue(AsInput(output), SpvStorageClassOutput); }
+  std::expected<void, std::string> Add(const AddResourceStep::InputDecl& input) { return AddValue(input, SpvStorageClassInput); }
+  std::expected<void, std::string> Add(const AddResourceStep::OutputDecl& output) { return AddValue(AsInput(output), SpvStorageClassOutput); }
 
   std::expected<void, std::string> Finish() {
     for (const Name& name : names_) program_.AddName(name.id, name.text, name.member);
@@ -401,7 +401,7 @@ class Addition {
     return place;
   }
 
-  std::expected<void, std::string> AddTexture(const AddResourceStep::Texture& texture, const AddResourceStep::Uav* uav) {
+  std::expected<void, std::string> AddTexture(const AddResourceStep::TextureDecl& texture, const AddResourceStep::UavDecl* uav) {
     const Dimension& dimension = *FindDimension(texture.kind);
     dxp::ResourceTypeInfo type = uav != nullptr ? TypeInfoOf(*uav) : TypeInfoOf(texture);
     AddedResource resource{.binding_class = uav != nullptr ? BindingClass::TextureUav : BindingClass::Texture,
@@ -439,7 +439,7 @@ class Addition {
 
   /// @brief A module can't have both forms of storage buffers. This takes the one it uses already, else the one of its
   /// version: before SPIR-V 1.3 the StorageBuffer class needs an extension, after it there is no BufferBlock.
-  std::expected<void, std::string> AddBuffer(const AddResourceStep::Texture& buffer, AddedResource resource, dxp::ResourceTypeInfo type) {
+  std::expected<void, std::string> AddBuffer(const AddResourceStep::TextureDecl& buffer, AddedResource resource, dxp::ResourceTypeInfo type) {
     const bool modern = !buffer_block_ && (storage_buffer_ || IsVersion(1, 3) || program_.HasExtension("SPV_KHR_storage_buffer_storage_class"));
     resource.storage = modern ? SpvStorageClassStorageBuffer : SpvStorageClassUniform;
     const auto place = FindPlace(buffer, {.storage = resource.storage, .type = SpvOpTypeStruct, .writable = true});
@@ -656,11 +656,11 @@ class Addition {
     interface_.push_back(std::move(value));
   }
 
-  std::expected<void, std::string> AddValue(const AddResourceStep::Input& declared, uint32_t storage) {
+  std::expected<void, std::string> AddValue(const AddResourceStep::InputDecl& declared, uint32_t storage) {
     return declared.location ? AddLocation(declared, storage) : AddBuiltIn(declared, storage);
   }
 
-  std::expected<void, std::string> AddBuiltIn(const AddResourceStep::Input& declared, uint32_t storage) {
+  std::expected<void, std::string> AddBuiltIn(const AddResourceStep::InputDecl& declared, uint32_t storage) {
     const BuiltIn& built_in = *FindBuiltIn(declared.built_in, storage);
     if (!IsStage(built_in.model)) return std::unexpected(std::format("'{}' isn't an {} of this shader stage", declared.built_in, storage == SpvStorageClassInput ? "input" : "output"));
     const bool depth = built_in.number == SpvBuiltInFragDepth;
@@ -688,7 +688,7 @@ class Addition {
     return {};
   }
 
-  std::expected<void, std::string> AddLocation(const AddResourceStep::Input& declared, uint32_t storage) {
+  std::expected<void, std::string> AddLocation(const AddResourceStep::InputDecl& declared, uint32_t storage) {
     const bool input = storage == SpvStorageClassInput;
     const bool pixel = IsStage(SpvExecutionModelFragment);
     if (!pixel && !IsStage(SpvExecutionModelVertex)) return std::unexpected("a location can be added to vertex and pixel shaders only");
@@ -742,22 +742,22 @@ class Addition {
 
 }  // namespace
 
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Texture& texture) {
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::TextureDecl& texture) {
   dxp::ResourceTypeInfo info{.dimension = FindDimension(texture.kind)->reported, .element_type = texture.element_type};
   if (!IsStorageBuffer(texture.kind)) info.vector_width = 4;
   if (texture.kind == ResourceKind::StructuredBuffer) info.structure_stride = texture.stride;
   return info;
 }
 
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Uav& uav) {
-  dxp::ResourceTypeInfo info = TypeInfoOf(static_cast<const AddResourceStep::Texture&>(uav));
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::UavDecl& uav) {
+  dxp::ResourceTypeInfo info = TypeInfoOf(static_cast<const AddResourceStep::TextureDecl&>(uav));
   if (IsStorageBuffer(uav.kind)) return info;
   info.vector_width = FindFormat(uav.format)->components;
   info.format = uav.format;
   return info;
 }
 
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::CBuffer& cbuffer) {
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::CBufferDecl& cbuffer) {
   return {.cbuffer = cbuffer.layout};
 }
 
@@ -817,7 +817,7 @@ std::expected<dxp::AddResourceResults, std::string> Execute(const AddResourceSte
 
 namespace {
 
-std::expected<void, std::string> ValidateTexture(const AddResourceStep::Texture& texture, const AddResourceStep::Uav* uav) {
+std::expected<void, std::string> ValidateTexture(const AddResourceStep::TextureDecl& texture, const AddResourceStep::UavDecl* uav) {
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}': {}", texture.handle, reason)); };
   const Dimension* dimension = FindDimension(texture.kind);
   if (dimension == nullptr) return fail("its kind isn't a texture or a buffer with elements");
@@ -840,7 +840,7 @@ std::expected<void, std::string> ValidateTexture(const AddResourceStep::Texture&
   return {};
 }
 
-std::expected<void, std::string> ValidateValue(const AddResourceStep::Input& declared, uint32_t storage) {
+std::expected<void, std::string> ValidateValue(const AddResourceStep::InputDecl& declared, uint32_t storage) {
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}': {}", declared.handle, reason)); };
   if (declared.built_in.empty() != declared.location.has_value()) return fail("it needs either a built_in or a location");
   if (!declared.location) {

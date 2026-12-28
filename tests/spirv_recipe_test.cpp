@@ -23,7 +23,7 @@ namespace {
 
 // ── Recipes ─────────────────────────────────────────────────────────────────
 
-const std::string kUnclampRule = R"(      match: {op: saturate, capture: clamped, operands: [{capture: color}], feeds: {output: 0, components: xyz}}
+const std::string kUnclampRule = R"(      match: {opcode: saturate, capture: clamped, operands: [{capture: color}], feeds: {output: 0, components: xyz}}
       emit: [{capture: color, replace_captured: clamped}]
 )";
 const std::string kUnclamp = Rule(kUnclampRule);
@@ -234,34 +234,34 @@ void CheckMatching() {
 %clamped = OpExtInst %vec4 %glsl FClamp %mixed %zero4 %one4
 OpStore %out %clamped
 )")),
-                 "components of other calculations", 1, Replaced(kUnclamp, "[{capture: color}], feeds", "[{op: FMul, capture: color}], feeds"));
+                 "components of other calculations", 1, Replaced(kUnclamp, "[{capture: color}], feeds", "[{opcode: FMul, capture: color}], feeds"));
   const auto count = [](const std::string& match, const std::string& body, uint32_t matches, const std::string& what, const PatchOptions& options = {}) {
     const Bytes module = Assemble(Module(Color(body)));
     CheckValid(module, what);
     Apply(Rule("      match: " + match + "\n"), module, what, matches, options);
   };
-  count("{op: saturate, operands: [{op: FAdd}]}", "%a = OpExtInst %vec4 %glsl FMax %zero4 %color\n%b = OpExtInst %vec4 %glsl FMin %one4 %a\nOpStore %out %b\n", 1, "min(1, max(0, x)) is a saturate");
-  count("{op: saturate, operands: [{op: FAdd}]}", "%a = OpExtInst %vec4 %glsl NMin %color %one4\n%b = OpExtInst %vec4 %glsl NMax %a %zero4\nOpStore %out %b\n", 1, "max(min(x, 1), 0) is a saturate");
-  count("{op: saturate}", "%a = OpExtInst %vec4 %glsl FMax %color %one4\n%b = OpExtInst %vec4 %glsl FMin %a %zero4\nOpStore %out %b\n", 0, "min(max(x, 1), 0) isn't");
-  count("{op: saturate}", "%a = OpExtInst %vec4 %glsl FMax %color %input\n%b = OpExtInst %vec4 %glsl FMin %a %one4\nOpStore %out %b\n", 0, "min(max(x, y), 1) isn't");
+  count("{opcode: saturate, operands: [{opcode: FAdd}]}", "%a = OpExtInst %vec4 %glsl FMax %zero4 %color\n%b = OpExtInst %vec4 %glsl FMin %one4 %a\nOpStore %out %b\n", 1, "min(1, max(0, x)) is a saturate");
+  count("{opcode: saturate, operands: [{opcode: FAdd}]}", "%a = OpExtInst %vec4 %glsl NMin %color %one4\n%b = OpExtInst %vec4 %glsl NMax %a %zero4\nOpStore %out %b\n", 1, "max(min(x, 1), 0) is a saturate");
+  count("{opcode: saturate}", "%a = OpExtInst %vec4 %glsl FMax %color %one4\n%b = OpExtInst %vec4 %glsl FMin %a %zero4\nOpStore %out %b\n", 0, "min(max(x, 1), 0) isn't");
+  count("{opcode: saturate}", "%a = OpExtInst %vec4 %glsl FMax %color %input\n%b = OpExtInst %vec4 %glsl FMin %a %one4\nOpStore %out %b\n", 0, "min(max(x, y), 1) isn't");
   const std::string sum = "%product = OpFMul %vec4 %color %input\n%sum = OpFAdd %vec4 %input %product\nOpStore %out %sum\n";
-  count("{op: mad, operands: [{op: FAdd}, {op: Load}, {op: Load}]}", sum, 1, "a + b * c is a mad");
-  count("{op: mad, operands: [{op: Load, capture: x}, {op: FAdd}, {match_capture: x}]}", sum, 1, "its factors can change places");
-  count("{op: mad, operands: [{op: Load}, {op: Load}]}", sum, 0, "both factors have to match");
-  count("{op: mad, operands: [{op: Load}, {op: FAdd}]}", "%sum = OpExtInst %vec4 %glsl Fma %color %input %one4\nOpStore %out %sum\n", 1, "Fma is a mad");
+  count("{opcode: mad, operands: [{opcode: FAdd}, {opcode: Load}, {opcode: Load}]}", sum, 1, "a + b * c is a mad");
+  count("{opcode: mad, operands: [{opcode: Load, capture: x}, {opcode: FAdd}, {match_capture: x}]}", sum, 1, "its factors can change places");
+  count("{opcode: mad, operands: [{opcode: Load}, {opcode: Load}]}", sum, 0, "both factors have to match");
+  count("{opcode: mad, operands: [{opcode: Load}, {opcode: FAdd}]}", "%sum = OpExtInst %vec4 %glsl Fma %color %input %one4\nOpStore %out %sum\n", 1, "Fma is a mad");
   const std::string scaled = "%scaled = OpVectorTimesScalar %vec4 %color %half\nOpStore %out %scaled\n";
-  count("{op: FMul, operands: [{constant: 0.5}, {op: FAdd}]}", scaled, 1, "a vector times a scalar is an FMul");
-  count("{op: FMul, operands: [{constant: 0.5}, {constant: 0.5}]}", scaled, 0, "a constant is one operand");
-  count("{op: VectorTimesScalar, operands: [{op: FAdd}, {op: constant}]}", scaled, 1, "any constant");
-  count("{op: FSub, operands: [{op: FAdd}, {op: Load}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 1, "operands in order");
-  count("{op: FSub, operands: [{op: Load}, {op: FAdd}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 0, "operands of a difference can't change places");
-  count("{op: FSub, operands: [{op: constant}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 0, "a calculated value isn't a constant");
-  count("{op: FMul, operands: [{}, {constant: 0.1}]}", "%scaled = OpVectorTimesScalar %vec4 %color %tenth\nOpStore %out %scaled\n", 1, "a constant that a float doesn't have exactly");
-  count("{op: saturate}", "OpStore %out %color\nOpReturn\n%dead = OpLabel\n%a = OpExtInst %vec4 %glsl FClamp %color %zero4 %one4\nOpStore %out %a\n", 0, "code that is never reached");
-  count("{op: FMul, operands: [{capture: x}, {match_capture: x}]}", "%square = OpFMul %vec4 %color %color\n%product = OpFMul %vec4 %color %input\n%all = OpFAdd %vec4 %square %product\nOpStore %out %all\n", 1,
+  count("{opcode: FMul, operands: [{constant: 0.5}, {opcode: FAdd}]}", scaled, 1, "a vector times a scalar is an FMul");
+  count("{opcode: FMul, operands: [{constant: 0.5}, {constant: 0.5}]}", scaled, 0, "a constant is one operand");
+  count("{opcode: VectorTimesScalar, operands: [{opcode: FAdd}, {opcode: constant}]}", scaled, 1, "any constant");
+  count("{opcode: FSub, operands: [{opcode: FAdd}, {opcode: Load}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 1, "operands in order");
+  count("{opcode: FSub, operands: [{opcode: Load}, {opcode: FAdd}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 0, "operands of a difference can't change places");
+  count("{opcode: FSub, operands: [{opcode: constant}]}", "%sub = OpFSub %vec4 %color %input\nOpStore %out %sub\n", 0, "a calculated value isn't a constant");
+  count("{opcode: FMul, operands: [{}, {constant: 0.1}]}", "%scaled = OpVectorTimesScalar %vec4 %color %tenth\nOpStore %out %scaled\n", 1, "a constant that a float doesn't have exactly");
+  count("{opcode: saturate}", "OpStore %out %color\nOpReturn\n%dead = OpLabel\n%a = OpExtInst %vec4 %glsl FClamp %color %zero4 %one4\nOpStore %out %a\n", 0, "code that is never reached");
+  count("{opcode: FMul, operands: [{capture: x}, {match_capture: x}]}", "%square = OpFMul %vec4 %color %color\n%product = OpFMul %vec4 %color %input\n%all = OpFAdd %vec4 %square %product\nOpStore %out %all\n", 1,
         "a square");
   // Each component of the square is taken apart and calculated alone.
-  count("{op: FDiv, operands: [{op: FMul, operands: [{capture: x}, {match_capture: x}]}, {constant: [1, 2]}]}",
+  count("{opcode: FDiv, operands: [{opcode: FMul, operands: [{capture: x}, {match_capture: x}]}, {constant: [1, 2]}]}",
         R"(%x = OpCompositeExtract %float %color 0
 %y = OpCompositeExtract %float %color 1
 %xx = OpFMul %float %x %x
@@ -279,11 +279,11 @@ OpStore %out %all
 %all = OpVectorTimesScalar %vec4 %color %y
 OpStore %out %all
 )";
-  count("{op: Dot, operands: [{op: FAdd, capture: rgb}, {constant: [0.5, 1, 2]}]}", dot, 1, "a dot product with its weights");
-  count("{op: Dot, operands: [{op: FAdd}, {constant: [0.5, 1, 1]}]}", dot, 0, "other weights");
-  count("{op: Dot, operands: [{op: FAdd}, {constant: [0.5, 1]}]}", dot, 0, "too few weights");
-  count("{op: FMul, operands: [{op: FAdd, capture: color}, {op: Dot, operands: [{match_capture: color}]}]}", dot, 0, "a vector of 4 isn't one of 3");
-  count("{op: FMul, operands: [{op: FAdd}, {op: Dot, operands: [{op: FAdd, capture: rgb}, {}]}]}", dot, 1, "a vector inside of a component's calculation");
+  count("{opcode: Dot, operands: [{opcode: FAdd, capture: rgb}, {constant: [0.5, 1, 2]}]}", dot, 1, "a dot product with its weights");
+  count("{opcode: Dot, operands: [{opcode: FAdd}, {constant: [0.5, 1, 1]}]}", dot, 0, "other weights");
+  count("{opcode: Dot, operands: [{opcode: FAdd}, {constant: [0.5, 1]}]}", dot, 0, "too few weights");
+  count("{opcode: FMul, operands: [{opcode: FAdd, capture: color}, {opcode: Dot, operands: [{match_capture: color}]}]}", dot, 0, "a vector of 4 isn't one of 3");
+  count("{opcode: FMul, operands: [{opcode: FAdd}, {opcode: Dot, operands: [{opcode: FAdd, capture: rgb}, {}]}]}", dot, 1, "a vector inside of a component's calculation");
   const std::string dots = R"(%rgb = OpVectorShuffle %vec3 %color %color 0 1 2
 %rgb2 = OpVectorShuffle %vec3 %input %input 0 1 2
 %y = OpDot %float %rgb %one3
@@ -293,8 +293,8 @@ OpStore %out %all
 %all = OpCompositeConstruct %vec4 %quotient %f0 %f0
 OpStore %out %all
 )";
-  count("{op: FDiv, operands: [{op: Dot, operands: [{}]}]}", dots, 1, "a dot product for each component");
-  count("{op: FDiv, operands: [{op: Dot, operands: [{capture: x}]}]}", dots, 0, "a captured vector has to be the same for each component");
+  count("{opcode: FDiv, operands: [{opcode: Dot, operands: [{}]}]}", dots, 1, "a dot product for each component");
+  count("{opcode: FDiv, operands: [{opcode: Dot, operands: [{capture: x}]}]}", dots, 0, "a captured vector has to be the same for each component");
   const std::string halves = WithCapability(Module(Color(R"(%x = OpCompositeExtract %float %color 0
 %small = OpFConvert %half_type %x
 %scaled = OpFMul %half_type %small %half_tenth
@@ -306,23 +306,23 @@ OpStore %out %all
                                             "Float16");
   const Bytes halves_module = Assemble(halves);
   CheckValid(halves_module, "16 bit floats");
-  Apply(Rule("      match: {op: FMul, operands: [{}, {constant: 0.1}]}\n"), halves_module, "a constant in 16 bits");
+  Apply(Rule("      match: {opcode: FMul, operands: [{}, {constant: 0.1}]}\n"), halves_module, "a constant in 16 bits");
   // x + x, 25 times. Which of the two is tried first doesn't matter, so a pattern has 2^25 ways not to match.
   std::string doubled = "%s0 = OpFAdd %vec4 %color %color\n";
   std::string pattern = "{constant: 7}";
   for (int i = 1; i <= 25; ++i) {
     doubled += std::format("%s{} = OpFAdd %vec4 %s{} %s{}\n", i, i - 1, i - 1);
-    pattern = "{op: FAdd, operands: [" + pattern + "]}";
+    pattern = "{opcode: FAdd, operands: [" + pattern + "]}";
   }
   CheckError(Rule("      match: " + pattern + "\n"), Assemble(Module(Color(doubled + "OpStore %out %s25\n"))), "too many ways to match");
 
   PatchOptions options;
   options.SetEnv("factor", 0.5);
-  count("{op: FMul, operands: [{constant: factor}]}", scaled, 1, "a constant of the env", options);
+  count("{opcode: FMul, operands: [{constant: factor}]}", scaled, 1, "a constant of the env", options);
   options.SetEnv("factor", 0.25);
-  count("{op: FMul, operands: [{constant: factor}]}", scaled, 0, "another constant of the env", options);
-  count("{op: Load, capture: x}", "OpStore %out %color\n", 1, "a load of an input");
-  count("{op: Store}", "OpStore %out %color\n", 1, "an instruction without a value");
+  count("{opcode: FMul, operands: [{constant: factor}]}", scaled, 0, "another constant of the env", options);
+  count("{opcode: Load, capture: x}", "OpStore %out %color\n", 1, "a load of an input");
+  count("{opcode: Store}", "OpStore %out %color\n", 1, "an instruction without a value");
 
   const std::string clamps = R"(%a = OpExtInst %vec4 %glsl FClamp %color %zero4 %one4
 %b = OpExtInst %vec4 %glsl FClamp %input %zero4 %one4
@@ -330,7 +330,7 @@ OpStore %out %all
 OpStore %out %c
 )";
   const Bytes two = Assemble(Module(Color(clamps)));
-  const std::string all = "      match: {op: saturate, capture: clamped, operands: [{capture: color}]}\n      emit: [{capture: color, replace_captured: clamped}]\n";
+  const std::string all = "      match: {opcode: saturate, capture: clamped, operands: [{capture: color}]}\n      emit: [{capture: color, replace_captured: clamped}]\n";
   const auto clamped = [](const Bytes& module) {
     return std::ranges::count(ShaderProgram::FromBytes(module)->Instructions(), dxp::spirv::kGlsl | GLSLstd450FClamp, &dxp::spirv::Instruction::opcode);
   };
@@ -362,34 +362,34 @@ OpStore %out %power
   const auto each = [](const auto& change) {
     return [change](std::vector<double>& pixel) { std::for_each_n(pixel.begin(), 4, [&](double& x) { x = static_cast<float>(change(x)); }); };
   };
-  const std::string match = "      match: {op: GLSL.Pow, capture: power, operands: [{capture: x}, {constant: 2}]}\n";
-  apply(power, match + "      emit: [{op: GLSL.Exp2, operands: [{op: FMul, operands: [{op: GLSL.Log2, operands: [{capture: x}]}, {constant: 4}]}], replace_captured: power}]\n", "x ^ 4 instead of x ^ 2",
+  const std::string match = "      match: {opcode: GLSL.Pow, capture: power, operands: [{capture: x}, {constant: 2}]}\n";
+  apply(power, match + "      emit: [{opcode: GLSL.Exp2, operands: [{opcode: FMul, operands: [{opcode: GLSL.Log2, operands: [{capture: x}]}, {constant: 4}]}], replace_captured: power}]\n", "x ^ 4 instead of x ^ 2",
         each([](double x) { return x * x; }));
-  apply(power, match + "      emit: [{op: FAdd, operands: [{capture: power}, {constant: [0, 1, 2, 3]}], replace_captured: power}]\n", "an offset for each component",
+  apply(power, match + "      emit: [{opcode: FAdd, operands: [{capture: power}, {constant: [0, 1, 2, 3]}], replace_captured: power}]\n", "an offset for each component",
         [](std::vector<double>& pixel) {
           for (int i = 0; i < 4; ++i) pixel[i] += i;
         });
   PatchOptions options;
   options.SetEnv("gain", 3.0);
-  apply(power, match + "      emit: [{op: FMul, operands: [{constant: gain}, {capture: power}], replace_captured: power}]\n", "a factor of the env", each([](double x) { return x * 3.0; }), options);
+  apply(power, match + "      emit: [{opcode: FMul, operands: [{constant: gain}, {capture: power}], replace_captured: power}]\n", "a factor of the env", each([](double x) { return x * 3.0; }), options);
   const auto count = [](const RecipeReport& report, uint32_t opcode) {
     return report.output_bytes.empty() ? -1 : std::ranges::count(ShaderProgram::FromBytes(report.output_bytes)->Instructions(), opcode, &dxp::spirv::Instruction::opcode);
   };
-  const RecipeReport clamp = apply(power, match + "      emit: [{op: saturate, operands: [{capture: power}], replace_captured: power}]\n", "a new clamp", each([](double x) { return std::clamp(x, 0.0, 1.0); }));
+  const RecipeReport clamp = apply(power, match + "      emit: [{opcode: saturate, operands: [{capture: power}], replace_captured: power}]\n", "a new clamp", each([](double x) { return std::clamp(x, 0.0, 1.0); }));
   Check(count(clamp, dxp::spirv::kGlsl | GLSLstd450NClamp) == 1, "a new clamp makes 0 of NaN");
-  const RecipeReport same = apply(power, match + "      emit: [{op: FAdd, operands: [{op: Bitcast, type: F32, operands: [{capture: power}]}, {constant: 1}], replace_captured: power}]\n", "a cast to the same type",
+  const RecipeReport same = apply(power, match + "      emit: [{opcode: FAdd, operands: [{opcode: Bitcast, result_component_type: F32, operands: [{capture: power}]}, {constant: 1}], replace_captured: power}]\n", "a cast to the same type",
                                   each([](double x) { return x + 1.0; }));
   Check(count(same, SpvOpBitcast) == 0, "a cast to the same type is none");
-  apply(power, match + "      emit: [{op: mad, operands: [{capture: power}, {constant: 2}, {constant: 1}], replace_captured: power}]\n", "a new mad", each([](double x) { return (x * 2.0) + 1.0; }));
-  apply(power, match + "      emit: [{constant: 0.5, type: F32, replace_captured: power}]\n", "a constant", each([](double) { return 0.5; }));
+  apply(power, match + "      emit: [{opcode: mad, operands: [{capture: power}, {constant: 2}, {constant: 1}], replace_captured: power}]\n", "a new mad", each([](double x) { return (x * 2.0) + 1.0; }));
+  apply(power, match + "      emit: [{constant: 0.5, component_type: F32, replace_captured: power}]\n", "a constant", each([](double) { return 0.5; }));
   apply(power, match + R"(      emit:
-        - {name: big, op: FOrdGreaterThan, operands: [{capture: power}, {constant: 1}]}
-        - {op: Select, operands: [{capture: big}, {constant: 1}, {capture: power}], replace_captured: power}
+        - {name: big, opcode: FOrdGreaterThan, operands: [{capture: power}, {constant: 1}]}
+        - {opcode: Select, operands: [{capture: big}, {constant: 1}, {capture: power}], replace_captured: power}
 )",
         "a named comparison and a select", each([](double x) { return std::min(x, 1.0); }));
-  apply(power, match + "      emit: [{op: ConvertUToF, type: F32, operands: [{op: ConvertFToU, type: U32, operands: [{capture: power}]}], replace_captured: power}]\n", "a type the module doesn't have",
+  apply(power, match + "      emit: [{opcode: ConvertUToF, result_component_type: F32, operands: [{opcode: ConvertFToU, result_component_type: U32, operands: [{capture: power}]}], replace_captured: power}]\n", "a type the module doesn't have",
         each([](double x) { return std::trunc(x); }));
-  apply(power, match + "      emit: [{op: Dot, operands: [{capture: power}, {constant: [1, 0, 1, 0]}], replace_captured: power}]\n", "one number for all components", [](std::vector<double>& pixel) {
+  apply(power, match + "      emit: [{opcode: Dot, operands: [{capture: power}, {constant: [1, 0, 1, 0]}], replace_captured: power}]\n", "one number for all components", [](std::vector<double>& pixel) {
     const double sum = static_cast<float>(pixel[0] + pixel[2]);
     std::fill_n(pixel.begin(), 4, sum);
   });
@@ -412,7 +412,7 @@ OpBranch %end
 %a = OpPhi %vec4 %color %entry %input %then
 %b = OpPhi %vec4 %input %entry %color %then
 )";
-  compare(Rule("      match: {op: Phi, capture: a}\n      emit: [{op: FAdd, operands: [{capture: a}, {constant: 1}], replace_captured: a}]\n", "first"), phis + "OpStore %out %a\nOpStore %out1 %b\n",
+  compare(Rule("      match: {opcode: Phi, capture: a}\n      emit: [{opcode: FAdd, operands: [{capture: a}, {constant: 1}], replace_captured: a}]\n", "first"), phis + "OpStore %out %a\nOpStore %out1 %b\n",
           phis + "%more = OpFAdd %vec4 %a %one4\nOpStore %out %more\nOpStore %out1 %b\n", "a value that comes from two blocks");
   // Only the second order of the factors fits, so the vector captured while trying the first one must be forgotten.
   const std::string dots = R"(%rgb = OpVectorShuffle %vec3 %color %color 0 1 2
@@ -422,14 +422,14 @@ OpBranch %end
 %y2 = OpDot %float %rgb2 %rgb3
 %product = OpFMul %float %y %y2
 )";
-  compare(Rule(R"(      match: {op: FMul, capture: product, operands: [{op: Dot, operands: [{capture: v}, {}]}, {op: Dot, operands: [{}, {constant: 1}]}]}
-      emit: [{op: Dot, operands: [{capture: v}, {constant: 1}], replace_captured: product}]
+  compare(Rule(R"(      match: {opcode: FMul, capture: product, operands: [{opcode: Dot, operands: [{capture: v}, {}]}, {opcode: Dot, operands: [{}, {constant: 1}]}]}
+      emit: [{opcode: Dot, operands: [{capture: v}, {constant: 1}], replace_captured: product}]
 )"),
           dots + "%all = OpCompositeConstruct %vec4 %product %product %product %product\nOpStore %out %all\n",
           dots + "%sum = OpDot %float %rgb2 %one3\n%all = OpCompositeConstruct %vec4 %sum %sum %sum %sum\nOpStore %out %all\n", "factors that only fit the other way");
   // The first rule leaves the captured value without a use.
   const std::string squares = "%positive = OpExtInst %vec4 %glsl FAbs %color\n%square = OpFMul %vec4 %positive %positive\n%sum = OpFAdd %vec4 %square %one4\n";
-  compare(Rule("      match: {op: FMul, capture: square, operands: [{op: GLSL.FAbs, capture: positive}]}\n      emit: [{constant: 0, type: F32, replace_captured: square}]\n") + "  - kind: apply_rule\n    name: again\n    rule:\n      match: {op: FAdd, capture: sum, operands: [{constant: 1}]}\n      emit: [{capture: positive, replace_captured: sum}]\n",
+  compare(Rule("      match: {opcode: FMul, capture: square, operands: [{opcode: GLSL.FAbs, capture: positive}]}\n      emit: [{constant: 0, component_type: F32, replace_captured: square}]\n") + "  - kind: apply_rule\n    name: again\n    rule:\n      match: {opcode: FAdd, capture: sum, operands: [{constant: 1}]}\n      emit: [{capture: positive, replace_captured: sum}]\n",
           squares + "OpStore %out %sum\n", squares + "OpStore %out %positive\n", "a captured value that nothing uses anymore");
 
   // A captured value behind the matched instruction is replaced, for its other use too.
@@ -442,7 +442,7 @@ OpStore %out1 %scaled
   wanted.replace(wanted.find("OpFMul"), std::string("OpFMul %vec4 %color %color").size(), "OpCopyObject %vec4 %color");
   const Bytes nested_module = Assemble(Module(nested));
   const Bytes wanted_module = Assemble(Module(wanted));
-  const RecipeReport report = Apply(Rule(R"(      match: {op: FAdd, operands: [{op: FMul, capture: square, operands: [{capture: x}, {match_capture: x}]}, {constant: 1}]}
+  const RecipeReport report = Apply(Rule(R"(      match: {opcode: FAdd, operands: [{opcode: FMul, capture: square, operands: [{capture: x}, {match_capture: x}]}, {constant: 1}]}
       emit: [{capture: x, replace_captured: square}]
 )"),
                                     nested_module, "a nested value");
@@ -460,12 +460,12 @@ steps:
     name: find
     required: false
     rule:
-      match: {op: GLSL.FAbs, operands: [{capture: color}]}
+      match: {opcode: GLSL.FAbs, operands: [{capture: color}]}
   - kind: apply_rule
     name: change
     condition: {and: [{is: find}, {is: enabled}]}
     rule:
-      match: {op: FMul, capture: product}
+      match: {opcode: FMul, capture: product}
       emit: [{capture: color, replace_captured: product}]
 )";
 
@@ -532,7 +532,7 @@ steps:
   - kind: apply_rule
     name: rule
     condition: {and: [{is: version}, {is: ops.FMul}, {eq: {lhs: ops.FMul, rhs: ops.GLSL.FAbs}}, {is: ops.FDiv, not: true}, {is: resources.total, not: true}]}
-    rule: {match: {op: FMul}}
+    rule: {match: {opcode: FMul}}
 )";
     const auto report = Run(counts, module);
     Check(report && report->steps.size() == 4 && !report->modified, "conditions on counted instructions and the version" + (report ? "" : ": " + report.error()));
@@ -542,7 +542,7 @@ steps:
   {
     // Every rule of a recipe has to work on what the ones before it made.
     const Bytes clamps = Assemble(kWhole);
-    const RecipeReport report = Apply(kUnclamp + "  - kind: apply_rule\n    name: again\n    rule:\n      match: {op: FAdd, capture: sum, operands: [{capture: a}]}\n      emit: [{op: FMul, operands: [{capture: sum}, {constant: 2}], replace_captured: sum}]\n", clamps, "two rules");
+    const RecipeReport report = Apply(kUnclamp + "  - kind: apply_rule\n    name: again\n    rule:\n      match: {opcode: FAdd, capture: sum, operands: [{capture: a}]}\n      emit: [{opcode: FMul, operands: [{capture: sum}, {constant: 2}], replace_captured: sum}]\n", clamps, "two rules");
     CheckPixels(clamps, report.output_bytes, "two rules", [](const auto&, const auto& unclamped) {
       std::vector<double> wanted = unclamped;
       for (double& x : wanted) x *= 2.0;
@@ -603,10 +603,10 @@ void CheckAdditions(const std::filesystem::path& folder) {
   const Bytes module = Assemble(plain);
   {
     const std::string recipe = Additions(kSettings, kSum + R"(      emit:
-        - {name: scaled, op: FMul, operands: [{capture: sum}, {resource: settings, field: gain}]}
-        - {name: tinted, op: FMul, operands: [{capture: scaled, components: zyx}, {resource: settings, field: tint}]}
-        - {name: mode, op: ConvertUToF, type: F32, operands: [{resource: settings, field: mode}]}
-        - {op: CompositeConstruct, operands: [{capture: tinted}, {capture: mode}], replace_captured: sum}
+        - {name: scaled, opcode: FMul, operands: [{capture: sum}, {cbuffer_field: {handle: settings, field: gain}}]}
+        - {name: tinted, opcode: FMul, operands: [{capture: scaled, components: zyx}, {cbuffer_field: {handle: settings, field: tint}}]}
+        - {name: mode, opcode: ConvertUToF, result_component_type: F32, operands: [{cbuffer_field: {handle: settings, field: mode}}]}
+        - {opcode: CompositeConstruct, operands: [{capture: tinted}, {capture: mode}], replace_captured: sum}
 )");
     const std::string globals = R"(%uint = OpTypeInt 32 0
 %settings = OpTypeStruct %float %vec3 %uint
@@ -665,9 +665,9 @@ OpDecorate %buffer Binding 13
 )";
     const std::string decorations = "OpDecorate %lut DescriptorSet 7\nOpDecorate %lut Binding 45\nOpDecorate %linear DescriptorSet 7\nOpDecorate %linear Binding 33\n";
     const std::string sample = "%rgb = OpVectorShuffle %vec3 %color %color 0 1 2\n%l = OpLoad %image %lut\n%s = OpLoad %sampler %linear\n%both = OpSampledImage %sampled %l %s\n";
-    CheckSame(Additions(kLut, kSum + "      emit: [{op: ImageSampleExplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}, {constant: 0.5}], replace_captured: sum}]\n"), module,
+    CheckSame(Additions(kLut, kSum + "      emit: [{opcode: ImageSampleExplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {capture: sum, components: xyz}, {constant: 0.5}], replace_captured: sum}]\n"), module,
               Assemble(Added(sample + "%texel = OpImageSampleExplicitLod %vec4 %both %rgb Lod %half\nOpStore %out %texel\n", globals, decorations)), "a sample with a level", {}, 1, 1);
-    CheckSame(Additions(kLut, kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {constant: 2}], components: w, replace_captured: sum}]\n"), module,
+    CheckSame(Additions(kLut, kSum + "      emit: [{opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {constant: 2}], components: w, replace_captured: sum}]\n"), module,
               Assemble(Added(sample + "%texel = OpImageSampleImplicitLod %vec4 %both %three\n%w = OpCompositeExtract %float %texel 3\n%all = OpCompositeConstruct %vec4 %w %w %w %w\nOpStore %out %all\n", globals, decorations)),
               "a sample at a constant place, one component", {}, 1, 1);
   }
@@ -677,11 +677,11 @@ OpDecorate %buffer Binding 13
     inputs: [{handle: position, built_in: FragCoord}, {handle: position_again, built_in: FragCoord}, {handle: front, built_in: FrontFacing}]
 )";
     const std::string fetch = Additions(noise, kSum + R"(      emit:
-        - {name: pixel, op: ConvertFToS, type: I32, operands: [{resource: position, components: xy}]}
-        - {name: layer, op: ConvertFToS, type: I32, operands: [{resource: position_again, components: z}]}
-        - {name: texel, op: ImageFetch, operands: [{resource: noise}, {op: CompositeConstruct, operands: [{capture: pixel}, {capture: layer}]}, {constant: 0}]}
-        - {name: number, op: ConvertUToF, type: F32, operands: [{capture: texel}]}
-        - {op: Select, operands: [{resource: front}, {capture: number}, {capture: sum}], replace_captured: sum}
+        - {name: pixel, opcode: ConvertFToS, result_component_type: I32, operands: [{handle: position, components: xy}]}
+        - {name: layer, opcode: ConvertFToS, result_component_type: I32, operands: [{handle: position_again, components: z}]}
+        - {name: texel, opcode: ImageFetch, operands: [{handle: noise}, {opcode: CompositeConstruct, operands: [{capture: pixel}, {capture: layer}]}, {constant: 0}]}
+        - {name: number, opcode: ConvertUToF, result_component_type: F32, operands: [{capture: texel}]}
+        - {opcode: Select, operands: [{handle: front}, {capture: number}, {capture: sum}], replace_captured: sum}
 )");
     const std::string read = R"(%xyzw = OpLoad %vec4 %position
 %xyz = OpVectorShuffle %vec3 %xyzw %xyzw 0 1 2
@@ -716,21 +716,21 @@ OpStore %out %all
     const std::string functions = R"(  - kind: declare_function
     name: half_of
     params: [value]
-    emit: [{name: scaled, op: FMul, operands: [{capture: value}, {constant: 0.5}]}]
+    emit: [{name: scaled, opcode: FMul, operands: [{capture: value}, {constant: 0.5}]}]
     return: {capture: scaled}
   - kind: declare_function
     name: mix
     params: [a, b, factor]
     emit:
-      - {name: rest, op: FSub, operands: [{constant: 1}, {capture: factor}]}
-      - {name: first, op: FMul, operands: [{capture: a}, {capture: rest}]}
-    return: {op: FAdd, operands: [{capture: first}, {op: FMul, operands: [{function: half_of, operands: [{capture: b}]}, {capture: factor}]}]}
+      - {name: rest, opcode: FSub, operands: [{constant: 1}, {capture: factor}]}
+      - {name: first, opcode: FMul, operands: [{capture: a}, {capture: rest}]}
+    return: {opcode: FAdd, operands: [{capture: first}, {opcode: FMul, operands: [{function: half_of, operands: [{capture: b}]}, {capture: factor}]}]}
 )";
     // Its result can be used as any value, and a name inside of it doesn't hide one of the rule.
     const std::string rule = kSum + R"(      emit:
-        - {name: first, op: FMul, operands: [{capture: sum}, {capture: sum}]}
-        - {name: mixed, function: mix, operands: [{capture: sum}, {capture: first}, {op: GLSL.FAbs, operands: [{capture: sum, components: x}]}]}
-        - {op: FAdd, operands: [{capture: mixed}, {function: mix, operands: [{constant: [1, 2, 3, 4]}, {capture: first}, {constant: 0.25, type: F32}]}], replace_captured: sum}
+        - {name: first, opcode: FMul, operands: [{capture: sum}, {capture: sum}]}
+        - {name: mixed, function: mix, operands: [{capture: sum}, {capture: first}, {opcode: GLSL.FAbs, operands: [{capture: sum, components: x}]}]}
+        - {opcode: FAdd, operands: [{capture: mixed}, {function: mix, operands: [{constant: [1, 2, 3, 4]}, {capture: first}, {constant: 0.25, component_type: F32}]}], replace_captured: sum}
 )";
     CheckSame(Additions(kSettings, rule, functions), module, Assemble(Module(Color(R"(%first = OpFMul %vec4 %color %color
 %x = OpCompositeExtract %float %color 0
@@ -762,7 +762,7 @@ OpStore %out %all
 %old = OpVariable %image_pointer UniformConstant
 )",
                                     "OpDecorate %old DescriptorSet 7\nOpDecorate %old Binding 45\n");
-    const std::string rule = kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
+    const std::string rule = kSum + "      emit: [{opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
     Check(Run(Additions(kLut, rule), Assemble(taken)).has_value(), "two variables for the same texture");
     const std::string sampler = Additions("    samplers: [{handle: s, set: 7, binding: 45}]\n", kSum);
     CheckError(sampler, Assemble(taken), "'s': set 7 binding 45 is another kind of resource already");
@@ -780,11 +780,11 @@ OpStore %out %all
   const auto adds = [&](const std::string& added, std::string_view message) { CheckError(Additions(added, kSum), module, message); };
   {
     // Integers have no filter, and only a pixel shader has a level of its own.
-    const std::string sample = kSum + "      emit: [{op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
+    const std::string sample = kSum + "      emit: [{opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {capture: sum, components: xyz}], replace_captured: sum}]\n";
     CheckError(Additions(Replaced(kLut, "kind: Texture3D", "kind: Texture3D, element_type: U32"), sample), module, "a texture of integers can't be sampled");
     const Bytes vertex = Assemble(Replaced(Replaced(plain, "OpEntryPoint Fragment", "OpEntryPoint Vertex"), "OpExecutionMode %main OriginUpperLeft\n", ""));
     CheckError(Additions(kLut, sample), vertex, "only a pixel shader has an implicit level of detail");
-    const auto indexed = Run(Additions("    inputs: [{handle: vertex, built_in: VertexIndex}]\n", kSum + "      emit: [{op: FMul, operands: [{capture: sum}, {op: ConvertSToF, type: F32, operands: [{resource: vertex}]}], replace_captured: sum}]\n"), vertex);
+    const auto indexed = Run(Additions("    inputs: [{handle: vertex, built_in: VertexIndex}]\n", kSum + "      emit: [{opcode: FMul, operands: [{capture: sum}, {opcode: ConvertSToF, result_component_type: F32, operands: [{handle: vertex}]}], replace_captured: sum}]\n"), vertex);
     Check(indexed && indexed->modified, "an input of a vertex shader");
     if (indexed) CheckValid(indexed->output_bytes, "an input of a vertex shader");
   }
@@ -797,26 +797,28 @@ OpStore %out %all
   const auto emits = [&](const std::string& emit, std::string_view message) {
     CheckError(Additions(kSettings + kLut + "    inputs: [{handle: position, built_in: FragCoord}]\n", kSum + "      emit: [{" + emit + ", replace_captured: sum}]\n"), module, message);
   };
-  emits("resource: other", "the resource 'other' isn't added before");
-  emits("resource: settings, field: other", "'settings' has no field 'other'");
-  emits("resource: lut, field: gain", "'lut' isn't a cbuffer");
-  emits("resource: settings", "'settings' has no");
-  emits("resource: lut", "'lut' has no value of its own");
-  emits("capture: sum, field: gain", "a field needs the resource");
+  emits("handle: other", "the resource 'other' isn't added before");
+  emits("cbuffer_field: {handle: settings, field: other}", "'settings' has no field 'other'");
+  emits("cbuffer_field: {handle: lut, field: gain}", "'lut' isn't a cbuffer");
+  emits("handle: settings", "'settings' has no value of its own");
+  emits("handle: lut", "'lut' has no value of its own");
+  emits("cbuffer_field: {field: gain}", "cbuffer_field needs a handle and a field");
   emits("capture: sum, components: rgb", "components are 1 to 4 of xyzw");
-  emits("constant: 1, type: F32, components: x", "a constant has no components");
-  emits("resource: position, type: F32", "only an op or a constant can have a type");
+  emits("constant: 1, component_type: F32, components: x", "a constant has no components");
+  emits("handle: position, result_component_type: F32", "only an opcode can have a result_component_type");
+  emits("handle: position, component_type: F32", "only a constant can have a component_type");
+  emits("cbuffer_field: {handle: other, field: gain}", "'other' isn't a cbuffer that is added before");
   emits("function: other", "the function 'other' isn't declared before");
-  emits("op: FAdd, operands: [{resource: settings, field: gain, components: y}, {constant: 1}]", "a value of 1 components has no 'y'");
-  emits("op: ImageSampleImplicitLod, operands: [{capture: sum}, {resource: linear_clamp}, {capture: sum}]", "operand 0 isn't a resource");
-  emits("op: ImageSampleImplicitLod, operands: [{resource: linear_clamp}, {resource: linear_clamp}, {capture: sum}]", "'linear_clamp' isn't a texture");
-  emits("op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: lut}, {capture: sum, components: xyz}]", "'lut' isn't a sampler");
-  emits("op: ImageSampleImplicitLod, operands: [{resource: lut}, {resource: linear_clamp}, {capture: sum}]", "operand 2 has 4 components, not 3");
-  emits("op: ImageFetch, operands: [{resource: lut}, {capture: sum, components: xyz}, {constant: 0}]", "operand 1 has the wrong type");
-  emits("op: CompositeConstruct, operands: [{capture: sum}, {constant: 1}]", "more than 4 components");
-  emits("op: CompositeConstruct, operands: [{constant: 1}, {constant: 1}]", "all of its operands are constants");
-  emits("op: CompositeConstruct, operands: [{capture: sum}]", "2 to 4 operands");
-  emits("op: CompositeConstruct, operands: [{capture: sum, components: x}, {resource: settings, field: mode}]", "different types");
+  emits("opcode: FAdd, operands: [{cbuffer_field: {handle: settings, field: gain}, components: y}, {constant: 1}]", "a value of 1 components has no 'y'");
+  emits("opcode: ImageSampleImplicitLod, operands: [{capture: sum}, {handle: linear_clamp}, {capture: sum}]", "operand 0 isn't a resource");
+  emits("opcode: ImageSampleImplicitLod, operands: [{handle: linear_clamp}, {handle: linear_clamp}, {capture: sum}]", "'linear_clamp' isn't a texture");
+  emits("opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: lut}, {capture: sum, components: xyz}]", "'lut' isn't a sampler");
+  emits("opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {capture: sum}]", "operand 2 has 4 components, not 3");
+  emits("opcode: ImageFetch, operands: [{handle: lut}, {capture: sum, components: xyz}, {constant: 0}]", "operand 1 has the wrong type");
+  emits("opcode: CompositeConstruct, operands: [{capture: sum}, {constant: 1}]", "more than 4 components");
+  emits("opcode: CompositeConstruct, operands: [{constant: 1}, {constant: 1}]", "all of its operands are constants");
+  emits("opcode: CompositeConstruct, operands: [{capture: sum}]", "2 to 4 operands");
+  emits("opcode: CompositeConstruct, operands: [{capture: sum, components: x}, {cbuffer_field: {handle: settings, field: mode}}]", "different types");
   const auto declares = [&](const std::string& function, std::string_view message, const std::string& emit = "{function: f, operands: [{capture: sum}], replace_captured: sum}") {
     CheckError(Additions(kSettings, kSum + "      emit: [" + emit + "]\n", "  - kind: declare_function\n    name: f\n" + function), module, message);
   };
@@ -825,9 +827,9 @@ OpStore %out %all
   declares("    params: [a]\n    emit: [{capture: a}]\n    return: {capture: a}\n", "the emit '' has no name");
   declares("    params: [a]\n    emit: [{name: b, capture: a, replace_captured: a}]\n    return: {capture: a}\n", "a function can't replace anything");
   declares("    params: [a]\n    return: {function: f, operands: [{capture: a}]}\n", "the function 'f' isn't declared before");
-  declares("    params: [a]\n    return: {resource: settings, field: other}\n", "'settings' has no field 'other'");
+  declares("    params: [a]\n    return: {cbuffer_field: {handle: settings, field: other}}\n", "'settings' has no field 'other'");
   declares("    params: [a, b]\n    return: {capture: a}\n", "'f' has 2 parameters, not 1");
-  declares("    params: [a]\n    return: {op: IAdd, operands: [{capture: a}, {constant: 1}]}\n", "in 'f': can't emit 'IAdd'");
+  declares("    params: [a]\n    return: {opcode: IAdd, operands: [{capture: a}, {constant: 1}]}\n", "in 'f': can't emit 'IAdd'");
 }
 
 // What a rule finds in textures and buffers, and what it tells the host.
@@ -891,34 +893,34 @@ OpDecorate %buffer Binding 6
   const Bytes module = Assemble(text);
   CheckValid(module, "a module with resources");
   const auto find = [&](const std::string& match, uint32_t matches, const std::string& what) { return Apply(Rule("      match: " + match + "\n"), module, what, matches); };
-  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 3}}]}", 1, "a texture");
-  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 5}}]}", 1, "a combined texture");
-  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 3}}]}", 0, "a texture of another set");
-  find("{op: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 4}}]}", 0, "the sampler isn't the texture");
-  find("{op: FMul, operands: [{resource: {set: 2, binding: 6}}]}", 2, "values of a buffer");
-  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 60]}}]}", 1, "a row of an array");
-  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 64]}}]}", 0, "another row");
-  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "a number of a matrix");
-  find("{op: FMul, operands: [{resource: {set: 2, binding: 6, offset: [92, 92, 92]}}]}", 0, "offsets for another number of components");
+  find("{opcode: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 3}}]}", 1, "a texture");
+  find("{opcode: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 5}}]}", 1, "a combined texture");
+  find("{opcode: ImageSampleImplicitLod, operands: [{resource: {set: 0, binding: 3}}]}", 0, "a texture of another set");
+  find("{opcode: ImageSampleImplicitLod, operands: [{resource: {set: 1, binding: 4}}]}", 0, "the sampler isn't the texture");
+  find("{opcode: FMul, operands: [{resource: {set: 2, binding: 6}}]}", 2, "values of a buffer");
+  find("{opcode: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 60]}}]}", 1, "a row of an array");
+  find("{opcode: FMul, operands: [{resource: {set: 2, binding: 6, offset: [48, 52, 56, 64]}}]}", 0, "another row");
+  find("{opcode: FMul, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "a number of a matrix");
+  find("{opcode: FMul, operands: [{resource: {set: 2, binding: 6, offset: [92, 92, 92]}}]}", 0, "offsets for another number of components");
   {
     // The numbers of a row major matrix: the column is 4 bytes further, the row 16.
     const Bytes rows = Assemble(Replaced(text, "ColMajor", "RowMajor"));
     CheckValid(rows, "a row major matrix");
-    Apply(Rule("      match: {op: FMul, operands: [{resource: {set: 2, binding: 6, offset: 116}}]}\n"), rows, "a number of a row major matrix");
+    Apply(Rule("      match: {opcode: FMul, operands: [{resource: {set: 2, binding: 6, offset: 116}}]}\n"), rows, "a number of a row major matrix");
   }
-  find("{op: FAdd, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "one number of a matrix");
-  find("{op: FAdd, operands: [{resource: {set: 2, binding: 6, offset: [92, 92]}}]}", 0, "more offsets than components");
-  const RecipeReport textures = find("{op: ImageSampleImplicitLod, capture: texel, operands: [{resource: {set: 1, binding: 3}, capture: texture}]}", 1, "a captured texture");
+  find("{opcode: FAdd, operands: [{resource: {set: 2, binding: 6, offset: 92}}]}", 1, "one number of a matrix");
+  find("{opcode: FAdd, operands: [{resource: {set: 2, binding: 6, offset: [92, 92]}}]}", 0, "more offsets than components");
+  const RecipeReport textures = find("{opcode: ImageSampleImplicitLod, capture: texel, operands: [{resource: {set: 1, binding: 3}, capture: texture}]}", 1, "a captured texture");
   const auto exported = textures.resource_usage.find("texture");
   Check(exported != textures.resource_usage.end() && exported->second.binding_class == dxp::BindingClass::Texture && exported->second.register_index == 3U && exported->second.space == 1U && !textures.resource_usage.contains("texel"), "where a captured texture is");
-  const RecipeReport rows = find("{op: FMul, capture: product, operands: [{resource: {set: 2, binding: 6, offset: 92}, capture: factor}]}", 1, "a captured value of a buffer");
+  const RecipeReport rows = find("{opcode: FMul, capture: product, operands: [{resource: {set: 2, binding: 6, offset: 92}, capture: factor}]}", 1, "a captured value of a buffer");
   Check(rows.resource_usage.contains("factor") && rows.resource_usage.at("factor").binding_class == dxp::BindingClass::CBuffer && rows.resource_usage.at("factor").space == 2U && !rows.resource_usage.contains("product"), "where a captured value of a buffer is");
-  const RecipeReport constants = find("{op: FAdd, operands: [{op: FAdd}, {op: constant, capture: offset}]}", 1, "a captured constant");
+  const RecipeReport constants = find("{opcode: FAdd, operands: [{opcode: FAdd}, {opcode: constant, capture: offset}]}", 1, "a captured constant");
   const auto immediate = constants.immediate_values.find("offset");
   Check(immediate != constants.immediate_values.end() && immediate->second.type == dxp::ComponentType::F32 && immediate->second.raw_values == std::vector<uint64_t>(4, 0x3F800000U), "what a captured constant is");
-  const auto error = [&](const std::string& operand, std::string_view message) { CheckError(Rule("      match: {op: FMul, operands: [" + operand + "]}\n"), module, message); };
-  error("{resource: {set: 2, binding: 6}, constant: 1}", "a pattern with a resource has no op");
-  error("{resource: {set: 2, binding: 6}, op: FMul}", "a pattern with a resource has no op");
+  const auto error = [&](const std::string& operand, std::string_view message) { CheckError(Rule("      match: {opcode: FMul, operands: [" + operand + "]}\n"), module, message); };
+  error("{resource: {set: 2, binding: 6}, constant: 1}", "a pattern with a resource has no opcode");
+  error("{resource: {set: 2, binding: 6}, opcode: FMul}", "a pattern with a resource has no opcode");
   error("{resource: {set: 2, binding: 6, offset: missing}}", "'missing' isn't set");
   error("{resource: {set: 2, binding: 6, offset: [1, 2, 3, 4, 5]}}", "1 to 4 components");
 }
@@ -1002,20 +1004,20 @@ OpFunctionEnd
     CheckSame(kUnclamp, clamped, calls("%last = OpCopyObject %vec4 %tone\n" + write), "a parameter that is a value");
     const std::string scale = "%y = OpFAdd %float %x %x\n%last = OpFunctionCall %vec4 %scale %tone %x %y\n" + write;
     // The product is in the function, and what it gets is calculated outside.
-    CheckSame(Rule("      match: {op: FMul, capture: product, operands: [{op: GLSL.FAbs, capture: a}, {op: FAdd, capture: b}]}\n      emit: [{op: FSub, operands: [{capture: a}, {capture: b}], replace_captured: product}]\n"), calls(scale),
+    CheckSame(Rule("      match: {opcode: FMul, capture: product, operands: [{opcode: GLSL.FAbs, capture: a}, {opcode: FAdd, capture: b}]}\n      emit: [{opcode: FSub, operands: [{capture: a}, {capture: b}], replace_captured: product}]\n"), calls(scale),
               calls("%y = OpFAdd %float %x %x\n%ys = OpCompositeConstruct %vec4 %y %y %y %y\n%xs = OpCompositeConstruct %vec4 %x %x %x %x\n%difference = OpFSub %vec4 %tone %ys\n%last = OpFAdd %vec4 %difference %xs\n" + write), "what a function gets, used in it");
     const auto find = [&](const std::string& match, const std::string& body, uint32_t matches, const std::string& what) { Apply(Rule("      match: " + match + "\n"), calls(body), what, matches); };
     const std::string pick = "%picked = OpFunctionCall %vec4 %pick %color %big\n%last = OpFSub %vec4 %picked %one4\n" + write;
-    find("{op: FSub, operands: [{op: GLSL.FAbs}]}", pick, 0, "one of two values that a function returns");
-    find("{op: FSub, operands: [{op: FMul}]}", pick, 0, "the other value that a function returns");
+    find("{opcode: FSub, operands: [{opcode: GLSL.FAbs}]}", pick, 0, "one of two values that a function returns");
+    find("{opcode: FSub, operands: [{opcode: FMul}]}", pick, 0, "the other value that a function returns");
     const std::string same = "%one = OpFunctionCall %float %same %f1\n%again = OpFunctionCall %float %same %x\n%two = OpFAdd %float %one %f1\n%three = OpFSub %float %again %x\n%four = OpFMul %float %two %three\n%last = OpCompositeConstruct %vec4 %four %four %four %four\n" + write;
-    find("{op: FAdd, operands: [{op: constant, capture: one}, {match_capture: one}]}", same, 1, "a constant that goes through a call");
-    find("{op: FSub, operands: [{op: constant, capture: one}, {match_capture: one}]}", "%zero = OpFunctionCall %float %minus_one %f1\n%last = OpCompositeConstruct %vec4 %zero %zero %zero %zero\n" + write, 1, "a constant that a function gets and has");
-    find("{op: FSub, operands: [{capture: x}, {match_capture: x}]}", same, 1, "a value that goes through a call");
-    find("{op: FSub, operands: [{constant: 1}]}", same, 0, "what another call gets");
+    find("{opcode: FAdd, operands: [{opcode: constant, capture: one}, {match_capture: one}]}", same, 1, "a constant that goes through a call");
+    find("{opcode: FSub, operands: [{opcode: constant, capture: one}, {match_capture: one}]}", "%zero = OpFunctionCall %float %minus_one %f1\n%last = OpCompositeConstruct %vec4 %zero %zero %zero %zero\n" + write, 1, "a constant that a function gets and has");
+    find("{opcode: FSub, operands: [{capture: x}, {match_capture: x}]}", same, 1, "a value that goes through a call");
+    find("{opcode: FSub, operands: [{constant: 1}]}", same, 0, "what another call gets");
   }
   const Bytes textures = module("calls_5");
-  CheckSame(Rule("      match: {op: ImageSampleImplicitLod, capture: light, operands: [{resource: {set: 0, binding: 14}}]}\n      emit: [{op: GLSL.NMax, operands: [{capture: light}, {constant: 0}], replace_captured: light}]\n"), textures, module("calls_5_expected"), "a texture that a function gets");
+  CheckSame(Rule("      match: {opcode: ImageSampleImplicitLod, capture: light, operands: [{resource: {set: 0, binding: 14}}]}\n      emit: [{opcode: GLSL.NMax, operands: [{capture: light}, {constant: 0}], replace_captured: light}]\n"), textures, module("calls_5_expected"), "a texture that a function gets");
 
   // The second output is Gamma(x), Gamma(y), Saturate(Gamma(z)) and Saturate(w).
   const auto change = [&](const std::string& rule, const std::string& what, const auto& pixel) {
@@ -1026,16 +1028,16 @@ OpFunctionEnd
       return old;
     });
   };
-  const std::string clamped_power = "      match: {op: saturate, capture: clamped, operands: [{op: GLSL.Pow, capture: power, operands: [{op: GLSL.FAbs, capture: positive, operands: [{capture: x}]}]}]}\n";
+  const std::string clamped_power = "      match: {opcode: saturate, capture: clamped, operands: [{opcode: GLSL.Pow, capture: power, operands: [{opcode: GLSL.FAbs, capture: positive, operands: [{capture: x}]}]}]}\n";
   change(clamped_power + "      emit: [{capture: power, replace_captured: clamped}]\n", "a clamp of one of the calls", [](auto old, auto unclamped) { old[2] = unclamped[2]; });
-  change(clamped_power + "      emit: [{op: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "what one of the calls returns", [](auto old, auto unclamped) { old[2] = std::min(unclamped[2] * 2.0, 1.0); });
-  change(clamped_power + "      emit: [{op: GLSL.FAbs, operands: [{capture: x}], replace_captured: clamped}]\n", "what one of the calls gets", [](auto old, auto unclamped) { old[2] = std::pow(unclamped[2], 1.0 / 2.2); });
-  change("      match: {op: GLSL.Pow, capture: power, operands: [{op: GLSL.FAbs, capture: positive}]}\n      emit: [{op: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "a function, for all of its calls", [](auto old, auto unclamped) {
+  change(clamped_power + "      emit: [{opcode: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "what one of the calls returns", [](auto old, auto unclamped) { old[2] = std::min(unclamped[2] * 2.0, 1.0); });
+  change(clamped_power + "      emit: [{opcode: GLSL.FAbs, operands: [{capture: x}], replace_captured: clamped}]\n", "what one of the calls gets", [](auto old, auto unclamped) { old[2] = std::pow(unclamped[2], 1.0 / 2.2); });
+  change("      match: {opcode: GLSL.Pow, capture: power, operands: [{opcode: GLSL.FAbs, capture: positive}]}\n      emit: [{opcode: FMul, operands: [{capture: power}, {constant: 2}], replace_captured: power}]\n", "a function, for all of its calls", [](auto old, auto unclamped) {
     old[0] *= 2.0;
     old[1] *= 2.0;
     old[2] = std::min(unclamped[2] * 2.0, 1.0);
   });
-  CheckError(Rule(clamped_power + "      emit: [{constant: 1, type: F32, replace_captured: positive}]\n"), textures, "can't replace 'positive': it is calculated in a function that has other calls too");
+  CheckError(Rule(clamped_power + "      emit: [{constant: 1, component_type: F32, replace_captured: positive}]\n"), textures, "can't replace 'positive': it is calculated in a function that has other calls too");
   CheckError(Rule(clamped_power + "      emit: [{capture: positive, replace_captured: clamped}]\n"), textures, "'positive' isn't calculated on every way");
 }
 
@@ -1044,42 +1046,42 @@ OpFunctionEnd
 void CheckErrors() {
   const Bytes module = Assemble(kWhole);
   const auto error = [&](const std::string& rule, std::string_view message) { CheckError(Rule(rule), module, message); };
-  error("      match: {op: Clamp}\n", "unknown op 'Clamp'");
-  error("      match: {op: CompositeExtract}\n", "values are followed through it");
-  error("      match: {capture: x}\n", "match needs an op");
-  error("      match: {op: constant}\n", "can't match just a constant");
-  error("      match: {op: Store, capture: x}\n", "'Store' has no value");
-  error("      match: {op: FAdd, operands: [{}, {}, {}]}\n", "'FAdd' has 2 operands");
-  error("      match: {op: FAdd, operands: [{operands: [{}]}]}\n", "needs an op");
-  error("      match: {op: FAdd, operands: [{op: FMul, constant: 1}]}\n", "either a constant or the op");
-  error("      match: {op: FAdd, operands: [{constant: [1, 2, 3, 4, 5]}]}\n", "1 to 4 components");
-  error("      match: {op: FAdd, operands: [{capture: x}, {capture: x}]}\n", "'x' is captured twice");
-  error("      match: {op: FAdd, operands: [{match_capture: x}, {capture: x}]}\n", "match_capture 'x' isn't captured before");
-  error("      match: {op: FAdd, operands: [{constant: missing}]}\n", "'missing' isn't set");
-  error("      match: {op: saturate, feeds: {components: rgb}}\n", "components are some of xyzw");
-  error("      match: {op: saturate, color: x}\n", "parse: ");
-  const std::string match = "      match: {op: saturate, capture: clamped, operands: [{capture: color}]}\n      emit: ";
+  error("      match: {opcode: Clamp}\n", "unknown opcode 'Clamp'");
+  error("      match: {opcode: CompositeExtract}\n", "values are followed through it");
+  error("      match: {capture: x}\n", "match needs an opcode");
+  error("      match: {opcode: constant}\n", "can't match just a constant");
+  error("      match: {opcode: Store, capture: x}\n", "'Store' has no value");
+  error("      match: {opcode: FAdd, operands: [{}, {}, {}]}\n", "'FAdd' has 2 operands");
+  error("      match: {opcode: FAdd, operands: [{operands: [{}]}]}\n", "needs an opcode");
+  error("      match: {opcode: FAdd, operands: [{opcode: FMul, constant: 1}]}\n", "either a constant or the opcode");
+  error("      match: {opcode: FAdd, operands: [{constant: [1, 2, 3, 4, 5]}]}\n", "1 to 4 components");
+  error("      match: {opcode: FAdd, operands: [{capture: x}, {capture: x}]}\n", "'x' is captured twice");
+  error("      match: {opcode: FAdd, operands: [{match_capture: x}, {capture: x}]}\n", "match_capture 'x' isn't captured before");
+  error("      match: {opcode: FAdd, operands: [{constant: missing}]}\n", "'missing' isn't set");
+  error("      match: {opcode: saturate, feeds: {components: rgb}}\n", "components are some of xyzw");
+  error("      match: {opcode: saturate, color: x}\n", "parse: ");
+  const std::string match = "      match: {opcode: saturate, capture: clamped, operands: [{capture: color}]}\n      emit: ";
   error(match + "[{capture: color}]\n", "emit replaces nothing");
   error(match + "[{capture: other, replace_captured: clamped}]\n", "'other' isn't captured or emitted before");
   error(match + "[{capture: color, replace_captured: other}]\n", "replace_captured 'other'");
-  error(match + "[{capture: color, op: FNegate, replace_captured: clamped}]\n", "one of op, function, capture, constant and resource");
-  error(match + "[{op: ImageGather, replace_captured: clamped}]\n", "can't be emitted");
-  error(match + "[{op: FAdd, operands: [{capture: color}], replace_captured: clamped}]\n", "'FAdd' has 2 operands, not 1");
-  error(match + "[{op: ConvertFToU, operands: [{capture: color}], replace_captured: clamped}]\n", "needs a type");
-  error(match + "[{op: FNegate, type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "has the type of its operands");
-  error(match + "[{constant: 1, replace_captured: clamped}]\n", "needs a type");
+  error(match + "[{capture: color, opcode: FNegate, replace_captured: clamped}]\n", "one of opcode, function, capture, constant, handle and cbuffer_field");
+  error(match + "[{opcode: ImageGather, replace_captured: clamped}]\n", "can't be emitted");
+  error(match + "[{opcode: FAdd, operands: [{capture: color}], replace_captured: clamped}]\n", "'FAdd' has 2 operands, not 1");
+  error(match + "[{opcode: ConvertFToU, operands: [{capture: color}], replace_captured: clamped}]\n", "needs a result_component_type");
+  error(match + "[{opcode: FNegate, result_component_type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "has the type of its operands");
+  error(match + "[{constant: 1, replace_captured: clamped}]\n", "needs a component_type");
   error(match + "[{name: color, capture: color, replace_captured: clamped}]\n", "'color' of an emit is taken");
-  error(match + "[{op: FAdd, operands: [{constant: 1}, {constant: 1}], replace_captured: clamped}]\n", "all of its operands are constants");
-  error(match + "[{op: IAdd, operands: [{capture: color}, {constant: 1}], replace_captured: clamped}]\n", "wrong type");
-  error(match + "[{op: IsNan, operands: [{capture: color}], replace_captured: clamped}]\n", "another type");
-  error(match + "[{op: FAdd, operands: [{capture: color}, {constant: [1, 2]}], replace_captured: clamped}]\n", "2 and 4 components");
-  error(match + "[{constant: [1, 2], type: F32, replace_captured: clamped}]\n", "it has 4 components, the new value 2");
-  error(match + "[{op: ConvertUToF, type: F16, operands: [{op: ConvertFToU, type: U32, operands: [{capture: color}]}], replace_captured: clamped}]\n", "doesn't have the type");
-  error(match + "[{op: ConvertFToU, type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "its type doesn't fit");
-  error(match + "[{op: Select, operands: [{op: IsNan, operands: [{capture: color}]}, {capture: color}, {op: ConvertFToU, type: U32, operands: [{capture: color}]}], replace_captured: clamped}]\n", "different types");
-  error(match + "[{op: Dot, operands: [{op: Dot, operands: [{capture: color}, {constant: 1}]}, {constant: 1}], replace_captured: clamped}]\n", "one component, not a vector's");
-  error(match + "[{op: Bitcast, type: F16, operands: [{capture: color}], replace_captured: clamped}]\n", "another size");
-  error("      match: {op: saturate, operands: [{capture: color}], feeds: {output: 0}}\n      emit: [{capture: color, replace_captured: color}]\n", "with feeds only");
+  error(match + "[{opcode: FAdd, operands: [{constant: 1}, {constant: 1}], replace_captured: clamped}]\n", "all of its operands are constants");
+  error(match + "[{opcode: IAdd, operands: [{capture: color}, {constant: 1}], replace_captured: clamped}]\n", "wrong type");
+  error(match + "[{opcode: IsNan, operands: [{capture: color}], replace_captured: clamped}]\n", "another type");
+  error(match + "[{opcode: FAdd, operands: [{capture: color}, {constant: [1, 2]}], replace_captured: clamped}]\n", "2 and 4 components");
+  error(match + "[{constant: [1, 2], component_type: F32, replace_captured: clamped}]\n", "it has 4 components, the new value 2");
+  error(match + "[{opcode: ConvertUToF, result_component_type: F16, operands: [{opcode: ConvertFToU, result_component_type: U32, operands: [{capture: color}]}], replace_captured: clamped}]\n", "doesn't have the type");
+  error(match + "[{opcode: ConvertFToU, result_component_type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "its type doesn't fit");
+  error(match + "[{opcode: Select, operands: [{opcode: IsNan, operands: [{capture: color}]}, {capture: color}, {opcode: ConvertFToU, result_component_type: U32, operands: [{capture: color}]}], replace_captured: clamped}]\n", "different types");
+  error(match + "[{opcode: Dot, operands: [{opcode: Dot, operands: [{capture: color}, {constant: 1}]}, {constant: 1}], replace_captured: clamped}]\n", "one component, not a vector's");
+  error(match + "[{opcode: Bitcast, result_component_type: F16, operands: [{capture: color}], replace_captured: clamped}]\n", "another size");
+  error("      match: {opcode: saturate, operands: [{capture: color}], feeds: {output: 0}}\n      emit: [{capture: color, replace_captured: color}]\n", "with feeds only");
   CheckError(kUnclamp + kUnclamp.substr(kUnclamp.find("  - kind")), module, "is taken by another step");
   CheckError("version: 1\nsteps: [{kind: check_opcode_count, name: x, opcodes: [mov]}]\n", module, "unknown opcode 'mov'");
   CheckError("version: 1\nsteps: [{kind: check_shader_version, name: x, major: 1}]\n", module, "major and minor are required");
@@ -1094,7 +1096,7 @@ OpStore %out %all
 )"),
                                                        "%double = OpTypeFloat 64\n"),
                                                 "Float64"));
-  CheckError(Rule("      match: {op: FMul, capture: square}\n      emit: [{op: GLSL.Exp2, operands: [{capture: square}], replace_captured: square}]\n"), doubles, "64 bit numbers");
+  CheckError(Rule("      match: {opcode: FMul, capture: square}\n      emit: [{opcode: GLSL.Exp2, operands: [{capture: square}], replace_captured: square}]\n"), doubles, "64 bit numbers");
 
   // A part of a value can't be replaced for everything that uses it.
   const Bytes parts = Assemble(Module(Color(R"(%a = OpFMul %vec4 %color %color
@@ -1103,13 +1105,13 @@ OpStore %out %all
 %sum = OpFAdd %vec4 %mixed %one4
 OpStore %out %sum
 )")));
-  CheckError(Rule("      match: {op: FAdd, operands: [{op: FMul, capture: product}, {constant: 1}]}\n      emit: [{constant: 1, type: F32, replace_captured: product}]\n"), parts, "made of parts of other values");
+  CheckError(Rule("      match: {opcode: FAdd, operands: [{opcode: FMul, capture: product}, {constant: 1}]}\n      emit: [{constant: 1, component_type: F32, replace_captured: product}]\n"), parts, "made of parts of other values");
 }
 
 // ── Instructions without a result ───────────────────────────────────────────
 
 void CheckEffects() {
-  const std::string effect = Rule(kSum + "      emit: [{op: Nop}]\n");
+  const std::string effect = Rule(kSum + "      emit: [{opcode: Nop}]\n");
   const std::string body = Color("OpStore %out %color\n");
   for (const spv_target_env version : kVersions) {
     const Bytes module = Assemble(Module(body), version);
@@ -1123,8 +1125,8 @@ void CheckEffects() {
 
     // Next to a replacement, and in functions with and without a result.
     const std::string functions =
-        "  - {kind: declare_function, name: act, params: [], emit: [{op: Nop}, {op: Nop}]}\n"
-        "  - {kind: declare_function, name: half, params: [x], emit: [{function: act}], return: {op: FMul, operands: [{capture: x}, {constant: 0.5}]}}\n";
+        "  - {kind: declare_function, name: act, params: [], emit: [{opcode: Nop}, {opcode: Nop}]}\n"
+        "  - {kind: declare_function, name: half, params: [x], emit: [{function: act}], return: {opcode: FMul, operands: [{capture: x}, {constant: 0.5}]}}\n";
     const std::string rule = "  - kind: apply_rule\n    name: rule\n    rule:\n" + kSum;
     const auto run = [&](const std::string& emit, ptrdiff_t effects, const std::string& what) {
       const auto result = Run("version: 1\nsteps:\n" + functions + rule + "      emit: " + emit, module);
@@ -1137,8 +1139,8 @@ void CheckEffects() {
     };
     run("[{function: act}]\n", 2, "a function without a result");
     run("[{function: half, operands: [{capture: sum}]}]\n", 2, "a function with an effect and an unused result");
-    run("[{op: FNegate, operands: [{function: half, operands: [{capture: sum}]}]}]\n", 2, "an effect in an operand");
-    const Bytes both = run("[{op: Nop}, {name: x, function: half, operands: [{capture: sum}]}, {op: Nop}, {op: FNegate, operands: [{capture: x}], replace_captured: sum}]\n", 4, "effects next to a replacement");
+    run("[{opcode: FNegate, operands: [{function: half, operands: [{capture: sum}]}]}]\n", 2, "an effect in an operand");
+    const Bytes both = run("[{opcode: Nop}, {name: x, function: half, operands: [{capture: sum}]}, {opcode: Nop}, {opcode: FNegate, operands: [{capture: x}], replace_captured: sum}]\n", 4, "effects next to a replacement");
     CheckPixels(module, both, "effects next to a replacement", [](std::vector<double> old, const auto&) {
       for (size_t i = 0; i < 4; ++i) old[i] *= -0.5;
       return old;
@@ -1147,32 +1149,32 @@ void CheckEffects() {
 
   const Bytes module = Assemble(Module(body));
   const auto error = [&](const std::string& emit, const std::string& message) { CheckError(Rule(kSum + "      emit: [" + emit + "]\n"), module, message); };
-  error("{op: FNegate, operands: [{capture: sum}]}", "emit replaces nothing: one needs replace_captured");
-  error("{name: x, op: Nop}", "'Nop' has no result, so it can't have a name or replace a value");
-  error("{op: Nop, replace_captured: sum}", "'Nop' has no result, so it can't have a name or replace a value");
-  error("{op: FNegate, operands: [{op: Nop}], replace_captured: sum}", "'Nop' has no result, so it can't be an operand");
-  error("{op: Nop, components: x}", "'Nop' has no result, so it has no components to pick");
-  error("{op: Nop, type: F32}", "'Nop' has no result, so it has no type");
-  error("{op: Nop, operands: [{capture: sum}]}", "'Nop' has 0 operands, not 1");
+  error("{opcode: FNegate, operands: [{capture: sum}]}", "emit replaces nothing: one needs replace_captured");
+  error("{name: x, opcode: Nop}", "'Nop' has no result, so it can't have a name or replace a value");
+  error("{opcode: Nop, replace_captured: sum}", "'Nop' has no result, so it can't have a name or replace a value");
+  error("{opcode: FNegate, operands: [{opcode: Nop}], replace_captured: sum}", "'Nop' has no result, so it can't be an operand");
+  error("{opcode: Nop, components: x}", "'Nop' has no result, so it has no components to pick");
+  error("{opcode: Nop, result_component_type: F32}", "'Nop' has no result, so it has no type");
+  error("{opcode: Nop, operands: [{capture: sum}]}", "'Nop' has 0 operands, not 1");
   const auto declares = [&](const std::string& function, const std::string& emit, const std::string& message) {
     CheckError("version: 1\nsteps:\n  - {kind: declare_function, name: f, params: [], " + function + "}\n  - kind: apply_rule\n    name: rule\n    rule:\n" + kSum + "      emit: [" + emit + "]\n", module, message);
   };
-  declares("emit: [{op: Nop}]", "{function: f, replace_captured: sum}", "'f' has no result, so it can't have a name or replace a value");
-  declares("emit: [{op: Nop}]", "{op: FNegate, operands: [{function: f}], replace_captured: sum}", "'f' has no result, so it can't be an operand");
-  declares("emit: [{name: x, op: Nop}]", "{function: f}", "'Nop' has no result, so it can't have a name or replace a value");
-  declares("emit: [{op: Nop}], return: {op: Nop}", "{function: f}", "return: 'Nop' has no result");
-  declares("emit: [{op: Nop}], return: {components: x}", "{function: f}", "return: an emitted value needs one of op, function, capture, constant and resource");
-  declares("emit: [{name: x, constant: 1, type: F32}]", "{function: f, replace_captured: sum}", "return: an emitted value needs one of op, function, capture, constant and resource");
-  declares("emit: [{name: x, constant: 1, type: F32}], return: {capture: x}", "{function: f}", "emit replaces nothing: one needs replace_captured");
+  declares("emit: [{opcode: Nop}]", "{function: f, replace_captured: sum}", "'f' has no result, so it can't have a name or replace a value");
+  declares("emit: [{opcode: Nop}]", "{opcode: FNegate, operands: [{function: f}], replace_captured: sum}", "'f' has no result, so it can't be an operand");
+  declares("emit: [{name: x, opcode: Nop}]", "{function: f}", "'Nop' has no result, so it can't have a name or replace a value");
+  declares("emit: [{opcode: Nop}], return: {opcode: Nop}", "{function: f}", "return: 'Nop' has no result");
+  declares("emit: [{opcode: Nop}], return: {components: x}", "{function: f}", "return: an emitted value needs one of opcode, function, capture, constant, handle and cbuffer_field");
+  declares("emit: [{name: x, constant: 1, component_type: F32}]", "{function: f, replace_captured: sum}", "return: an emitted value needs one of opcode, function, capture, constant, handle and cbuffer_field");
+  declares("emit: [{name: x, constant: 1, component_type: F32}], return: {capture: x}", "{function: f}", "emit replaces nothing: one needs replace_captured");
 }
 
 // ── Other modules ───────────────────────────────────────────────────────────
 
-const std::string kGamma = Rule(R"(      match: {op: GLSL.Pow, capture: power, operands: [{capture: x}]}
-      emit: [{op: GLSL.Exp2, operands: [{op: FMul, operands: [{op: GLSL.Log2, operands: [{capture: x}]}, {constant: 2.2}]}], replace_captured: power}]
+const std::string kGamma = Rule(R"(      match: {opcode: GLSL.Pow, capture: power, operands: [{capture: x}]}
+      emit: [{opcode: GLSL.Exp2, operands: [{opcode: FMul, operands: [{opcode: GLSL.Log2, operands: [{capture: x}]}, {constant: 2.2}]}], replace_captured: power}]
 )");
-const std::string kScale = Rule(R"(      match: {op: FMul, capture: product}
-      emit: [{op: mad, operands: [{capture: product}, {constant: 0.5}, {constant: 1}], replace_captured: product}]
+const std::string kScale = Rule(R"(      match: {opcode: FMul, capture: product}
+      emit: [{opcode: mad, operands: [{capture: product}, {constant: 0.5}, {constant: 1}], replace_captured: product}]
 )");
 
 // Values and variables of the wrong type, which nothing may be read or written past.

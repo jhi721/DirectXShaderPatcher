@@ -350,11 +350,11 @@
                                  "group_operation": {
                                     "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
                                  },
-                                 "op": {
+                                 "opcode": {
                                     "type": "string"
                                  },
                                  "operands": {
-                                    "$ref": "#/$defs/std::vector<dxp::spirv::step::ValuePattern>"
+                                    "$ref": "#/$defs/std::vector<dxp::spirv::step::OperandPattern>"
                                  }
                               },
                               "additionalProperties": false
@@ -466,7 +466,7 @@
                         "type": "boolean"
                      },
                      "return": {
-                        "$ref": "#/$defs/dxp::spirv::step::EmitValue"
+                        "$ref": "#/$defs/dxp::spirv::step::EmitOperand"
                      }
                   },
                   "additionalProperties": false,
@@ -755,11 +755,29 @@
             }
          ]
       },
-      "dxp::spirv::step::EmitValue": {
+      "dxp::spirv::step::EmitCBufferField": {
+         "type": "object",
+         "properties": {
+            "field": {
+               "type": "string"
+            },
+            "handle": {
+               "type": "string"
+            }
+         },
+         "additionalProperties": false
+      },
+      "dxp::spirv::step::EmitOperand": {
          "type": "object",
          "properties": {
             "capture": {
                "type": "string"
+            },
+            "cbuffer_field": {
+               "$ref": "#/$defs/dxp::spirv::step::EmitCBufferField"
+            },
+            "component_type": {
+               "$ref": "#/$defs/dxp::ComponentType"
             },
             "components": {
                "type": "string"
@@ -767,25 +785,22 @@
             "constant": {
                "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
             },
-            "field": {
-               "type": "string"
-            },
             "function": {
                "type": "string"
             },
             "group_operation": {
                "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
             },
-            "op": {
+            "handle": {
+               "type": "string"
+            },
+            "opcode": {
                "type": "string"
             },
             "operands": {
-               "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitValue>"
+               "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitOperand>"
             },
-            "resource": {
-               "type": "string"
-            },
-            "type": {
+            "result_component_type": {
                "$ref": "#/$defs/dxp::ComponentType"
             }
          },
@@ -988,6 +1003,12 @@
             "$ref": "#/$defs/dxp::ConditionData"
          }
       },
+      "std::vector<dxp::spirv::step::EmitOperand>": {
+         "type": "array",
+         "items": {
+            "$ref": "#/$defs/dxp::spirv::step::EmitOperand"
+         }
+      },
       "std::vector<dxp::spirv::step::EmitPattern>": {
          "type": "array",
          "items": {
@@ -996,14 +1017,17 @@
                "capture": {
                   "type": "string"
                },
+               "cbuffer_field": {
+                  "$ref": "#/$defs/dxp::spirv::step::EmitCBufferField"
+               },
+               "component_type": {
+                  "$ref": "#/$defs/dxp::ComponentType"
+               },
                "components": {
                   "type": "string"
                },
                "constant": {
                   "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
-               },
-               "field": {
-                  "type": "string"
                },
                "function": {
                   "type": "string"
@@ -1011,35 +1035,29 @@
                "group_operation": {
                   "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
                },
+               "handle": {
+                  "type": "string"
+               },
                "name": {
                   "type": "string"
                },
-               "op": {
+               "opcode": {
                   "type": "string"
                },
                "operands": {
-                  "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitValue>"
+                  "$ref": "#/$defs/std::vector<dxp::spirv::step::EmitOperand>"
                },
                "replace_captured": {
                   "type": "string"
                },
-               "resource": {
-                  "type": "string"
-               },
-               "type": {
+               "result_component_type": {
                   "$ref": "#/$defs/dxp::ComponentType"
                }
             },
             "additionalProperties": false
          }
       },
-      "std::vector<dxp::spirv::step::EmitValue>": {
-         "type": "array",
-         "items": {
-            "$ref": "#/$defs/dxp::spirv::step::EmitValue"
-         }
-      },
-      "std::vector<dxp::spirv::step::ValuePattern>": {
+      "std::vector<dxp::spirv::step::OperandPattern>": {
          "type": "array",
          "items": {
             "type": "object",
@@ -1059,11 +1077,11 @@
                "match_capture": {
                   "type": "string"
                },
-               "op": {
+               "opcode": {
                   "type": "string"
                },
                "operands": {
-                  "$ref": "#/$defs/std::vector<dxp::spirv::step::ValuePattern>"
+                  "$ref": "#/$defs/std::vector<dxp::spirv::step::OperandPattern>"
                },
                "output": {
                   "$ref": "#/$defs/dxp::spirv::step::InterfacePattern"

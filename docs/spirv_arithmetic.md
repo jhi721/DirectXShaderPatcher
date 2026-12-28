@@ -2,9 +2,9 @@
 
 Every instruction of SM5 and DXIL that calculates a value from values, and what a
 [SPIR-V recipe](spirv_recipe_schema.md) emits for the same result. The names in the third column
-are the `op` of an `emit` and of a pattern: each can be matched too, except `CompositeConstruct`,
+are the `opcode` of an `emit` and of a pattern: each can be matched too, except `CompositeConstruct`,
 which patterns are followed through. `F(a, b)` stands for
-`{op: F, operands: [{capture: a}, {capture: b}]}`, a number for a `constant`.
+`{opcode: F, operands: [{capture: a}, {capture: b}]}`, a number for a `constant`.
 
 `spirv_arithmetic_test` has a case for each of them, and fails when this table and what DXP can emit
 aren't the same.
@@ -12,7 +12,7 @@ aren't the same.
 ## Differences that apply to many
 
 - **Types.** Registers of SM5 and integers of DXIL have no sign, SPIR-V's have. `Bitcast` with
-  `type: U32` or `I32` changes the type and nothing else. `UDiv`, `UMod`, `UDot` and the instructions with
+  `result_component_type: U32` or `I32` changes the type and nothing else. `UDiv`, `UMod`, `UDot` and the instructions with
   a carry need unsigned operands.
 - **Bools.** A comparison gives a bool, not SM5's mask of 0 or ~0. `Select(c, -1, 0)` makes the
   mask, `INotEqual(mask, 0)` the bool. `and` of a mask and a number is `Select(c, number, 0)`.

@@ -47,11 +47,11 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
 
 /// @brief Whether a value or one of its operands does something besides making a value: it writes memory or an output,
 /// orders or ends invocations. A rule with one doesn't have to replace anything.
-bool EmitHasEffect(const EmitValue& value, const dxp::ValidationContext& context);
+bool EmitHasEffect(const EmitOperand& value, const dxp::ValidationContext& context);
 /// @brief False for an instruction or a function without a result.
-bool EmitHasValue(const EmitValue& value, const dxp::ValidationContext& context);
+bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& context);
 
-/// @brief Checks an `op` that can be emitted and what it is given.
-std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed, bool grouped);
+/// @brief Checks an `opcode` that can be emitted and what it is given.
+std::expected<void, std::string> ValidateEmitOpcode(std::string_view op, size_t operands, bool typed, bool grouped);
 
 }  // namespace dxp::spirv::step::common

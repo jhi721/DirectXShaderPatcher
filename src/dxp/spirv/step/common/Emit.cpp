@@ -27,7 +27,7 @@ struct Signature {
   /// bool. They have the same type, and so has `s`, which is a scalar. Others have a type of their own: `c` a condition,
   /// `e` an integer, `n` an integer that is a scalar, `x` the same without a sign.
   std::string_view operands;
-  /// @brief `=` the operands' type, or a letter as above: then it has another one, of `type` unless it's bool. `U`, `F`
+  /// @brief `=` the operands' type, or a letter as above: then it has another one, of `result_component_type` unless it's bool. `U`, `F`
   /// and `D` are always 32 bit unsigned, 32 bit float and 64 bit float. `2`: a structure of two results.
   char result = '=';
   uint32_t takes = 0;  ///< The components of the operands that aren't scalars, 0 for any number, kVector for 2 to 4.
@@ -240,11 +240,11 @@ struct Effect {
   std::string_view op;
   size_t operands = 0;
   bool has_value = false;
-  std::expected<EmittedValue, std::string> (*make)(const EmitValue& value, const EmitContext& ctx) = nullptr;
+  std::expected<EmittedValue, std::string> (*make)(const EmitOperand& value, const EmitContext& ctx) = nullptr;
 };
 
 constexpr Effect kEffects[] = {
-    {.op = "Nop", .make = [](const EmitValue&, const EmitContext& ctx) -> std::expected<EmittedValue, std::string> {
+    {.op = "Nop", .make = [](const EmitOperand&, const EmitContext& ctx) -> std::expected<EmittedValue, std::string> {
        ctx.program.Insert(ctx.before, SpvOpNop, 0, {}, ctx.owner);
        return EmittedValue{};
      }},
@@ -376,22 +376,22 @@ SpvCapability CapabilityOfGroup(uint32_t opcode) {
 
 bool IsDerivative(uint32_t opcode) { return opcode >= SpvOpDPdx && opcode <= SpvOpFwidthCoarse; }
 
-EmitValue MakeOp(std::string op, std::vector<EmitValue> operands, std::optional<ComponentType> type = std::nullopt) {
-  EmitValue value;
-  value.type = type;
-  value.op = std::move(op);
+EmitOperand MakeOp(std::string op, std::vector<EmitOperand> operands, std::optional<ComponentType> type = std::nullopt) {
+  EmitOperand value;
+  value.result_component_type = type;
+  value.opcode = std::move(op);
   value.operands = std::move(operands);
   return value;
 }
 
-EmitValue MakeNumber(double number) {
-  EmitValue value;
+EmitOperand MakeNumber(double number) {
+  EmitOperand value;
   value.constant = number;
   return value;
 }
 
-EmitValue MakeCapture(std::string name) {
-  EmitValue value;
+EmitOperand MakeCapture(std::string name) {
+  EmitOperand value;
   value.capture = std::move(name);
   return value;
 }
@@ -401,28 +401,28 @@ struct Group {
   std::string_view name;
   ComponentType type = ComponentType::Invalid;  ///< Of the operands.
   size_t operands = 0;
-  EmitValue (*make)() = nullptr;  ///< Of the operands, as the captures `a` and `b`.
+  EmitOperand (*make)() = nullptr;  ///< Of the operands, as the captures `a` and `b`.
 };
 
 /// @brief Both results of D3D's udiv are ~0 for a divisor of 0.
 template <SpvOp Opcode>
-EmitValue MakeDivision() {
-  const EmitValue is_zero = MakeOp("IEqual", {MakeCapture("b"), MakeNumber(0.0)});
-  const EmitValue divisor = MakeOp("Select", {is_zero, MakeNumber(1.0), MakeCapture("b")});
+EmitOperand MakeDivision() {
+  const EmitOperand is_zero = MakeOp("IEqual", {MakeCapture("b"), MakeNumber(0.0)});
+  const EmitOperand divisor = MakeOp("Select", {is_zero, MakeNumber(1.0), MakeCapture("b")});
   return MakeOp("Select", {is_zero, MakeNumber(4294967295.0), MakeOp(Opcode == SpvOpUDiv ? "UDiv" : "UMod", {MakeCapture("a"), divisor})});
 }
 
 constexpr Group kGroups[] = {
     // Clamped to the last floats in range, as the integers' own limits aren't floats. NaN becomes 0.
     {"ftoi", ComponentType::F32, 1, [] {
-       const EmitValue inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(-2147483648.0), MakeNumber(2147483520.0)});
-       const EmitValue above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(2147483648.0)});
-       const EmitValue number = MakeOp("Select", {above, MakeNumber(2147483647.0), MakeOp("ConvertFToS", {inside}, ComponentType::I32)});
+       const EmitOperand inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(-2147483648.0), MakeNumber(2147483520.0)});
+       const EmitOperand above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(2147483648.0)});
+       const EmitOperand number = MakeOp("Select", {above, MakeNumber(2147483647.0), MakeOp("ConvertFToS", {inside}, ComponentType::I32)});
        return MakeOp("Select", {MakeOp("IsNan", {MakeCapture("a")}), MakeNumber(0.0), number});
      }},
     {"ftou", ComponentType::F32, 1, [] {
-       const EmitValue inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(0.0), MakeNumber(4294967040.0)});
-       const EmitValue above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(4294967296.0)});
+       const EmitOperand inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(0.0), MakeNumber(4294967040.0)});
+       const EmitOperand above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(4294967296.0)});
        return MakeOp("Select", {above, MakeNumber(4294967295.0), MakeOp("ConvertFToU", {inside}, ComponentType::U32)});
      }},
     {"udiv", ComponentType::U32, 2, MakeDivision<SpvOpUDiv>},
@@ -435,14 +435,14 @@ const Group* FindGroup(std::string_view name) {
 }
 
 /// @brief A constant that gets the type of what it is used with.
-bool IsUntyped(const EmitValue& value) { return value.constant && !value.type; }
+bool IsUntyped(const EmitOperand& value) { return value.constant && !value.component_type; }
 
-std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx);
 
 /// @brief The value, or a constant of this type.
-std::expected<EmittedValue, std::string> EmitAs(const EmitValue& value, uint32_t scalar, const EmitContext& ctx) {
+std::expected<EmittedValue, std::string> EmitAs(const EmitOperand& value, uint32_t scalar, const EmitContext& ctx) {
   if (!IsUntyped(value)) return Emit(value, ctx);
-  const auto numbers = ResolveConstant(*value.constant, ctx.execution.variables);
+  const auto numbers = ResolveConstantValues(*value.constant, ctx.execution.variables);
   if (!numbers) return std::unexpected(numbers.error());
   return MakeConstant(ctx.program, *numbers, scalar);
 }
@@ -454,24 +454,25 @@ std::expected<const AddedResource*, std::string> FindAdded(const std::string& ha
 }
 
 /// @brief The numbers of an input, or of a cbuffer's field.
-std::expected<EmittedValue, std::string> EmitResource(const EmitValue& value, const EmitContext& ctx) {
-  const auto resource = FindAdded(value.resource, ctx);
+std::expected<EmittedValue, std::string> EmitResource(const EmitOperand& value, const EmitContext& ctx) {
+  const std::string& handle = value.cbuffer_field ? value.cbuffer_field->handle : value.handle;
+  const auto resource = FindAdded(handle, ctx);
   if (!resource) return std::unexpected(resource.error());
   ShaderProgram& program = ctx.program;
   const auto load = [&](uint32_t type, uint32_t pointer) {
     const uint32_t id = program.Insert(ctx.before, SpvOpLoad, type, {pointer}, ctx.owner);
     return EmittedValue{.components = program.ComponentsOf(id), .scalar = program.ShapeOf(type)->scalar};
   };
-  if ((*resource)->binding_class == BindingClass::Input && value.field.empty()) {
+  if ((*resource)->binding_class == BindingClass::Input && !value.cbuffer_field) {
     if ((*resource)->path.empty()) return load((*resource)->type, (*resource)->variable);
     std::vector<uint32_t> operands = {(*resource)->variable};
     for (const uint32_t index : (*resource)->path) operands.push_back(program.AddConstant(program.AddType(SpvOpTypeInt, {32, 0}), index));
     return load((*resource)->type, program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {(*resource)->storage, (*resource)->type}), std::move(operands), ctx.owner));
   }
-  if ((*resource)->binding_class != BindingClass::CBuffer) return std::unexpected(std::format("'{}' has no value of its own", value.resource));
+  if ((*resource)->binding_class != BindingClass::CBuffer || !value.cbuffer_field) return std::unexpected(std::format("'{}' has no value of its own", handle));
   const std::vector<dxp::CBufferField>& fields = (*resource)->layout.fields;
-  const auto field = std::ranges::find(fields, value.field, &dxp::CBufferField::name);
-  if (field == fields.end()) return std::unexpected(std::format("'{}' has no field '{}'", value.resource, value.field));
+  const auto field = std::ranges::find(fields, value.cbuffer_field->field, &dxp::CBufferField::name);
+  if (field == fields.end()) return std::unexpected(std::format("'{}' has no field '{}'", handle, value.cbuffer_field->field));
   const uint32_t member = static_cast<uint32_t>(field - fields.begin());
   const std::array path = {member};
   const uint32_t type = program.TypeAt((*resource)->type, path);
@@ -480,21 +481,21 @@ std::expected<EmittedValue, std::string> EmitResource(const EmitValue& value, co
   return load(type, program.Insert(ctx.before, SpvOpAccessChain, pointer, {(*resource)->variable, index}, ctx.owner));
 }
 
-std::expected<EmittedValue, std::string> EmitImageRead(const EmitValue& value, const ImageRead& read, const EmitContext& ctx) {
+std::expected<EmittedValue, std::string> EmitImageRead(const EmitOperand& value, const ImageRead& read, const EmitContext& ctx) {
   ShaderProgram& program = ctx.program;
-  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.op, reason)); };
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
   const auto load = [&](size_t operand, BindingClass wanted) -> std::expected<const AddedResource*, std::string> {
-    const EmitValue& handle = value.operands[operand];
-    if (handle.resource.empty()) return fail(std::format("operand {} isn't a resource", operand));
-    const auto resource = FindAdded(handle.resource, ctx);
+    const std::string& handle = value.operands[operand].handle;
+    if (handle.empty()) return fail(std::format("operand {} isn't a resource", operand));
+    const auto resource = FindAdded(handle, ctx);
     if (!resource) return fail(resource.error());
-    if ((*resource)->binding_class != wanted) return fail(std::format("'{}' isn't a {}", handle.resource, wanted == BindingClass::Texture ? "texture" : "sampler"));
+    if ((*resource)->binding_class != wanted) return fail(std::format("'{}' isn't a {}", handle, wanted == BindingClass::Texture ? "texture" : "sampler"));
     return *resource;
   };
   const auto texture = load(0, BindingClass::Texture);
   if (!texture) return std::unexpected(texture.error());
   const dxp::sm6::ResourceKind kind = *(*texture)->kind;
-  if (kind == dxp::sm6::ResourceKind::Texture2DMS || kind == dxp::sm6::ResourceKind::Texture2DMSArray || kind == dxp::sm6::ResourceKind::TypedBuffer) return fail(std::format("'{}' has no levels of detail", value.operands[0].resource));
+  if (kind == dxp::sm6::ResourceKind::Texture2DMS || kind == dxp::sm6::ResourceKind::Texture2DMSArray || kind == dxp::sm6::ResourceKind::TypedBuffer) return fail(std::format("'{}' has no levels of detail", value.operands[0].handle));
   const bool explicit_lod = value.operands.size() == (read.samples ? 4U : 3U);
   if (read.samples && !explicit_lod && !program.IsPixelShader()) return fail("only a pixel shader has an implicit level of detail");
   if (read.samples && program.ScalarType((*texture)->scalar) != ComponentType::F32) return fail("a texture of integers can't be sampled");
@@ -524,13 +525,13 @@ std::expected<EmittedValue, std::string> EmitImageRead(const EmitValue& value, c
     if (!lod) return std::unexpected(lod.error());
     operands.insert(operands.end(), {SpvImageOperandsLodMask, *lod});
   }
-  const uint32_t id = program.Insert(ctx.before, FindInstructionInfo(value.op)->opcode, program.AddVectorType((*texture)->scalar, 4), std::move(operands), ctx.owner);
+  const uint32_t id = program.Insert(ctx.before, FindInstructionInfo(value.opcode)->opcode, program.AddVectorType((*texture)->scalar, 4), std::move(operands), ctx.owner);
   return EmittedValue{.components = program.ComponentsOf(id), .scalar = (*texture)->scalar};
 }
 
 /// @brief One vector of all components. It is only made where it's used.
-std::expected<EmittedValue, std::string> EmitConstruct(const EmitValue& value, const EmitContext& ctx) {
-  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.op, reason)); };
+std::expected<EmittedValue, std::string> EmitConstruct(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
   std::vector<std::optional<EmittedValue>> parts(value.operands.size());
   uint32_t scalar = 0;
   for (size_t i = 0; i < parts.size(); ++i) {
@@ -541,7 +542,7 @@ std::expected<EmittedValue, std::string> EmitConstruct(const EmitValue& value, c
     if (part->scalar != scalar) return fail("its operands have different types");
     parts[i] = std::move(*part);
   }
-  if (scalar == 0) return fail("all of its operands are constants, give one a type");
+  if (scalar == 0) return fail("all of its operands are constants, give one a component_type");
   EmittedValue vector{.scalar = scalar, .constant = true};
   for (size_t i = 0; i < parts.size(); ++i) {
     if (!parts[i]) {
@@ -557,17 +558,17 @@ std::expected<EmittedValue, std::string> EmitConstruct(const EmitValue& value, c
 }
 
 /// @brief Puts constants that a call passes without a type where the function uses them, as they get their type there.
-void PassConstants(EmitValue& value, const std::map<std::string, const EmitValue*>& constants) {
-  for (EmitValue& operand : value.operands) PassConstants(operand, constants);
+void PassConstants(EmitOperand& value, const std::map<std::string, const EmitOperand*>& constants) {
+  for (EmitOperand& operand : value.operands) PassConstants(operand, constants);
   const auto constant = value.capture.empty() ? constants.end() : constants.find(value.capture);
   if (constant != constants.end()) value = *constant->second;
 }
 
-std::expected<EmittedValue, std::string> EmitFunction(const EmitValue& value, const EmitContext& ctx) {
-  const auto found = ctx.execution.functions.find(value.function);
-  if (found == ctx.execution.functions.end()) return std::unexpected(std::format("the function '{}' wasn't declared, its step didn't run", value.function));
+std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, const EmitContext& ctx) {
+  const auto found = ctx.execution.functions.find(value.function_name);
+  if (found == ctx.execution.functions.end()) return std::unexpected(std::format("the function '{}' wasn't declared, its step didn't run", value.function_name));
   const DeclareFunctionStep& function = *found->second;
-  std::map<std::string, const EmitValue*> constants;
+  std::map<std::string, const EmitOperand*> constants;
   std::map<std::string, EmittedValue> values;
   for (size_t i = 0; i < value.operands.size(); ++i) {
     if (IsUntyped(value.operands[i])) {
@@ -581,29 +582,29 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitValue& value, co
   EmitContext body = ctx;
   // Validation has checked the names.
   body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
-  const auto emit = [&](EmitValue inner) -> std::expected<EmittedValue, std::string> {
+  const auto emit = [&](EmitOperand inner) -> std::expected<EmittedValue, std::string> {
     PassConstants(inner, constants);
     auto emitted = Emit(inner, body);
     if (!emitted) return std::unexpected(std::format("in '{}': {}", function.name, emitted.error()));
     return emitted;
   };
-  for (const EmitPattern& pattern : function.emit) {
+  for (const EmitPattern& pattern : function.emits) {
     auto emitted = emit(pattern);
     if (!emitted) return emitted;
     if (!pattern.name.empty()) values.emplace(pattern.name, std::move(*emitted));
   }
-  return IsEmpty(function.result) ? EmittedValue{} : emit(function.result);
+  return IsEmpty(function.return_value) ? EmittedValue{} : emit(function.return_value);
 }
 
-std::expected<EmittedValue, std::string> EmitGroup(const EmitValue& value, const Group& group, const EmitContext& ctx) {
+std::expected<EmittedValue, std::string> EmitGroup(const EmitOperand& value, const Group& group, const EmitContext& ctx) {
   constexpr std::array kNames = {"a", "b"};
   std::map<std::string, EmittedValue> values;
   for (size_t i = 0; i < value.operands.size(); ++i) {
-    EmitValue operand = value.operands[i];
-    if (IsUntyped(operand)) operand.type = group.type;
+    EmitOperand operand = value.operands[i];
+    if (IsUntyped(operand)) operand.component_type = group.type;
     auto emitted = Emit(operand, ctx);
     if (!emitted) return emitted;
-    if (ctx.program.ScalarType(emitted->scalar) != group.type) return std::unexpected(std::format("can't emit '{}': operand {} has the wrong type", value.op, i));
+    if (ctx.program.ScalarType(emitted->scalar) != group.type) return std::unexpected(std::format("can't emit '{}': operand {} has the wrong type", value.opcode, i));
     values.emplace(kNames[i], std::move(*emitted));
   }
   EmitContext body = ctx;
@@ -626,21 +627,21 @@ std::expected<EmittedValue, std::string> EmitPair(uint32_t opcode, std::vector<u
   return pair;
 }
 
-std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const EmitContext& ctx) {
+std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const EmitContext& ctx) {
   // As D3D's: NaN becomes 0.
-  if (value.op == "saturate") return EmitOp(MakeOp("GLSL.NClamp", {value.operands[0], MakeNumber(0.0), MakeNumber(1.0)}), ctx);
-  if (value.op == "mad") return EmitOp(MakeOp("FAdd", {MakeOp("FMul", {value.operands[0], value.operands[1]}), value.operands[2]}), ctx);
+  if (value.opcode == "saturate") return EmitOp(MakeOp("GLSL.NClamp", {value.operands[0], MakeNumber(0.0), MakeNumber(1.0)}), ctx);
+  if (value.opcode == "mad") return EmitOp(MakeOp("FAdd", {MakeOp("FMul", {value.operands[0], value.operands[1]}), value.operands[2]}), ctx);
 
-  if (const Group* group = FindGroup(value.op)) return EmitGroup(value, *group, ctx);
-  if (value.op == kConstruct) return EmitConstruct(value, ctx);
-  if (const ImageRead* read = FindImageRead(value.op)) return EmitImageRead(value, *read, ctx);
-  if (const Effect* effect = FindEffect(value.op)) return effect->make(value, ctx);
+  if (const Group* group = FindGroup(value.opcode)) return EmitGroup(value, *group, ctx);
+  if (value.opcode == kConstruct) return EmitConstruct(value, ctx);
+  if (const ImageRead* read = FindImageRead(value.opcode)) return EmitImageRead(value, *read, ctx);
+  if (const Effect* effect = FindEffect(value.opcode)) return effect->make(value, ctx);
 
   ShaderProgram& program = ctx.program;
-  const Signature& signature = *FindSignature(value.op);
-  const InstructionInfo& info = *FindInstructionInfo(value.op);
+  const Signature& signature = *FindSignature(value.opcode);
+  const InstructionInfo& info = *FindInstructionInfo(value.opcode);
   const uint32_t opcode = info.opcode;
-  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.op, reason)); };
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
   const bool has_groups = program.MajorVersion() > 1 || program.MinorVersion() >= 3;
   if (info.IsOfGroup() && !has_groups) return fail(std::format("it needs SPIR-V 1.3, the module has {}.{}", program.MajorVersion(), program.MinorVersion()));
 
@@ -659,7 +660,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
     if (!IsOfKind(program.ScalarType(operand->scalar), kind)) return fail(std::format("operand {} has the wrong type", i));
     operands[i] = std::move(*operand);
   }
-  if (scalar == 0 && !operands.empty()) return fail("all of its operands are constants, give one a type");
+  if (scalar == 0 && !operands.empty()) return fail("all of its operands are constants, give one a component_type");
   const ComponentType type = operands.empty() ? ComponentType::Invalid : program.ScalarType(scalar);
   for (size_t i = 0; i < operands.size(); ++i) {
     if (operands[i]) continue;
@@ -692,7 +693,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   if (IsDerivative(opcode) && !program.IsPixelShader()) return fail("only a pixel shader has derivatives");
   if (opcode == SpvOpGroupNonUniformBroadcast || opcode == SpvOpGroupNonUniformQuadBroadcast || opcode == SpvOpGroupNonUniformQuadSwap) {
     // The program doesn't have the recipe's own constants yet.
-    const auto index = value.operands[1].constant ? ResolveConstant(*value.operands[1].constant, ctx.execution.variables)->at(0) : program.ConstantValue(operands[1]->components[0]);
+    const auto index = value.operands[1].constant ? ResolveConstantValues(*value.operands[1].constant, ctx.execution.variables)->at(0) : program.ConstantValue(operands[1]->components[0]);
     const bool is_swap = opcode == SpvOpGroupNonUniformQuadSwap;
     if (!index && !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5))) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
     const double most = is_swap ? 2.0 : 3.0;
@@ -706,7 +707,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
     if (signature.result == 'F') wanted = ComponentType::F32;
     if (signature.result == 'D') wanted = ComponentType::F64;
     if (NeedsType(signature.result)) {
-      wanted = *value.type;
+      wanted = *value.result_component_type;
       if (!IsOfKind(wanted, signature.result)) return fail("its type doesn't fit");
     }
     if (opcode == SpvOpBitcast && BitsOf(wanted) != BitsOf(type)) return fail("its type has another size");
@@ -736,20 +737,20 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   return EmittedValue{.components = program.ComponentsOf(id), .scalar = result};
 }
 
-std::expected<EmittedValue, std::string> EmitWhole(const EmitValue& value, const EmitContext& ctx) {
-  if (!value.op.empty()) return EmitOp(value, ctx);
-  if (!value.function.empty()) return EmitFunction(value, ctx);
-  if (!value.resource.empty()) return EmitResource(value, ctx);
+std::expected<EmittedValue, std::string> EmitWhole(const EmitOperand& value, const EmitContext& ctx) {
+  if (!value.opcode.empty()) return EmitOp(value, ctx);
+  if (!value.function_name.empty()) return EmitFunction(value, ctx);
+  if (!value.handle.empty() || value.cbuffer_field) return EmitResource(value, ctx);
   if (!value.capture.empty()) return ctx.resolve(value.capture);
-  if (!value.type) return std::unexpected("a constant that isn't an operand needs a type");
-  const auto numbers = ResolveConstant(*value.constant, ctx.execution.variables);
+  if (!value.component_type) return std::unexpected("a constant that isn't an operand needs a component_type");
+  const auto numbers = ResolveConstantValues(*value.constant, ctx.execution.variables);
   if (!numbers) return std::unexpected(numbers.error());
-  const auto scalar = FindOrAddType(ctx.program, *value.type);
+  const auto scalar = FindOrAddType(ctx.program, *value.component_type);
   if (!scalar) return std::unexpected(scalar.error());
   return MakeConstant(ctx.program, *numbers, *scalar);
 }
 
-std::expected<EmittedValue, std::string> Emit(const EmitValue& value, const EmitContext& ctx) {
+std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx) {
   auto emitted = EmitWhole(value, ctx);
   if (!emitted || value.components.empty()) return emitted;
   std::vector<Component> picked;
@@ -776,13 +777,13 @@ std::expected<EmitResult, std::string> EmitInstruction(const EmitPattern& patter
   return result;
 }
 
-bool EmitHasEffect(const EmitValue& value, const dxp::ValidationContext& context) {
-  return FindEffect(value.op) != nullptr || context.output_writing_functions.contains(value.function) || std::ranges::any_of(value.operands, [&](const EmitValue& operand) { return EmitHasEffect(operand, context); });
+bool EmitHasEffect(const EmitOperand& value, const dxp::ValidationContext& context) {
+  return FindEffect(value.opcode) != nullptr || context.output_writing_functions.contains(value.function_name) || std::ranges::any_of(value.operands, [&](const EmitOperand& operand) { return EmitHasEffect(operand, context); });
 }
 
-bool EmitHasValue(const EmitValue& value, const dxp::ValidationContext& context) {
-  if (!value.function.empty()) return !context.void_functions.contains(value.function);
-  const Effect* effect = FindEffect(value.op);
+bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& context) {
+  if (!value.function_name.empty()) return !context.void_functions.contains(value.function_name);
+  const Effect* effect = FindEffect(value.opcode);
   return effect == nullptr || effect->has_value;
 }
 
@@ -795,7 +796,7 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
   return ctx.program.AddConstantVector(ctx.program.AddVectorType(value.scalar, width), std::move(ids));
 }
 
-std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed, bool grouped) {
+std::expected<void, std::string> ValidateEmitOpcode(std::string_view op, size_t operands, bool typed, bool grouped) {
   size_t wanted = 0;
   bool needs_type = false;
   bool has_value = true;
@@ -820,8 +821,8 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
     return std::unexpected(std::format("'{}' can't be emitted", op));
   }
   if (operands != wanted) return std::unexpected(std::format("'{}' has {} operands, not {}", op, wanted, operands));
-  if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a type" : has_value ? "has the type of its operands"
-                                                                                                                     : "has no result, so it has no type"));
+  if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a result_component_type" : has_value ? "has the type of its operands"
+                                                                                                                                      : "has no result, so it has no type"));
   const InstructionInfo* info = FindInstructionInfo(op);
   const bool needs_group = info != nullptr && info->HasGroupOperation();
   if (grouped != needs_group) return std::unexpected(std::format("'{}' {} group_operation", op, needs_group ? "needs a" : "has no"));

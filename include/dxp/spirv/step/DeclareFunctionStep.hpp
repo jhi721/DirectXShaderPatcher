@@ -20,8 +20,8 @@ struct DeclareFunctionStep {
   bool required = true;
   std::optional<ConditionNode> condition;
   std::vector<std::string> params;
-  std::vector<EmitPattern> emit;  ///< Without `replace_captured`.
-  EmitValue result;               ///< `return` in YAML.
+  std::vector<EmitPattern> emits;  ///< Without `replace_captured`.
+  EmitOperand return_value;        ///< `return` in YAML.
 };
 
 }  // namespace dxp::spirv::step

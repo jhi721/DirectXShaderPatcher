@@ -13,5 +13,5 @@ steps:
   - kind: apply_rule
     name: touch
     rule:
-      match: { op: Label }
-      emit: [{ op: Nop }]
+      match: { opcode: Label }
+      emit: [{ opcode: Nop }]

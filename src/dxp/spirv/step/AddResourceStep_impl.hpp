@@ -23,9 +23,9 @@ std::expected<void, std::string> Validate(const AddResourceStep& step, Validatio
 std::string DescribeOutcome(const AddResourceStep& step, const dxp::AddResourceResults& results, const ExecutionContext& ctx);
 
 /// @brief Shader-facing type of a declaration, as reported in bindings and declarations.
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Texture& texture);
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Uav& uav);
-dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::CBuffer& cbuffer);
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::TextureDecl& texture);
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::UavDecl& uav);
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::CBufferDecl& cbuffer);
 /// @brief The step's descriptors, without its inputs and outputs.
 std::vector<dxp::ResourceDeclaration> Declarations(const AddResourceStep& step);
 /// @brief Registers this step's cbuffer layouts for the fields that later steps read.
@@ -84,8 +84,8 @@ struct AddResourceData {
   std::vector<Uav> uavs;
   std::vector<CBuffer> cbuffers;
   std::vector<Sampler> samplers;
-  std::vector<AddResourceStep::Input> inputs;
-  std::vector<AddResourceStep::Output> outputs;
+  std::vector<AddResourceStep::InputDecl> inputs;
+  std::vector<AddResourceStep::OutputDecl> outputs;
 
   [[nodiscard]] auto Compile() const -> std::expected<AddResourceStep, std::string>;
 };

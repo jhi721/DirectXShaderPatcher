@@ -42,7 +42,7 @@ inline std::string Rule(const std::string& rule, const std::string& mode = "matc
   return "version: 1\n" + (env.empty() ? "" : "env: {" + env + "}\n") + "steps:\n  - kind: apply_rule\n    name: rule\n    match_mode: " + mode + "\n    rule:\n" + rule;
 }
 
-inline const std::string kSum = "      match: {op: FAdd, capture: sum, operands: [{capture: color}]}\n";
+inline const std::string kSum = "      match: {opcode: FAdd, capture: sum, operands: [{capture: color}]}\n";
 
 inline std::expected<RecipeReport, std::string> Run(const std::string& yaml, const Bytes& module, const PatchOptions& options = {}) {
   const auto recipe = Recipe::ParseFromText(yaml);

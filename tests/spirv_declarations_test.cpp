@@ -24,7 +24,7 @@ using dxp::ComponentType;
 namespace {
 
 /// @brief Changes any shader without an effect, as a recipe that only declares something leaves the module as it is.
-std::string Touch(const std::string& instruction) { return "  - kind: apply_rule\n    name: touch\n    rewrite_mode: after\n    rule:\n      match: {op: " + instruction + "}\n      emit: [{op: Nop}]\n"; }
+std::string Touch(const std::string& instruction) { return "  - kind: apply_rule\n    name: touch\n    rewrite_mode: after\n    rule:\n      match: {opcode: " + instruction + "}\n      emit: [{opcode: Nop}]\n"; }
 
 /// @brief Only the step that adds.
 std::string Adds(const std::string& added, const std::string& env = "luma_set: 7") {
@@ -182,11 +182,11 @@ void CheckReads() {
     Check(report->modified && Matches(*report, 1) == 1, what + ": the rule matches");
     CheckValid(report->output_bytes, what);
   };
-  const auto fetch = [](const std::string& components) { return "op: ImageFetch, operands: [{resource: it}, {op: ConvertFToS, type: I32, operands: [{capture: sum, components: " + components + "}]}, {constant: 0}]"; };
+  const auto fetch = [](const std::string& components) { return "opcode: ImageFetch, operands: [{handle: it}, {opcode: ConvertFToS, result_component_type: I32, operands: [{capture: sum, components: " + components + "}]}, {constant: 0}]"; };
   for (const spv_target_env version : kVersions) {
     const Bytes module = Assemble(kPixel, version);
     for (const auto& [kind, components] : {std::pair("Texture1D", "x"), {"Texture1DArray", "xy"}, {"Texture2D", "xy"}, {"Texture2DArray", "xyz"}, {"Texture3D", "xyz"}}) check(recipe(kind, fetch(components)), module, std::string("a fetch from a ") + kind);
-    check(recipe("TextureCubeArray", "op: ImageSampleImplicitLod, operands: [{resource: it}, {resource: s}, {capture: sum}]"), module, "a sample of a cube array");
+    check(recipe("TextureCubeArray", "opcode: ImageSampleImplicitLod, operands: [{handle: it}, {handle: s}, {capture: sum}]"), module, "a sample of a cube array");
     for (const char* kind : {"Texture2DMS", "Texture2DMSArray", "TypedBuffer"}) CheckError(recipe(kind, fetch("xy")), module, "'it' has no levels of detail");
     for (const char* kind : {"RawBuffer", "StructuredBuffer, stride: 16"}) CheckError(recipe(kind, fetch("x")), module, "'it' isn't a texture");
   }
@@ -475,7 +475,7 @@ void CheckReuse() {
   Check(Count(twice.text, "BuiltIn FragDepth") == 1 && Count(twice.text, "DepthReplacing") == 1, "FragDepth is added once");
 
   // The mask is an array: its first element is the input.
-  const std::string read = kSum + "      emit: [{op: FMul, operands: [{capture: sum}, {op: ConvertUToF, type: F32, operands: [{resource: mask}]}], replace_captured: sum}]\n";
+  const std::string read = kSum + "      emit: [{opcode: FMul, operands: [{capture: sum}, {opcode: ConvertUToF, result_component_type: F32, operands: [{handle: mask}]}], replace_captured: sum}]\n";
   const std::string wanted = Added(R"(%element = OpAccessChain %in_uint %mask %n0
 %bits = OpLoad %uint %element
 %number = OpConvertUToF %float %bits
@@ -591,7 +591,7 @@ void CheckLocations() {
   CheckError(Adds("    inputs: [{handle: a, location: 1}]\n"), Assemble(kCompute), "'a': a location can be added to vertex and pixel shaders only");
 
   // Reading an added location, and one the shader has.
-  const std::string rule = kSum + "      emit: [{op: FMul, operands: [{resource: own}, {resource: more}], replace_captured: sum}]\n";
+  const std::string rule = kSum + "      emit: [{opcode: FMul, operands: [{handle: own}, {handle: more}], replace_captured: sum}]\n";
   const std::string wanted = Added("%m = OpLoad %vec4 %more\n%all = OpFMul %vec4 %input %m\nOpStore %out %all\n", "%more = OpVariable %in_pointer Input\n", "OpDecorate %more Location 2\n", " %more");
   CheckSame(Additions("    inputs: [{handle: own, location: 0}, {handle: more, location: 2}]\n", rule), module, Assemble(wanted), "an input at a location", {}, 1, 1);
 
@@ -614,7 +614,7 @@ void CheckLocations() {
     Check(Count(Add(Adds(std::format("    inputs: [{{handle: a, {}}}]\n", free)), blocks, what).text, "%a = OpVariable") == 1, what);
   }
   CheckBroken(Adds("    textures: [{handle: t}, {handle: raw, kind: RawBuffer}]\n    inputs: [{handle: a, location: 6}, {handle: b, built_in: SampleMask}, {handle: c, location: 7}]\n    outputs: [{handle: d, built_in: FragDepth}]\n"), blocks);
-  const std::string column = kSum + "      emit: [{op: FMul, operands: [{capture: sum}, {resource: column}], replace_captured: sum}]\n";
+  const std::string column = kSum + "      emit: [{opcode: FMul, operands: [{capture: sum}, {handle: column}], replace_captured: sum}]\n";
   const std::string column_wanted = "%column_pointer = OpAccessChain %in_pointer %block %n2 %n1\n%column = OpLoad %vec4 %column_pointer\n%all = OpFMul %vec4 %color %column\nOpStore %out %all\n";
   CheckSame(Additions("    inputs: [{handle: column, location: 6}]\n", column), blocks, Assemble(Replaced(block, "OpStore %out %color\n", column_wanted)), "a column of a matrix in a block", {}, 1, 1);
 }

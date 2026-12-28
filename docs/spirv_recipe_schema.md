@@ -46,12 +46,12 @@ steps:
     match_mode: match_all
     rule:
       match:
-        op: GLSL.Pow
+        opcode: GLSL.Pow
         capture: encoded
         operands: [{ capture: color }, { constant: 2.2 }]
       emit:
-        - { name: scaled, op: FMul, operands: [{ capture: color }, { constant: 0.5 }] }
-        - { op: GLSL.Pow, operands: [{ capture: scaled }, { constant: 2.4 }], replace_captured: encoded }
+        - { name: scaled, opcode: FMul, operands: [{ capture: color }, { constant: 0.5 }] }
+        - { opcode: GLSL.Pow, operands: [{ capture: scaled }, { constant: 2.4 }], replace_captured: encoded }
 ```
 
 | field | meaning |
@@ -63,11 +63,11 @@ steps:
 
 ### Names of instructions
 
-`op` is the name of a SPIR-V instruction without its `Op` (`FMul`,
+`opcode` is the name of a SPIR-V instruction without its `Op` (`FMul`,
 `ImageSampleImplicitLod`), or `GLSL.` and the name of a function of
 GLSL.std.450 (`GLSL.Exp2`). Some names stand for what compilers use for the same:
 
-| op | operands | matches | emits |
+| opcode | operands | matches | emits |
 |---|---|---|---|
 | `saturate` | value | `FClamp`/`NClamp` to 0 and 1, and both orders of min and max | `GLSL.NClamp`: as in D3D, NaN becomes 0 |
 | `mad` | a, b, c | `Fma`, and `FAdd` of an `FMul` | `FMul` and `FAdd` |
@@ -82,9 +82,9 @@ SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
 
 | key | meaning |
 |---|---|
-| `op` | what calculates the value; without it any value fits |
+| `opcode` | what calculates the value; without it any value fits |
 | `operands` | patterns for the first operands, the others are ignored. Two that can change places (`FMul`, `FAdd`, ...) match either way |
-| `group_operation` | which values of its [wave](spirv_arithmetic.md#waves-and-quads) the `op` takes: `reduce`, `inclusive_scan` or `exclusive_scan`. Without it any matches. The scope isn't an operand of a pattern |
+| `group_operation` | which values of its [wave](spirv_arithmetic.md#waves-and-quads) the `opcode` takes: `reduce`, `inclusive_scan` or `exclusive_scan`. Without it any matches. The scope isn't an operand of a pattern |
 | `constant` | a number, the name of an `env` variable, or a list of 1 to 4 of them, one for each component. Compared at the precision of the module's type |
 | `resource` | what a descriptor has, or a pointer to it, see [resources](#resources) |
 | `input`, `output` | an input or output of the shader, or a pointer to it, see [inputs and outputs](#inputs-and-outputs) |
@@ -131,9 +131,9 @@ doesn't depend on how the compiler splits the buffer into members:
 
 ```yaml
 match:
-  op: FMul
+  opcode: FMul
   operands:
-    - { op: ImageSampleImplicitLod, operands: [{ resource: { set: 0, binding: 3 } }] }
+    - { opcode: ImageSampleImplicitLod, operands: [{ resource: { set: 0, binding: 3 } }] }
     - { resource: { set: 0, binding: 0, offset: [16, 20, 24] }, capture: tint } # cb0[1].xyz
 ```
 
@@ -142,7 +142,7 @@ between shaders:
 
 ```yaml
 match:
-  op: ImageSampleExplicitLod
+  opcode: ImageSampleExplicitLod
   capture: graded
   operands: [{ resource: { resource_kind: Texture3D, element_type: F32 }, capture: lut }]
 ```
@@ -195,7 +195,7 @@ An output is mostly the pointer of a `Store`:
 
 ```yaml
 match:
-  op: Store
+  opcode: Store
   operands: [{ output: { built_in: Position } }, { capture: position }]
 ```
 
@@ -249,7 +249,7 @@ in the shader or in other components, keep the old one:
 ```yaml
 rule:
   match:
-    op: saturate
+    opcode: saturate
     capture: clamped
     operands: [{ capture: color }]
     feeds: { output: 0, components: xyz }
@@ -279,8 +279,8 @@ The matched instruction can be one without a result: a `Store`, an `ImageWrite`,
   match_mode: match_all
   rewrite_mode: before
   rule:
-    match: { op: Return, entry_point: true }
-    emit: [{ op: Nop }]
+    match: { opcode: Return, entry_point: true }
+    emit: [{ opcode: Nop }]
 ```
 
 - `entry_point: true` in `match` only takes instructions of the function that the shader
@@ -296,7 +296,7 @@ The matched instruction can be one without a result: a `Store`, an `ImageWrite`,
   call passes has to match in all of them, with `match_all`, and then changes the function
   once. Otherwise it is an error.
 - With `replace`, a matched instruction without a result is taken out when no entry has
-  `replace_captured`: `emit: [{ op: Nop }]` removes a store. With `replace_captured` it
+  `replace_captured`: `emit: [{ opcode: Nop }]` removes a store. With `replace_captured` it
   stays and gets the new value, and effects next to that need `before` or `after`.
   One that has both a result and an effect (an atomic, a call) always stays.
 - With `before` or `after`, a value that is also used earlier can't be replaced.
@@ -312,25 +312,25 @@ The matched instruction can be one without a result: a `Store`, an `ImageWrite`,
 
 ### `emit`
 
-Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` or
-`resource`.
+Each entry, and each operand, is one of `opcode`, `function`, `capture`,
+`constant`, `handle` or `cbuffer_field`.
 
 - `capture` is a captured value or the `name` of an earlier entry.
-- Operands need the same type; constants get it from the others. `type` is only for
-  conversions (`ConvertFToU`, `UConvert`, `Bitcast`, ...), which need it, and for constants
-  that aren't an operand. A type that isn't 32 bit has to be in the module already.
+- Operands need the same type; constants get it from the others. `result_component_type`
+  is only for conversions (`ConvertFToU`, `UConvert`, `Bitcast`, ...), which need it, and
+  `component_type` for constants that aren't an operand. A type that isn't 32 bit has to be in the module already.
 - Numbers and vectors can be mixed: a number is used for every component.
-- `components: zyx` takes these components of the value, also of an `op` or a `function`.
-- `resource` with `field` reads a field of an added cbuffer, without one it is an
-  added input. `function` calls a declared one, with `operands` for its parameters.
+- `components: zyx` takes these components of the value, also of an `opcode` or a `function`.
+- `cbuffer_field: {handle: settings, field: gain}` reads a whole field of an added cbuffer,
+  `handle` is an added input, and as an operand a texture or a sampler. `function` calls a declared one, with `operands` for its parameters.
 - The instructions of [this table](spirv_arithmetic.md) can be emitted. One with two results gives
   both as a value: `components: x` is the first, `y` the second. For example the high half of a
   product:
 
 ```yaml
 emit:
-  - { name: product, op: UMulExtended, operands: [{ capture: a }, { constant: 3435973837 }] }
-  - { op: ShiftRightLogical, operands: [{ capture: product, components: y }, { constant: 2 }], replace_captured: quotient }
+  - { name: product, opcode: UMulExtended, operands: [{ capture: a }, { constant: 3435973837 }] }
+  - { opcode: ShiftRightLogical, operands: [{ capture: product, components: y }, { constant: 2 }], replace_captured: quotient }
 ```
 
   Derivatives (`DPdxFine`, ...) are for pixel shaders only. An instruction of a
@@ -339,12 +339,12 @@ emit:
 
 ```yaml
 emit:
-  - { op: GroupNonUniformFMax, group_operation: reduce, operands: [{ capture: brightness }], replace_captured: brightest }
+  - { opcode: GroupNonUniformFMax, group_operation: reduce, operands: [{ capture: brightness }], replace_captured: brightest }
 ```
 
   These can be emitted too:
 
-| op | operands |
+| opcode | operands |
 |---|---|
 | `CompositeConstruct` | 2 to 4 numbers or vectors, for a vector of all of their components |
 | `ImageSampleImplicitLod` | an added texture, an added sampler, the coordinate. Pixel shaders only |
@@ -356,7 +356,7 @@ emit:
   without `name` and `replace_captured`, and a rule with one doesn't have to replace
   anything. They run at the matched instruction ([places](#places)) and always stay in the shader, with what they use:
 
-| op | operands |
+| opcode | operands |
 |---|---|
 | `Nop` | none. It does nothing, but shows where a rule matches |
 
@@ -402,11 +402,11 @@ steps:
   - kind: apply_rule
     name: grade
     rule:
-      match: { op: saturate, capture: clamped, feeds: { output: 0, components: xyz } }
+      match: { opcode: saturate, capture: clamped, feeds: { output: 0, components: xyz } }
       emit:
-        - { name: graded, op: ImageSampleExplicitLod, operands: [{ resource: lut }, { resource: linear_clamp }, { capture: clamped, components: xyz }, { constant: 0 }] }
-        - { name: tinted, op: FMul, operands: [{ capture: graded, components: xyz }, { resource: settings, field: tint }] }
-        - { op: CompositeConstruct, operands: [{ capture: tinted }, { capture: clamped, components: w }], replace_captured: clamped }
+        - { name: graded, opcode: ImageSampleExplicitLod, operands: [{ handle: lut }, { handle: linear_clamp }, { capture: clamped, components: xyz }, { constant: 0 }] }
+        - { name: tinted, opcode: FMul, operands: [{ capture: graded, components: xyz }, { cbuffer_field: { handle: settings, field: tint } }] }
+        - { opcode: CompositeConstruct, operands: [{ capture: tinted }, { capture: clamped, components: w }], replace_captured: clamped }
 ```
 
 | list | fields |
@@ -517,12 +517,12 @@ outputs:
   name: blend
   params: [a, b, factor]
   emit:
-    - { name: rest, op: FSub, operands: [{ constant: 1 }, { capture: factor }] }
-    - { name: first, op: FMul, operands: [{ capture: a }, { capture: rest }] }
-  return: { op: mad, operands: [{ capture: b }, { capture: factor }, { capture: first }] }
+    - { name: rest, opcode: FSub, operands: [{ constant: 1 }, { capture: factor }] }
+    - { name: first, opcode: FMul, operands: [{ capture: a }, { capture: rest }] }
+  return: { opcode: mad, operands: [{ capture: b }, { capture: factor }, { capture: first }] }
 ```
 
-`emit: [{function: blend, operands: [{capture: x}, {capture: y}, {constant: 0.5, type: F32}], ...}]`
+`emit: [{function: blend, operands: [{capture: x}, {capture: y}, {constant: 0.5, component_type: F32}], ...}]`
 calls it. The parameters are the only captures the function has, and they have no
 type: its instructions are made where it is called, so the same function works on
 numbers and vectors. It can call functions that are declared before it.

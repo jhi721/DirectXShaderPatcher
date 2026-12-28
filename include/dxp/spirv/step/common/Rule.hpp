@@ -68,11 +68,11 @@ struct InterfacePattern {
 ///
 /// Values are followed to where they are calculated: through copies, vectors that are taken apart and put together, and
 /// variables. So a pattern doesn't say how wide a value is, nor how its components travel.
-struct ValuePattern {
+struct OperandPattern {
   /// @brief A SPIR-V instruction without its "Op" ("FMul"), a function of GLSL.std.450 ("GLSL.Exp2"), or a group of
   /// instructions that compilers use for the same: "saturate" (operand: the value), "mad" (a, b, c), "constant" (any).
-  std::string op;
-  /// @brief Of the op. Without it any matches.
+  std::string opcode;
+  /// @brief Of the opcode. Without it any matches.
   std::optional<GroupOperation> group_operation;
   std::string capture;        ///< Names the value, for later steps too.
   std::string match_capture;  ///< It has to be this captured value.
@@ -80,7 +80,7 @@ struct ValuePattern {
   std::optional<ResourcePattern> resource;  ///< An image, a sampler, or a value of a buffer.
   std::optional<InterfacePattern> input;
   std::optional<InterfacePattern> output;  ///< Mostly the pointer of a Store.
-  std::vector<ValuePattern> operands;      ///< The first ones of the instruction. Two that can change places match either way.
+  std::vector<OperandPattern> operands;    ///< The first ones of the instruction. Two that can change places match either way.
 };
 
 /// @brief Restricts a match to what gets into an output of a pixel shader without another calculation in between.
@@ -90,39 +90,46 @@ struct FeedsPattern {
 };
 
 /// @brief The instruction a rule matches.
-struct MatchPattern {
-  std::string op;  ///< As in ValuePattern, without "constant".
+struct InstructionPattern {
+  std::string opcode;  ///< As in OperandPattern, without "constant".
   std::optional<GroupOperation> group_operation;
   std::string capture;
-  std::vector<ValuePattern> operands;
+  std::vector<OperandPattern> operands;
   std::optional<FeedsPattern> feeds;
   std::optional<bool> entry_point;  ///< True: only in the function that the shader starts and ends in. False: only in those it calls.
 };
 
-/// @brief A value to make: one of `op`, `function`, `capture`, `constant` and `resource`.
-struct EmitValue {
-  std::string op;        ///< As in ValuePattern, of those that calculate a number, and a few that read a texture.
-  std::string function;  ///< Declared by an earlier step.
-  std::string capture;   ///< A captured value, or the name of an earlier emit of the rule.
+/// @brief Reads one field of an added cbuffer.
+struct EmitCBufferField {
+  std::string handle;
+  std::string field;
+};
+
+/// @brief A value to make: one of `opcode`, `function`, `capture`, `constant`, `handle` and `cbuffer_field`.
+struct EmitOperand {
+  std::string opcode;         ///< As in OperandPattern, of those that calculate a number, and a few that read a texture.
+  std::string function_name;  ///< `function` in YAML. Declared by an earlier step.
+  std::string capture;        ///< A captured value, or the name of an earlier emit of the rule.
   std::optional<Constant> constant;
-  /// @brief Of an op that has one, which needs it.
+  /// @brief Of an opcode that has one, which needs it.
   std::optional<GroupOperation> group_operation;
-  std::string resource;                    ///< The handle of an added input or cbuffer, or of a texture or sampler as an operand.
-  std::string field;                       ///< Of the cbuffer.
-  std::string components;                  ///< Only these of the value, some of xyzw in any order.
-  std::optional<dxp::ComponentType> type;  ///< Of the result. Only for conversions, which need it, and lone constants.
-  std::vector<EmitValue> operands;         ///< All of them. A scalar is used for every component of a vector.
+  std::string handle;  ///< Of an added input, or of a texture or sampler as an operand.
+  std::optional<EmitCBufferField> cbuffer_field;
+  std::string components;                                   ///< Only these of the value, some of xyzw in any order.
+  std::optional<dxp::ComponentType> result_component_type;  ///< Of an opcode: only conversions, which need it.
+  std::optional<dxp::ComponentType> component_type;         ///< Of a constant. One that isn't an operand needs it.
+  std::vector<EmitOperand> operands;                        ///< All of them. A scalar is used for every component of a vector.
 };
 
 /// @brief A value to make, that can have a name and replace another.
-struct EmitPattern : EmitValue {
+struct EmitPattern : EmitOperand {
   std::string name;
   std::string replace_captured;  ///< Everything that uses this captured value gets the new one.
 };
 
 /// @brief A rule without `emit` only finds and captures.
 struct Rule {
-  MatchPattern match;
+  InstructionPattern match;
   std::vector<EmitPattern> emit;
 };
 

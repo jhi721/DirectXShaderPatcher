@@ -205,7 +205,7 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
   if constexpr (requires { pattern.match_capture; }) {
     node.match_capture = pattern.match_capture;
     if (pattern.constant) {
-      auto constant = ResolveConstant(*pattern.constant, variables);
+      auto constant = ResolveConstantValues(*pattern.constant, variables);
       if (!constant) return std::unexpected(std::move(constant.error()));
       node.constant = std::move(*constant);
     }
@@ -218,24 +218,24 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
     node.variable = pattern.input ? pattern.input : pattern.output;
     node.output = pattern.output.has_value();
     if (pattern.resource && pattern.resource->offset) {
-      auto offsets = ResolveConstant(*pattern.resource->offset, variables);
+      auto offsets = ResolveConstantValues(*pattern.resource->offset, variables);
       if (!offsets) return std::unexpected(std::move(offsets.error()));
       node.offsets = std::move(*offsets);
     }
   }
   std::vector<Node> operands;
-  for (const ValuePattern& operand : pattern.operands) {
+  for (const OperandPattern& operand : pattern.operands) {
     auto resolved = Resolve(operand, variables);
     if (!resolved) return resolved;
     operands.push_back(std::move(*resolved));
   }
-  if (pattern.op.empty()) return node;
-  if (pattern.op == "constant") {
+  if (pattern.opcode.empty()) return node;
+  if (pattern.opcode == "constant") {
     node.any_constant = true;
-  } else if (const Group* group = FindGroup(pattern.op)) {
+  } else if (const Group* group = FindGroup(pattern.opcode)) {
     node.alternatives = group->make(operands);
   } else {
-    node.opcodes = {FindInstructionInfo(pattern.op)->opcode};
+    node.opcodes = {FindInstructionInfo(pattern.opcode)->opcode};
     if (node.opcodes[0] == SpvOpFMul) node.opcodes.push_back(SpvOpVectorTimesScalar);
     node.group_operation = pattern.group_operation;
     node.operands = std::move(operands);
@@ -554,7 +554,7 @@ class Ways {
 
 }  // namespace
 
-std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPattern& pattern, const MatchContext& ctx) {
+std::expected<std::vector<MatchResult>, std::string> CollectMatches(const InstructionPattern& pattern, const MatchContext& ctx) {
   const auto root = Resolve(pattern, ctx.variables);
   if (!root) return std::unexpected(root.error());
   std::vector<uint32_t> opcodes;
@@ -770,7 +770,7 @@ std::expected<void, std::string> ValidateMatchInterface(const InterfacePattern& 
   return {};
 }
 
-std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root, bool grouped) {
+std::expected<void, std::string> ValidateMatchOpcode(std::string_view op, size_t operands, bool captured, bool root, bool grouped) {
   size_t most = 0;
   const InstructionInfo* info = FindInstructionInfo(op);
   if (grouped && (info == nullptr || !info->HasGroupOperation())) return std::unexpected(std::format("'{}' has no group_operation", op));
@@ -779,7 +779,7 @@ std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t ope
   } else if (const Group* group = FindGroup(op)) {
     most = group->operands;
   } else {
-    if (info == nullptr) return std::unexpected(std::format("unknown op '{}' (names are SPIR-V's without \"Op\", functions are \"GLSL.<Name>\")", op));
+    if (info == nullptr) return std::unexpected(std::format("unknown opcode '{}' (names are SPIR-V's without \"Op\", functions are \"GLSL.<Name>\")", op));
     if (IsFollowed(info->opcode)) {
       return std::unexpected(std::format("'{}' can't be matched: values are followed through it, so match what is behind it", op));
     }

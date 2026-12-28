@@ -29,7 +29,7 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
 
 /// @brief A value in YAML: `F32("1")`, `F32("[1, 2]")`.
-std::string Typed(const std::string& value, const std::string& type) { return std::format("{{constant: {}, type: {}}}", value, type); }
+std::string Typed(const std::string& value, const std::string& type) { return std::format("{{constant: {}, component_type: {}}}", value, type); }
 std::string F16(const std::string& value) { return Typed(value, "F16"); }
 std::string F32(const std::string& value) { return Typed(value, "F32"); }
 std::string F64(const std::string& value) { return Typed(value, "F64"); }
@@ -37,7 +37,7 @@ std::string I32(const std::string& value) { return Typed(value, "I32"); }
 std::string U32(const std::string& value) { return Typed(value, "U32"); }
 std::string Any(const std::string& value) { return std::format("{{constant: {}}}", value); }
 std::string Op(const std::string& op, const std::string& operands, const std::string& type = "", const std::string& group = "") {
-  return std::format("{{op: {}, operands: [{}]{}{}}}", op, operands, type.empty() ? "" : ", type: " + type, group.empty() ? "" : ", group_operation: " + group);
+  return std::format("{{opcode: {}, operands: [{}]{}{}}}", op, operands, type.empty() ? "" : ", result_component_type: " + type, group.empty() ? "" : ", group_operation: " + group);
 }
 std::string Bits(const std::string& value) { return Op("Bitcast", U32(value), "F32"); }
 std::string Bool(const std::string& value) { return Op("INotEqual", U32(value) + ", " + Any("0")); }
@@ -287,7 +287,7 @@ std::string Uses(const std::string& emit, char result) {
   if (result == 'u') factor = Op("ConvertUToF", part, "F32");
   if (result == 'd') factor = Op("FConvert", part, "F32");
   if (result == 'b') factor = Op("Select", part + ", " + F32("1") + ", " + Any("0"));
-  return Rule(kSum + "      emit:\n        - " + emit + "\n        - {op: FMul, operands: [{capture: sum}, " + factor + "], replace_captured: sum}\n");
+  return Rule(kSum + "      emit:\n        - " + emit + "\n        - {opcode: FMul, operands: [{capture: sum}, " + factor + "], replace_captured: sum}\n");
 }
 
 std::string Named(const std::string& entry) { return "{name: made, " + entry.substr(1); }
@@ -357,7 +357,7 @@ void TestCases() {
       // It can be matched, with all of its operands.
       std::string operands;
       for (size_t i = 0; i < test.operands.size(); ++i) operands += std::format("{}{{capture: operand{}}}", i == 0 ? "" : ", ", i);
-      const auto matched = Run(Rule(std::format("      match: {{op: {}, capture: all, operands: [{}]{}}}\n", test.op, operands, test.group.empty() ? "" : ", group_operation: " + test.group)), report.output_bytes);
+      const auto matched = Run(Rule(std::format("      match: {{opcode: {}, capture: all, operands: [{}]{}}}\n", test.op, operands, test.group.empty() ? "" : ", group_operation: " + test.group)), report.output_bytes);
       Check(matched && Matches(*matched) >= 1, test.op + " is matched");
     }
   }
@@ -442,18 +442,18 @@ void TestPixels() {
   };
   const auto length = [](const std::vector<double>& x) { return std::sqrt((x[0] * x[0]) + (x[1] * x[1]) + (x[2] * x[2])); };
   check(
-      "        - {name: unit, op: GLSL.Normalize, operands: [{capture: sum, components: xyz}]}\n"
-      "        - {name: size, op: GLSL.Length, operands: [{capture: sum, components: xyz}]}\n"
-      "        - {op: CompositeConstruct, operands: [{capture: unit}, {capture: size}], replace_captured: sum}\n",
+      "        - {name: unit, opcode: GLSL.Normalize, operands: [{capture: sum, components: xyz}]}\n"
+      "        - {name: size, opcode: GLSL.Length, operands: [{capture: sum, components: xyz}]}\n"
+      "        - {opcode: CompositeConstruct, operands: [{capture: unit}, {capture: size}], replace_captured: sum}\n",
       "normalize and length", [&](std::vector<double>& x) {
         const double size = length(x);
         for (size_t i = 0; i < 3; ++i) x[i] /= size;
         x[3] = size;
       });
   check(
-      "        - {name: parts, op: GLSL.FrexpStruct, operands: [{capture: sum, components: y}]}\n"
-      "        - {name: whole, op: GLSL.ModfStruct, operands: [{capture: sum, components: x}]}\n"
-      "        - {op: CompositeConstruct, operands: [{capture: whole}, {capture: parts}], replace_captured: sum}\n",
+      "        - {name: parts, opcode: GLSL.FrexpStruct, operands: [{capture: sum, components: y}]}\n"
+      "        - {name: whole, opcode: GLSL.ModfStruct, operands: [{capture: sum, components: x}]}\n"
+      "        - {opcode: CompositeConstruct, operands: [{capture: whole}, {capture: parts}], replace_captured: sum}\n",
       "results of two numbers", [](std::vector<double>& x) {
         int exponent = 0;
         const double y = x[1];
@@ -463,8 +463,8 @@ void TestPixels() {
         x[3] = exponent;
       });
   check(
-      "        - {name: any, op: Any, operands: [{op: FOrdLessThan, operands: [{capture: sum}, {constant: -1.5}]}]}\n"
-      "        - {op: Select, operands: [{capture: any}, {constant: 9}, {capture: sum}], replace_captured: sum}\n",
+      "        - {name: any, opcode: Any, operands: [{opcode: FOrdLessThan, operands: [{capture: sum}, {constant: -1.5}]}]}\n"
+      "        - {opcode: Select, operands: [{capture: any}, {constant: 9}, {capture: sum}], replace_captured: sum}\n",
       "one bool for all", [](std::vector<double>& x) {
         if (std::ranges::any_of(x.begin(), x.begin() + 4, [](double number) { return number < -1.5; })) std::fill(x.begin(), x.begin() + 4, 9.0);
       });
@@ -483,12 +483,12 @@ OpStore %out %color
 )";
   const Bytes module = Assemble(Module(body, "%uint = OpTypeInt 32 0\n%uvec4 = OpTypeVector %uint 4\n%pair = OpTypeStruct %uvec4 %uvec4\n%u3 = OpConstant %uint 3\n%three = OpConstantComposite %uvec4 %u3 %u3 %u3 %u3\n"));
   CheckValid(module, "a pair of vectors");
-  const std::string pattern = "{op: UMulExtended, operands: [{constant: 3}, {op: Bitcast, capture: bits}]}";
+  const std::string pattern = "{opcode: UMulExtended, operands: [{constant: 3}, {opcode: Bitcast, capture: bits}]}";
   Apply(Rule("      match: " + pattern + "\n"), module, "a pair of vectors is matched");
-  Apply(Rule("      match: {op: UMulExtended, operands: [{constant: 4}]}\n"), module, "a pair of vectors with another constant", 0);
-  const RecipeReport report = Apply(Rule("      match: {op: IAdd, capture: mixed, operands: [" + pattern + ", {op: UMulExtended}]}\n      emit:\n        - {op: IMul, operands: [{capture: bits}, {constant: 3}], replace_captured: mixed}\n"), module, "the results of a pair are matched");
+  Apply(Rule("      match: {opcode: UMulExtended, operands: [{constant: 4}]}\n"), module, "a pair of vectors with another constant", 0);
+  const RecipeReport report = Apply(Rule("      match: {opcode: IAdd, capture: mixed, operands: [" + pattern + ", {opcode: UMulExtended}]}\n      emit:\n        - {opcode: IMul, operands: [{capture: bits}, {constant: 3}], replace_captured: mixed}\n"), module, "the results of a pair are matched");
   Check(report.modified && FindLast(*ShaderProgram::FromBytes(report.output_bytes), 151) == nullptr, "the pair goes when nothing uses it");
-  CheckError(Rule("      match: {op: UMulExtended, capture: pair}\n      emit:\n        - {constant: 1, type: U32, replace_captured: pair}\n"), module, "can't replace 'pair': the new value has another type");
+  CheckError(Rule("      match: {opcode: UMulExtended, capture: pair}\n      emit:\n        - {constant: 1, component_type: U32, replace_captured: pair}\n"), module, "can't replace 'pair': the new value has another type");
 }
 
 void TestCapabilities() {
@@ -550,11 +550,11 @@ void TestGroups() {
   fails(Op("GroupNonUniformFAdd", F32("1")), "'GroupNonUniformFAdd' needs a group_operation");
   fails(Op("GroupNonUniformBroadcastFirst", F32("1"), "", "reduce"), "'GroupNonUniformBroadcastFirst' has no group_operation");
   fails(Op("saturate", F32("1"), "", "reduce"), "'saturate' has no group_operation");
-  fails("{constant: 1, type: F32, group_operation: reduce}", "only an op can have a group_operation");
-  CheckError(Rule("      match: {op: FAdd, group_operation: reduce}\n"), Wide(), "'FAdd' has no group_operation");
-  CheckError(Rule("      match: {op: FAdd, operands: [{op: constant, group_operation: reduce}]}\n"), Wide(), "'constant' has no group_operation");
-  CheckError(Rule("      match: {op: FAdd, operands: [{capture: a, group_operation: reduce}]}\n"), Wide(), "only an op can have a group_operation");
-  CheckError(Rule("      match: {op: GroupNonUniformFAdd, operands: [{}, {}, {}]}\n"), Wide(), "'GroupNonUniformFAdd' has 2 operands that can be matched, not 3");
+  fails("{constant: 1, component_type: F32, group_operation: reduce}", "only an opcode can have a group_operation");
+  CheckError(Rule("      match: {opcode: FAdd, group_operation: reduce}\n"), Wide(), "'FAdd' has no group_operation");
+  CheckError(Rule("      match: {opcode: FAdd, operands: [{opcode: constant, group_operation: reduce}]}\n"), Wide(), "'constant' has no group_operation");
+  CheckError(Rule("      match: {opcode: FAdd, operands: [{capture: a, group_operation: reduce}]}\n"), Wide(), "only an opcode can have a group_operation");
+  CheckError(Rule("      match: {opcode: GroupNonUniformFAdd, operands: [{}, {}, {}]}\n"), Wide(), "'GroupNonUniformFAdd' has 2 operands that can be matched, not 3");
   for (const Case& test : Cases()) {
     if (test.op.starts_with("GroupNonUniform")) CheckError(Uses(Named(Op(test.op, Join(test.operands), "", test.group)), test.result), Wide(SPV_ENV_UNIVERSAL_1_0), "can't emit '" + test.op + "': it needs SPIR-V 1.3, the module has 1.0");
   }
@@ -595,22 +595,22 @@ OpStore %out %color
   const Bytes module = Assemble(text, SPV_ENV_UNIVERSAL_1_3);
   CheckValid(module, "a module with groups");
   const auto rule = [](const std::string& pattern) { return Rule("      match: " + pattern + "\n"); };
-  const std::string scaled = "{op: FMul, operands: [{capture: color}, {constant: 2}]}";
-  Apply(rule("{op: GroupNonUniformFAdd, operands: [" + scaled + "]}"), module, "any group operation", 3);
-  Apply(rule("{op: GroupNonUniformQuadSwap, operands: [{}, {op: constant}]}"), module, "any direction", 3);
-  Apply(rule("{op: GroupNonUniformQuadSwap, operands: [{}, {constant: 3}]}"), module, "no direction", 0);
+  const std::string scaled = "{opcode: FMul, operands: [{capture: color}, {constant: 2}]}";
+  Apply(rule("{opcode: GroupNonUniformFAdd, operands: [" + scaled + "]}"), module, "any group operation", 3);
+  Apply(rule("{opcode: GroupNonUniformQuadSwap, operands: [{}, {opcode: constant}]}"), module, "any direction", 3);
+  Apply(rule("{opcode: GroupNonUniformQuadSwap, operands: [{}, {constant: 3}]}"), module, "no direction", 0);
   // What only gets one component has only that one of the operands.
   const std::string one = Replaced(text, "OpStore %out %color\n", "%x = OpCompositeExtract %float %all 0\n%half_x = OpFMul %float %x %half\n%changed = OpCompositeInsert %vec4 %half_x %color 0\nOpStore %out %changed\n");
-  Apply(Rule("      match: {op: FMul, capture: half, operands: [{op: GroupNonUniformFAdd, operands: [{capture: value}]}, {constant: 0.5}]}\n      emit:\n        - {op: FMul, operands: [{capture: value}, {constant: 2}], replace_captured: half}\n"), Assemble(one, SPV_ENV_UNIVERSAL_1_3), "one component of a group's value");
+  Apply(Rule("      match: {opcode: FMul, capture: half, operands: [{opcode: GroupNonUniformFAdd, operands: [{capture: value}]}, {constant: 0.5}]}\n      emit:\n        - {opcode: FMul, operands: [{capture: value}, {constant: 2}], replace_captured: half}\n"), Assemble(one, SPV_ENV_UNIVERSAL_1_3), "one component of a group's value");
   // Each of them is next to another direction. The sum of the color is 2 * (4 + 3 + 2) times the input.
   const std::tuple<std::string, int, double> operations[] = {{"reduce", 0, 4.0}, {"inclusive_scan", 1, 3.0}, {"exclusive_scan", 2, 2.0}};
   for (const auto& [group, direction, share] : operations) {
-    const std::string reduction = "{op: GroupNonUniformFAdd, group_operation: " + group + ", operands: [" + scaled + "]}";
+    const std::string reduction = "{opcode: GroupNonUniformFAdd, group_operation: " + group + ", operands: [" + scaled + "]}";
     Apply(rule(reduction), module, group);
     for (int other = 0; other < 3; ++other) {
-      Apply(rule(std::format("{{op: GroupNonUniformQuadSwap, operands: [{}, {{constant: {}}}]}}", reduction, other)), module, group + " in a swap", other == direction ? 1 : 0);
+      Apply(rule(std::format("{{opcode: GroupNonUniformQuadSwap, operands: [{}, {{constant: {}}}]}}", reduction, other)), module, group + " in a swap", other == direction ? 1 : 0);
     }
-    const RecipeReport report = Apply(Rule("      match: {op: GroupNonUniformFAdd, capture: made, group_operation: " + group + ", operands: [{capture: value}]}\n      emit:\n        - {op: FMul, operands: [{capture: value}, {constant: 0}], replace_captured: made}\n"), module, group + " is replaced");
+    const RecipeReport report = Apply(Rule("      match: {opcode: GroupNonUniformFAdd, capture: made, group_operation: " + group + ", operands: [{capture: value}]}\n      emit:\n        - {opcode: FMul, operands: [{capture: value}, {constant: 0}], replace_captured: made}\n"), module, group + " is replaced");
     CheckPixels(module, report.output_bytes, group + " is replaced", [&](std::vector<double> pixel, const auto&) {
       for (size_t i = 0; i < 4; ++i) pixel[i] *= (9.0 - share) / 9.0;
       return pixel;
@@ -637,7 +637,7 @@ void TestErrors() {
   fails(Op("GLSL.Asinh", F64("1")), "can't emit 'GLSL.Asinh': it doesn't work with 64 bit numbers");
   fails(Op("SConvert", U32("1"), "I32"), "can't emit 'SConvert': its type has the same size", 'i');
   fails(Op("UConvert", U32("1"), "I16"), "can't emit 'UConvert': its type doesn't fit", 'u');
-  fails(Op("UConvert", U32("1")), "'UConvert' needs a type", 'u');
+  fails(Op("UConvert", U32("1")), "'UConvert' needs a result_component_type", 'u');
   fails(Op("GLSL.PackHalf2x16", F32("[1, 2]"), "U32"), "'GLSL.PackHalf2x16' has the type of its operands", 'u');
   fails(Op("udiv", I32("1") + ", " + Any("1")), "can't emit 'udiv': operand 0 has the wrong type", 'u');
   fails(Op("udiv", U32("1")), "'udiv' has 2 operands, not 1", 'u');
@@ -654,9 +654,9 @@ void TestErrors() {
 /// @brief In modules of the compilers, on the color that they clamp.
 void TestCompilers(const std::filesystem::path& folder) {
   const std::string rule = Rule(
-      "      match: {op: saturate, capture: clamped, operands: [{capture: color}], feeds: {output: 0, components: x}}\n      emit:\n"
-      "        - {name: packed, op: GLSL.PackHalf2x16, operands: [{op: CompositeConstruct, operands: [{capture: clamped, components: x}, {op: DPdxFine, operands: [{capture: clamped, components: x}]}]}]}\n"
-      "        - {op: GLSL.UnpackHalf2x16, operands: [{capture: packed}], components: x, replace_captured: clamped}\n",
+      "      match: {opcode: saturate, capture: clamped, operands: [{capture: color}], feeds: {output: 0, components: x}}\n      emit:\n"
+      "        - {name: packed, opcode: GLSL.PackHalf2x16, operands: [{opcode: CompositeConstruct, operands: [{capture: clamped, components: x}, {opcode: DPdxFine, operands: [{capture: clamped, components: x}]}]}]}\n"
+      "        - {opcode: GLSL.UnpackHalf2x16, operands: [{capture: packed}], components: x, replace_captured: clamped}\n",
       "first");
   for (const std::string name : {"dxc_1", "glslang_1", "dxvk2_1", "dxvk3_1"}) {
     const Bytes module = Assemble(ReadText(folder / (name + ".spvasm")), name == "dxvk3_1" ? SPV_ENV_UNIVERSAL_1_6 : SPV_ENV_UNIVERSAL_1_3);

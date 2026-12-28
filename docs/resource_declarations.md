@@ -75,7 +75,7 @@ The row becomes the element index. When the operand has no `components:`, a
 scalar field is selected (`select`) and a vector field is swizzled with its last
 component repeated. Explicit `components:` are used as written.
 
-SPIR-V: a value with `resource` and `field`, for example `{ resource: grading, field: tint }`.
+SPIR-V: a value with `cbuffer_field`, for example `{ cbuffer_field: { handle: grading, field: tint } }`.
 
 SM6: an emit entry with `cbuffer_field` and a `name`:
 

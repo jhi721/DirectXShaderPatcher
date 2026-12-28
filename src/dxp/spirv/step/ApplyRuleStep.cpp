@@ -23,6 +23,7 @@
 #include "dxp/StepConcept.hpp"
 
 namespace dxp::spirv::step {
+using common::CollectMatches;
 using common::ComposeValue;
 using common::DescribeResource;
 using common::EmitContext;
@@ -30,7 +31,6 @@ using common::EmitHasEffect;
 using common::EmitInstruction;
 using common::EmittedValue;
 using common::FindInterface;
-using common::FindMatches;
 using common::FindOutputFlow;
 using common::MatchResult;
 using common::OutputFlow;
@@ -41,19 +41,19 @@ using dxp::sm6::ResourceKind;
 
 namespace {
 
-void CollectCaptures(const EmitValue& value, std::vector<std::string>& names) {
+void CollectCaptures(const EmitOperand& value, std::vector<std::string>& names) {
   if (!value.capture.empty()) names.push_back(value.capture);
-  for (const EmitValue& operand : value.operands) CollectCaptures(operand, names);
+  for (const EmitOperand& operand : value.operands) CollectCaptures(operand, names);
 }
 
 /// @brief Whether it matters where a value is made: it has an effect, or is calculated from the invocations that run it at the
 /// same time, which are others in a branch than after it. Also looks into the functions whose steps ran.
-bool DependsOnPlace(const EmitValue& value, const ExecutionContext& ctx) {
-  const auto depends = [&](const EmitValue& other) { return DependsOnPlace(other, ctx); };
-  const InstructionInfo* info = FindInstructionInfo(value.op);
+bool DependsOnPlace(const EmitOperand& value, const ExecutionContext& ctx) {
+  const auto depends = [&](const EmitOperand& other) { return DependsOnPlace(other, ctx); };
+  const InstructionInfo* info = FindInstructionInfo(value.opcode);
   if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || std::ranges::any_of(value.operands, depends)) return true;
-  const auto function = ctx.functions.find(value.function);
-  return function != ctx.functions.end() && (depends(function->second->result) || std::ranges::any_of(function->second->emit, depends));
+  const auto function = ctx.functions.find(value.function_name);
+  return function != ctx.functions.end() && (depends(function->second->return_value) || std::ranges::any_of(function->second->emits, depends));
 }
 
 /// @brief Whether the instruction is in the function of an entry point, which nothing can call.
@@ -492,7 +492,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
     if (!found) return fail(found.error());
     flow = std::move(*found);
   }
-  auto matches = FindMatches(step.rule.match, {.program = ctx.program, .variables = ctx.variables, .captures = ctx.captures, .aliases = ctx.aliases, .output = step.rule.match.feeds ? &flow : nullptr});
+  auto matches = CollectMatches(step.rule.match, {.program = ctx.program, .variables = ctx.variables, .captures = ctx.captures, .aliases = ctx.aliases, .output = step.rule.match.feeds ? &flow : nullptr});
   if (!matches) return fail(matches.error());
   if (step.rule.match.entry_point) std::erase_if(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root) != *step.rule.match.entry_point; });
   if (!matches->empty() && step.match_mode == MatchKind::First) matches->resize(1);
@@ -502,7 +502,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
   ctx.state[step.name] = !matches->empty();
   PublishCaptures(*matches, ctx);
   if (matches->empty() || step.rule.emit.empty() || step.rewrite_mode == RewriteKind::None) return results;
-  if (step.rule.match.op == "Return" && !step.rule.match.entry_point && !std::ranges::all_of(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root); })) {
+  if (step.rule.match.opcode == "Return" && !step.rule.match.entry_point && !std::ranges::all_of(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root); })) {
     return fail("a matched Return is of a function that the shader calls, so it isn't the end of the shader: match needs entry_point, true for the end of the shader, false for such functions");
   }
 

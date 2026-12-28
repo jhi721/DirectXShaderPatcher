@@ -38,9 +38,9 @@ std::expected<void, std::string> AddCapture(const std::string& name, const Valid
   return {};
 }
 
-std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, const ValidationContext& ctx, Names& captures) {
+std::expected<void, std::string> ValidatePattern(const OperandPattern& pattern, const ValidationContext& ctx, Names& captures) {
   if (pattern.resource) {
-    if (!pattern.op.empty() || pattern.constant || !pattern.operands.empty()) return std::unexpected("a pattern with a resource has no op, constant or operands");
+    if (!pattern.opcode.empty() || pattern.constant || !pattern.operands.empty()) return std::unexpected("a pattern with a resource has no opcode, constant or operands");
     if (pattern.resource->offset) {
       if (auto valid = ValidateConstant(*pattern.resource->offset); !valid) return valid;
     }
@@ -48,17 +48,17 @@ std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, co
   }
   for (const auto& variable : {pattern.input, pattern.output}) {
     if (!variable) continue;
-    if (!pattern.op.empty() || pattern.constant || pattern.resource || !pattern.operands.empty() || (pattern.input && pattern.output)) {
+    if (!pattern.opcode.empty() || pattern.constant || pattern.resource || !pattern.operands.empty() || (pattern.input && pattern.output)) {
       return std::unexpected("a pattern with an input or an output has nothing else to match");
     }
     if (auto valid = common::ValidateMatchInterface(*variable); !valid) return valid;
   }
-  if (pattern.group_operation && pattern.op.empty()) return std::unexpected("only an op can have a group_operation");
-  if (!pattern.op.empty()) {
-    if (pattern.constant) return std::unexpected(std::format("a pattern has either a constant or the op '{}'", pattern.op));
-    if (auto valid = common::ValidateMatchOp(pattern.op, pattern.operands.size(), !pattern.capture.empty(), false, pattern.group_operation.has_value()); !valid) return valid;
+  if (pattern.group_operation && pattern.opcode.empty()) return std::unexpected("only an opcode can have a group_operation");
+  if (!pattern.opcode.empty()) {
+    if (pattern.constant) return std::unexpected(std::format("a pattern has either a constant or the opcode '{}'", pattern.opcode));
+    if (auto valid = common::ValidateMatchOpcode(pattern.opcode, pattern.operands.size(), !pattern.capture.empty(), false, pattern.group_operation.has_value()); !valid) return valid;
   } else if (!pattern.operands.empty()) {
-    return std::unexpected("a pattern with operands needs an op");
+    return std::unexpected("a pattern with operands needs an opcode");
   }
   if (pattern.constant) {
     if (auto valid = ValidateConstant(*pattern.constant); !valid) return valid;
@@ -67,35 +67,35 @@ std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, co
     return std::unexpected(std::format("match_capture '{}' isn't captured before", pattern.match_capture));
   }
   if (auto added = AddCapture(pattern.capture, ctx, captures); !added) return added;
-  for (const ValuePattern& operand : pattern.operands) {
+  for (const OperandPattern& operand : pattern.operands) {
     if (auto valid = ValidatePattern(operand, ctx, captures); !valid) return valid;
   }
   return {};
 }
 
-int CountKinds(const EmitValue& value) {
-  return static_cast<int>(!value.op.empty()) + static_cast<int>(!value.function.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value()) + static_cast<int>(!value.resource.empty());
+int CountKinds(const EmitOperand& value) {
+  return static_cast<int>(!value.opcode.empty()) + static_cast<int>(!value.function_name.empty()) + static_cast<int>(!value.capture.empty()) + static_cast<int>(value.constant.has_value()) + static_cast<int>(!value.handle.empty()) + static_cast<int>(value.cbuffer_field.has_value());
 }
 
 /// @brief Of an instruction or a function.
-const std::string& NameOf(const EmitValue& value) { return value.op.empty() ? value.function : value.op; }
+const std::string& NameOf(const EmitOperand& value) { return value.opcode.empty() ? value.function_name : value.opcode; }
 
 /// @brief `captures`: what it can name, with the earlier emits.
-std::expected<void, std::string> ValidateEmit(const EmitValue& value, const ValidationContext& ctx, const Names& captures) {
-  if (CountKinds(value) != 1) return std::unexpected("an emitted value needs one of op, function, capture, constant and resource");
-  if (!value.op.empty()) {
-    if (auto valid = common::ValidateEmitOp(value.op, value.operands.size(), value.type.has_value(), value.group_operation.has_value()); !valid) return valid;
-  } else if (!value.function.empty()) {
-    const auto params = ctx.template_params.find(value.function);
-    if (params == ctx.template_params.end()) return std::unexpected(std::format("the function '{}' isn't declared before", value.function));
-    if (params->second.size() != value.operands.size()) return std::unexpected(std::format("'{}' has {} parameters, not {}", value.function, params->second.size(), value.operands.size()));
+std::expected<void, std::string> ValidateEmit(const EmitOperand& value, const ValidationContext& ctx, const Names& captures) {
+  if (CountKinds(value) != 1) return std::unexpected("an emitted value needs one of opcode, function, capture, constant, handle and cbuffer_field");
+  if (!value.opcode.empty()) {
+    if (auto valid = common::ValidateEmitOpcode(value.opcode, value.operands.size(), value.result_component_type.has_value(), value.group_operation.has_value()); !valid) return valid;
+  } else if (!value.function_name.empty()) {
+    const auto params = ctx.template_params.find(value.function_name);
+    if (params == ctx.template_params.end()) return std::unexpected(std::format("the function '{}' isn't declared before", value.function_name));
+    if (params->second.size() != value.operands.size()) return std::unexpected(std::format("'{}' has {} parameters, not {}", value.function_name, params->second.size(), value.operands.size()));
   } else if (!value.operands.empty()) {
-    return std::unexpected("an emitted value with operands needs an op or a function");
+    return std::unexpected("an emitted value with operands needs an opcode or a function");
   }
-  if (value.type && value.op.empty() && !value.constant) return std::unexpected("only an op or a constant can have a type");
-  if (value.group_operation && value.op.empty()) return std::unexpected("only an op can have a group_operation");
-  if (!value.resource.empty() && !ctx.handles.contains(value.resource)) return std::unexpected(std::format("the resource '{}' isn't added before", value.resource));
-  if (!value.field.empty() && value.resource.empty()) return std::unexpected("a field needs the resource it is in");
+  if (value.result_component_type && value.opcode.empty()) return std::unexpected("only an opcode can have a result_component_type");
+  if (value.component_type && !value.constant) return std::unexpected("only a constant can have a component_type");
+  if (value.group_operation && value.opcode.empty()) return std::unexpected("only an opcode can have a group_operation");
+  if (!value.handle.empty() && !ctx.handles.contains(value.handle)) return std::unexpected(std::format("the resource '{}' isn't added before", value.handle));
   if (value.components.size() > 4 || value.components.find_first_not_of("xyzw") != std::string::npos) return std::unexpected("components are 1 to 4 of xyzw");
   if (!value.components.empty() && value.constant) return std::unexpected("a constant has no components to pick");
   if (!value.components.empty() && !common::EmitHasValue(value, ctx)) return std::unexpected(std::format("'{}' has no result, so it has no components to pick", NameOf(value)));
@@ -103,7 +103,7 @@ std::expected<void, std::string> ValidateEmit(const EmitValue& value, const Vali
   if (value.constant) {
     if (auto valid = ValidateConstant(*value.constant); !valid) return valid;
   }
-  for (const EmitValue& operand : value.operands) {
+  for (const EmitOperand& operand : value.operands) {
     if (auto valid = ValidateEmit(operand, ctx, captures); !valid) return valid;
     if (!common::EmitHasValue(operand, ctx)) return std::unexpected(std::format("'{}' has no result, so it can't be an operand", NameOf(operand)));
   }
@@ -129,11 +129,11 @@ std::expected<void, std::string> ValidatePlace(std::string_view op, RewriteKind 
 
 }  // namespace
 
-bool IsEmpty(const EmitValue& value) {
-  return CountKinds(value) == 0 && value.field.empty() && value.components.empty() && !value.type && !value.group_operation && value.operands.empty();
+bool IsEmpty(const EmitOperand& value) {
+  return CountKinds(value) == 0 && value.components.empty() && !value.result_component_type && !value.component_type && !value.group_operation && value.operands.empty();
 }
 
-std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& constant, const std::unordered_map<std::string, PrimitiveValue>& variables) {
+std::expected<std::vector<double>, std::string> ResolveConstantValues(const Constant& constant, const std::unordered_map<std::string, PrimitiveValue>& variables) {
   std::vector<double> values;
   const auto add = [&](const auto& number) -> std::expected<void, std::string> {
     if constexpr (std::is_same_v<std::decay_t<decltype(number)>, std::string>) {
@@ -161,18 +161,18 @@ std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& 
 
 std::expected<void, std::string> ValidateRule(const Rule& rule, RewriteKind rewrite_mode, ValidationContext& ctx) {
   Names captures;
-  const MatchPattern& match = rule.match;
-  if (match.op.empty()) return std::unexpected("match needs an op");
-  if (auto valid = common::ValidateMatchOp(match.op, match.operands.size(), !match.capture.empty(), true, match.group_operation.has_value()); !valid) return valid;
+  const InstructionPattern& match = rule.match;
+  if (match.opcode.empty()) return std::unexpected("match needs an opcode");
+  if (auto valid = common::ValidateMatchOpcode(match.opcode, match.operands.size(), !match.capture.empty(), true, match.group_operation.has_value()); !valid) return valid;
   if (auto added = AddCapture(match.capture, ctx, captures); !added) return added;
-  for (const ValuePattern& operand : match.operands) {
+  for (const OperandPattern& operand : match.operands) {
     if (auto valid = ValidatePattern(operand, ctx, captures); !valid) return valid;
   }
   if (match.feeds && (match.feeds->components.empty() || match.feeds->components.find_first_not_of("xyzw") != std::string::npos)) {
     return std::unexpected("feeds: components are some of xyzw");
   }
-  if (const InstructionInfo* info = FindInstructionInfo(match.op); match.feeds && info != nullptr && !info->operands.contains('r')) {
-    return std::unexpected(std::format("'{}' has no value that feeds an output", match.op));
+  if (const InstructionInfo* info = FindInstructionInfo(match.opcode); match.feeds && info != nullptr && !info->operands.contains('r')) {
+    return std::unexpected(std::format("'{}' has no value that feeds an output", match.opcode));
   }
 
   Names known = captures;  // With those of earlier steps, and the emits.
@@ -194,7 +194,7 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, RewriteKind rewr
   }
   if (rewrite_mode != RewriteKind::None && !rule.emit.empty()) {
     if (!replaces && !has_effect) return std::unexpected("emit replaces nothing: one needs replace_captured");
-    if (auto valid = ValidatePlace(match.op, rewrite_mode, replaces, has_effect); !valid) return valid;
+    if (auto valid = ValidatePlace(match.opcode, rewrite_mode, replaces, has_effect); !valid) return valid;
   }
   ctx.operand_captures.insert(captures.begin(), captures.end());
   return {};
@@ -206,7 +206,7 @@ std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& ste
     if (param.empty() || !known.insert(param).second) return std::unexpected(std::format("the parameter '{}' has no name or a taken one", param));
   }
   bool has_effect = false;
-  for (const EmitPattern& emit : step.emit) {
+  for (const EmitPattern& emit : step.emits) {
     if (auto valid = ValidateEmit(emit, ctx, known); !valid) return valid;
     if (!emit.replace_captured.empty()) return std::unexpected("a function can't replace anything");
     has_effect |= common::EmitHasEffect(emit, ctx);
@@ -216,25 +216,27 @@ std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& ste
     }
     if (emit.name.empty() || !known.insert(emit.name).second) return std::unexpected(std::format("the emit '{}' has no name or a taken one", emit.name));
   }
-  if (has_effect && IsEmpty(step.result)) {
+  if (has_effect && IsEmpty(step.return_value)) {
     ctx.void_functions.insert(step.name);
   } else {
-    if (auto valid = ValidateEmit(step.result, ctx, known); !valid) return std::unexpected("return: " + valid.error());
-    if (!common::EmitHasValue(step.result, ctx)) return std::unexpected(std::format("return: '{}' has no result", NameOf(step.result)));
-    has_effect |= common::EmitHasEffect(step.result, ctx);
+    if (auto valid = ValidateEmit(step.return_value, ctx, known); !valid) return std::unexpected("return: " + valid.error());
+    if (!common::EmitHasValue(step.return_value, ctx)) return std::unexpected(std::format("return: '{}' has no result", NameOf(step.return_value)));
+    has_effect |= common::EmitHasEffect(step.return_value, ctx);
   }
   if (has_effect) ctx.output_writing_functions.insert(step.name);
   ctx.template_params[step.name] = step.params;
   return {};
 }
 
-std::expected<void, std::string> ValidateFields(const EmitValue& value, const dxp::detail::CBufferLayouts& layouts) {
-  if (!value.field.empty() && !value.resource.empty()) {
-    const auto layout = layouts.find(value.resource);
-    if (layout == layouts.end()) return std::unexpected(std::format("'{}' isn't a cbuffer that is added before", value.resource));
-    if (layout->second.FindField(value.field) == nullptr) return std::unexpected(std::format("'{}' has no field '{}'", value.resource, value.field));
+std::expected<void, std::string> ValidateFields(const EmitOperand& value, const dxp::detail::CBufferLayouts& layouts) {
+  if (value.cbuffer_field) {
+    const auto& [handle, field] = *value.cbuffer_field;
+    if (handle.empty() || field.empty()) return std::unexpected("cbuffer_field needs a handle and a field");
+    const auto layout = layouts.find(handle);
+    if (layout == layouts.end()) return std::unexpected(std::format("'{}' isn't a cbuffer that is added before", handle));
+    if (layout->second.FindField(field) == nullptr) return std::unexpected(std::format("'{}' has no field '{}'", handle, field));
   }
-  for (const EmitValue& operand : value.operands) {
+  for (const EmitOperand& operand : value.operands) {
     if (auto valid = ValidateFields(operand, layouts); !valid) return valid;
   }
   return {};

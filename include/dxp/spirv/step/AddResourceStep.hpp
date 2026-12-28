@@ -33,25 +33,27 @@ struct AddResourceStep {
   };
 
   /// @brief A sampled image without a sampler, like HLSL's, or a buffer that is only read.
-  struct Texture : Descriptor {
+  struct TextureDecl : Descriptor {
     dxp::sm6::ResourceKind kind = dxp::sm6::ResourceKind::Texture2D;  ///< A texture or a buffer. A UAV can't be a cube.
     dxp::ComponentType element_type = dxp::ComponentType::F32;        ///< F32, U32 or I32.
     uint32_t stride = 0;                                              ///< Of a StructuredBuffer's elements, in bytes.
   };
 
   /// @brief A storage image or a storage buffer.
-  struct Uav : Texture {
+  struct UavDecl : TextureDecl {
     std::string format;  ///< Of a storage image: the specification's name, like Rgba16f, or Unknown.
     bool globally_coherent = false;
   };
 
+  using SamplerDecl = Descriptor;
+
   /// @brief A uniform buffer.
-  struct CBuffer : Descriptor {
+  struct CBufferDecl : Descriptor {
     dxp::CBufferLayout layout;
   };
 
   /// @brief A built-in or a location. The shader's own one is used when it has it.
-  struct Input {
+  struct InputDecl {
     std::string handle;
     std::string built_in;  ///< The specification's name, like FragCoord.
     std::optional<uint32_t> location;
@@ -62,7 +64,7 @@ struct AddResourceStep {
   };
 
   /// @brief The same for an output.
-  struct Output {
+  struct OutputDecl {
     std::string handle;
     std::string built_in;
     std::optional<uint32_t> location;
@@ -75,12 +77,12 @@ struct AddResourceStep {
   bool required = true;
   std::optional<ConditionNode> condition;
 
-  std::vector<Texture> textures;
-  std::vector<Uav> uavs;
-  std::vector<CBuffer> cbuffers;
-  std::vector<Descriptor> samplers;
-  std::vector<Input> inputs;
-  std::vector<Output> outputs;
+  std::vector<TextureDecl> textures;
+  std::vector<UavDecl> uavs;
+  std::vector<CBufferDecl> cbuffers;
+  std::vector<SamplerDecl> samplers;
+  std::vector<InputDecl> inputs;
+  std::vector<OutputDecl> outputs;
 };
 
 }  // namespace dxp::spirv::step

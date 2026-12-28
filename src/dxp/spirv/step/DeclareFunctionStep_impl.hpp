@@ -26,10 +26,10 @@ struct DeclareFunctionData {
   bool required = true;
   std::vector<std::string> params;
   std::vector<EmitPattern> emit;
-  EmitValue result;
+  EmitOperand return_value;
 
   [[nodiscard]] auto Compile() const -> std::expected<DeclareFunctionStep, std::string> {
-    return DeclareFunctionStep{.name = name, .required = required, .condition = condition.Compile(), .params = params, .emit = emit, .result = result};
+    return DeclareFunctionStep{.name = name, .required = required, .condition = condition.Compile(), .params = params, .emits = emit, .return_value = return_value};
   }
 };
 
@@ -41,7 +41,7 @@ template <>
 struct meta<dxp::spirv::step::DeclareFunctionData> {
   using T = dxp::spirv::step::DeclareFunctionData;
   static constexpr auto value = object("name", &T::name, "condition", &T::condition, "required", &T::required,
-                                       "params", &T::params, "emit", &T::emit, "return", &T::result);
+                                       "params", &T::params, "emit", &T::emit, "return", &T::return_value);
 };
 
 }  // namespace glz

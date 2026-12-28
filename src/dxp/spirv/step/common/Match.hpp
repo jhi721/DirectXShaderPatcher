@@ -37,7 +37,7 @@ struct MatchContext {
 };
 
 /// @brief All matches in the order of the module.
-std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPattern& pattern, const MatchContext& ctx);
+std::expected<std::vector<MatchResult>, std::string> CollectMatches(const InstructionPattern& pattern, const MatchContext& ctx);
 
 /// @brief What D3D would call a descriptor.
 struct ResourceInfo {
@@ -77,7 +77,7 @@ std::expected<void, std::string> ValidateMatchResource(const ResourcePattern& pa
 /// @brief Checks what a pattern asks of an input or output.
 std::expected<void, std::string> ValidateMatchInterface(const InterfacePattern& pattern);
 
-/// @brief Checks an `op` and its number of operands. `root`: for the instruction of a rule.
-std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root, bool grouped);
+/// @brief Checks an `opcode` and its number of operands. `root`: for the instruction of a rule.
+std::expected<void, std::string> ValidateMatchOpcode(std::string_view op, size_t operands, bool captured, bool root, bool grouped);
 
 }  // namespace dxp::spirv::step::common

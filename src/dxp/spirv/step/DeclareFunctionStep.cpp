@@ -13,7 +13,7 @@ namespace dxp::spirv::step {
 std::expected<dxp::DeclareFunctionResults, std::string> Execute(const DeclareFunctionStep& step, ExecutionContext& ctx) {
   ctx.functions[step.name] = &step;
   ctx.state[step.name] = true;
-  return dxp::DeclareFunctionResults{.functions_added = 1, .instruction_count = static_cast<uint32_t>(step.emit.size())};
+  return dxp::DeclareFunctionResults{.functions_added = 1, .instruction_count = static_cast<uint32_t>(step.emits.size())};
 }
 
 std::expected<void, std::string> Validate(const DeclareFunctionStep& step, ValidationContext& ctx) {
@@ -27,10 +27,10 @@ std::string DescribeOutcome(const DeclareFunctionStep& step, const dxp::DeclareF
 }
 
 std::expected<void, std::string> ResolveCBufferReferences(const DeclareFunctionStep& step, const dxp::detail::CBufferLayouts& layouts) {
-  for (const EmitPattern& emit : step.emit) {
+  for (const EmitPattern& emit : step.emits) {
     if (auto valid = ValidateFields(emit, layouts); !valid) return valid;
   }
-  return ValidateFields(step.result, layouts);
+  return ValidateFields(step.return_value, layouts);
 }
 
 static_assert(RecipeStep<DeclareFunctionStep>);
