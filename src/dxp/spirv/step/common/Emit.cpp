@@ -25,7 +25,7 @@ struct Signature {
   std::string_view op;
   /// @brief A letter per operand: `f` float, `i` integer, `u` unsigned integer, `b` bool, `*` any number, `a` these or
   /// bool. They have the same type, and so has `s`, which is a scalar. Others have a type of their own: `c` a condition,
-  /// `e` an integer, `n` an integer that is a scalar.
+  /// `e` an integer, `n` an integer that is a scalar, `x` the same without a sign.
   std::string_view operands;
   /// @brief `=` the operands' type, or a letter as above: then it has another one, of `type` unless it's bool. `U`, `F`
   /// and `D` are always 32 bit unsigned, 32 bit float and 64 bit float. `2`: a structure of two results.
@@ -123,6 +123,30 @@ constexpr Signature kSignatures[] = {
     {"DPdxCoarse", "f", '=', 0, 0, 32},
     {"DPdyCoarse", "f", '=', 0, 0, 32},
     {"FwidthCoarse", "f", '=', 0, 0, 32},
+    {"GroupNonUniformElect", "", 'b', 0, 1},
+    {"GroupNonUniformAll", "b", '=', 1, 1},
+    {"GroupNonUniformAny", "b", '=', 1, 1},
+    {"GroupNonUniformAllEqual", "a", 'b', 0, 1},
+    {"GroupNonUniformBroadcast", "ax"},
+    {"GroupNonUniformBroadcastFirst", "a"},
+    {"GroupNonUniformBallot", "b", 'U', 1, 4},
+    {"GroupNonUniformBallotBitCount", "u", '=', 4, 1, 32},
+    {"GroupNonUniformShuffle", "ax"},
+    {"GroupNonUniformIAdd", "i"},
+    {"GroupNonUniformFAdd", "f"},
+    {"GroupNonUniformIMul", "i"},
+    {"GroupNonUniformFMul", "f"},
+    {"GroupNonUniformSMin", "i"},
+    {"GroupNonUniformUMin", "u"},
+    {"GroupNonUniformFMin", "f"},
+    {"GroupNonUniformSMax", "i"},
+    {"GroupNonUniformUMax", "u"},
+    {"GroupNonUniformFMax", "f"},
+    {"GroupNonUniformBitwiseAnd", "i"},
+    {"GroupNonUniformBitwiseOr", "i"},
+    {"GroupNonUniformBitwiseXor", "i"},
+    {"GroupNonUniformQuadBroadcast", "ax"},
+    {"GroupNonUniformQuadSwap", "ax"},
     {"GLSL.Round", "f"},
     {"GLSL.RoundEven", "f"},
     {"GLSL.Trunc", "f"},
@@ -258,7 +282,7 @@ bool IsOfKind(ComponentType type, char kind) {
     case ComponentType::I16:
     case ComponentType::I32:
     case ComponentType::I64:
-      return kind != 'u' && kind != 'f' && kind != 'b' && kind != 'c';
+      return kind != 'u' && kind != 'x' && kind != 'f' && kind != 'b' && kind != 'c';
     case ComponentType::I1:
       return kind == 'b' || kind == 'c' || kind == 'a' || kind == 's';
     default:
@@ -267,13 +291,15 @@ bool IsOfKind(ComponentType type, char kind) {
 }
 
 /// @brief An operand that doesn't have the type of the others.
-bool HasOwnType(char kind) { return kind == 'c' || kind == 'e' || kind == 'n'; }
+bool HasOwnType(char kind) { return kind == 'c' || kind == 'e' || kind == 'n' || kind == 'x'; }
 
 /// @brief An operand with one component, whatever the others have.
-bool IsScalar(char kind) { return kind == 'n' || kind == 's'; }
+bool IsScalar(char kind) { return kind == 'n' || kind == 'x' || kind == 's'; }
 
 /// @brief A result that isn't of the operands' type, and that the instruction doesn't know.
 bool NeedsType(char result) { return result == 'f' || result == 'i' || result == 'u' || result == '*'; }
+
+static_assert(static_cast<uint32_t>(GroupOperation::Reduce) == SpvGroupOperationReduce && static_cast<uint32_t>(GroupOperation::InclusiveScan) == SpvGroupOperationInclusiveScan && static_cast<uint32_t>(GroupOperation::ExclusiveScan) == SpvGroupOperationExclusiveScan);
 
 uint32_t BitsOf(ComponentType type) {
   switch (type) {
@@ -322,6 +348,30 @@ EmittedValue MakeConstant(ShaderProgram& program, const std::vector<double>& num
   EmittedValue value{.components = {}, .scalar = scalar, .constant = true};
   for (const double number : numbers) value.components.push_back({program.AddConstant(scalar, number)});
   return value;
+}
+
+/// @brief What the module needs for an instruction of a group.
+SpvCapability CapabilityOfGroup(uint32_t opcode) {
+  switch (opcode) {
+    case SpvOpGroupNonUniformElect:
+      return SpvCapabilityGroupNonUniform;
+    case SpvOpGroupNonUniformAll:
+    case SpvOpGroupNonUniformAny:
+    case SpvOpGroupNonUniformAllEqual:
+      return SpvCapabilityGroupNonUniformVote;
+    case SpvOpGroupNonUniformBroadcast:
+    case SpvOpGroupNonUniformBroadcastFirst:
+    case SpvOpGroupNonUniformBallot:
+    case SpvOpGroupNonUniformBallotBitCount:
+      return SpvCapabilityGroupNonUniformBallot;
+    case SpvOpGroupNonUniformShuffle:
+      return SpvCapabilityGroupNonUniformShuffle;
+    case SpvOpGroupNonUniformQuadBroadcast:
+    case SpvOpGroupNonUniformQuadSwap:
+      return SpvCapabilityGroupNonUniformQuad;
+    default:
+      return SpvCapabilityGroupNonUniformArithmetic;
+  }
 }
 
 bool IsDerivative(uint32_t opcode) { return opcode >= SpvOpDPdx && opcode <= SpvOpFwidthCoarse; }
@@ -588,8 +638,11 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
 
   ShaderProgram& program = ctx.program;
   const Signature& signature = *FindSignature(value.op);
-  const uint32_t opcode = FindInstructionInfo(value.op)->opcode;
+  const InstructionInfo& info = *FindInstructionInfo(value.op);
+  const uint32_t opcode = info.opcode;
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.op, reason)); };
+  const bool has_groups = program.MajorVersion() > 1 || program.MinorVersion() >= 3;
+  if (info.IsOfGroup() && !has_groups) return fail(std::format("it needs SPIR-V 1.3, the module has {}.{}", program.MajorVersion(), program.MinorVersion()));
 
   // The type comes from the operands that have one, constants get it.
   std::vector<std::optional<EmittedValue>> operands(value.operands.size());
@@ -606,14 +659,14 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
     if (!IsOfKind(program.ScalarType(operand->scalar), kind)) return fail(std::format("operand {} has the wrong type", i));
     operands[i] = std::move(*operand);
   }
-  if (scalar == 0) return fail("all of its operands are constants, give one a type");
-  const ComponentType type = program.ScalarType(scalar);
+  if (scalar == 0 && !operands.empty()) return fail("all of its operands are constants, give one a type");
+  const ComponentType type = operands.empty() ? ComponentType::Invalid : program.ScalarType(scalar);
   for (size_t i = 0; i < operands.size(); ++i) {
     if (operands[i]) continue;
     const char kind = signature.operands[i];
     if (kind == 'c') return fail("its condition is a constant");
     if (!HasOwnType(kind) && !IsOfKind(type, kind)) return fail(std::format("operand {} has the wrong type", i));
-    auto operand = EmitAs(value.operands[i], HasOwnType(kind) ? program.AddType(SpvOpTypeInt, {32, 1}) : scalar, ctx);
+    auto operand = EmitAs(value.operands[i], HasOwnType(kind) ? program.AddType(SpvOpTypeInt, {32, kind == 'x' ? 0U : 1U}) : scalar, ctx);
     if (!operand) return fail(operand.error());
     operands[i] = std::move(*operand);
   }
@@ -637,6 +690,14 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   if (signature.takes != 0 && signature.takes != kVector && signature.takes != width) return fail(std::format("its operands have {} components, not {}", width, signature.takes));
   if (signature.result == '2' && width != 1) return fail("it has two results, so its operands have one component");
   if (IsDerivative(opcode) && !program.IsPixelShader()) return fail("only a pixel shader has derivatives");
+  if (opcode == SpvOpGroupNonUniformBroadcast || opcode == SpvOpGroupNonUniformQuadBroadcast || opcode == SpvOpGroupNonUniformQuadSwap) {
+    // The program doesn't have the recipe's own constants yet.
+    const auto index = value.operands[1].constant ? ResolveConstant(*value.operands[1].constant, ctx.execution.variables)->at(0) : program.ConstantValue(operands[1]->components[0]);
+    const bool is_swap = opcode == SpvOpGroupNonUniformQuadSwap;
+    if (!index && !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5))) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
+    const double most = is_swap ? 2.0 : 3.0;
+    if (index && opcode != SpvOpGroupNonUniformBroadcast && (*index < 0.0 || *index > most)) return fail(std::format("operand 1 is {}, not 0 to {}", *index, most));
+  }
 
   uint32_t result = scalar;
   if (signature.result != '=' && signature.result != '2') {
@@ -657,6 +718,11 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   }
 
   std::vector<uint32_t> ids;
+  if (info.IsOfGroup()) {
+    program.AddCapability(CapabilityOfGroup(opcode));
+    ids.push_back(program.AddConstant(program.AddType(SpvOpTypeInt, {32, 0}), SpvScopeSubgroup));
+    if (info.HasGroupOperation()) ids.push_back(static_cast<uint32_t>(*value.group_operation));
+  }
   for (size_t i = 0; i < operands.size(); ++i) ids.push_back(ComposeValue(*operands[i], IsScalar(signature.operands[i]) ? 1 : width, ctx));
   if (signature.result == '2') return EmitPair(opcode, std::move(ids), scalar, ctx);
   if (opcode >= SpvOpDPdxFine && opcode <= SpvOpFwidthCoarse) program.AddCapability(SpvCapabilityDerivativeControl);
@@ -729,7 +795,7 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
   return ctx.program.AddConstantVector(ctx.program.AddVectorType(value.scalar, width), std::move(ids));
 }
 
-std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed) {
+std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed, bool grouped) {
   size_t wanted = 0;
   bool needs_type = false;
   bool has_value = true;
@@ -756,6 +822,9 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
   if (operands != wanted) return std::unexpected(std::format("'{}' has {} operands, not {}", op, wanted, operands));
   if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a type" : has_value ? "has the type of its operands"
                                                                                                                      : "has no result, so it has no type"));
+  const InstructionInfo* info = FindInstructionInfo(op);
+  const bool needs_group = info != nullptr && info->HasGroupOperation();
+  if (grouped != needs_group) return std::unexpected(std::format("'{}' {} group_operation", op, needs_group ? "needs a" : "has no"));
   return {};
 }
 

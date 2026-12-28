@@ -158,6 +158,47 @@ D3D's meaning for numbers that SPIR-V leaves undefined, where a recipe can't kno
 | `x#[i]` | `extractelement` | `VectorExtractDynamic(v, i)` | Up to 4 components. Undefined for an index past the end |
 | `x#[i]` | `insertelement` | `VectorInsertDynamic(v, a, i)` | The same |
 
+## Waves and quads
+
+These calculate from the values of other pixels or threads: those of the wave, in SPIR-V the subgroup,
+that run the instruction at the same time. SM5 has none.
+
+| SM5 | DXIL | SPIR-V recipe | Differences |
+|---|---|---|---|
+| - | `WaveIsFirstLane` | `GroupNonUniformElect()` | Needs the capability `GroupNonUniform`. Without operands |
+| - | `WaveAnyTrue`, `WaveAllTrue` | `GroupNonUniformAny(c)`, `GroupNonUniformAll(c)` | `GroupNonUniformVote`. Of one bool |
+| - | `WaveActiveAllEqual` | `GroupNonUniformAllEqual(a)` | `GroupNonUniformVote`. One bool for a whole vector, D3D has one for each component |
+| - | `WaveActiveBallot` | `GroupNonUniformBallot(c)` | `GroupNonUniformBallot`. 4 components, of unsigned integers |
+| - | `WaveAllBitCount` | `GroupNonUniformBallotBitCount(GroupNonUniformBallot(c))` | The same, with `group_operation: reduce` |
+| - | `WavePrefixBitCount` | `GroupNonUniformBallotBitCount(GroupNonUniformBallot(c))` | The same, with `exclusive_scan` |
+| - | `WaveReadLaneFirst` | `GroupNonUniformBroadcastFirst(a)` | `GroupNonUniformBallot` |
+| - | `WaveReadLaneAt` | `GroupNonUniformBroadcast(a, lane)`, `GroupNonUniformShuffle(a, lane)` | `GroupNonUniformBallot`, `GroupNonUniformShuffle`. A broadcast needs a constant, or from SPIR-V 1.5 on the same lane in the whole wave. A shuffle takes any, as D3D |
+| - | `WaveActiveOp` sum | `GroupNonUniformFAdd(a)`, `GroupNonUniformIAdd(a)` | `GroupNonUniformArithmetic`, as all below up to the prefixes, with `group_operation: reduce` |
+| - | `WaveActiveOp` product | `GroupNonUniformFMul(a)`, `GroupNonUniformIMul(a)` | |
+| - | `WaveActiveOp` min | `GroupNonUniformFMin(a)`, `GroupNonUniformSMin(a)`, `GroupNonUniformUMin(a)` | `GroupNonUniformUMin` needs an unsigned operand |
+| - | `WaveActiveOp` max | `GroupNonUniformFMax(a)`, `GroupNonUniformSMax(a)`, `GroupNonUniformUMax(a)` | The same for `GroupNonUniformUMax` |
+| - | `WaveActiveBit` | `GroupNonUniformBitwiseAnd(a)`, `GroupNonUniformBitwiseOr(a)`, `GroupNonUniformBitwiseXor(a)` | |
+| - | `WavePrefixOp` | `GroupNonUniformFAdd(a)`, `GroupNonUniformIAdd(a)`, `GroupNonUniformFMul(a)`, `GroupNonUniformIMul(a)` | With `exclusive_scan`: D3D's prefixes are without the lane itself. `inclusive_scan` is with it |
+| - | `QuadReadLaneAt` | `GroupNonUniformQuadBroadcast(a, 2)` | `GroupNonUniformQuad`. The index is 0 to 3, a constant or from SPIR-V 1.5 on the same in the whole quad. D3D takes any |
+| - | `QuadOp` | `GroupNonUniformQuadSwap(a, 0)` | `GroupNonUniformQuad`. A constant: 0 is `QuadReadAcrossX`, 1 `QuadReadAcrossY`, 2 `QuadReadAcrossDiagonal` |
+| - | `QuadVote` | `LogicalOr(q, GroupNonUniformQuadSwap(q, 1))` | Any, with `q = LogicalOr(c, GroupNonUniformQuadSwap(c, 0))`. All: with `LogicalAnd` |
+| - | `WaveMultiPrefixBitCount` | `GroupNonUniformBallotBitCount(BitwiseAnd(GroupNonUniformBallot(c), mask))` | With `exclusive_scan` |
+
+- **Capability.** The last column names the one that the instruction adds to the module. The scope is
+  always the subgroup, so neither an `emit` nor a pattern has an operand for it.
+- **Version.** They need SPIR-V 1.3, so Vulkan 1.1. In an older module they are an error.
+- **Device.** Vulkan doesn't promise more than `GroupNonUniformElect` in compute shaders. Before it uses the module
+  the host checks `VkPhysicalDeviceSubgroupProperties` (or `subgroupSupportedOperations` and the
+  others of `VkPhysicalDeviceVulkan11Properties`): `supportedOperations` has a bit for each capability
+  (`VK_SUBGROUP_FEATURE_BASIC_BIT` for `GroupNonUniform`, then `VOTE`, `BALLOT`, `ARITHMETIC`, `SHUFFLE`, `QUAD`),
+  `supportedStages` has the stage of the shader, and quads outside of pixel and compute shaders need
+  `quadOperationsInAllStages`. An index that isn't a constant needs the feature `subgroupBroadcastDynamicId`, except for
+  a shuffle. 8, 16 and 64 bit integers and 16 bit floats need `shaderSubgroupExtendedTypes`.
+- **Place.** The result depends on the pixels or threads that get to the instruction, so on the branch it is in.
+- **Helper pixels.** They can be left out of all but quad instructions, as in D3D.
+- **Not active.** Reading from a lane that isn't active is undefined, as in D3D.
+- A pattern with `group_operation` matches only this one, one without it any.
+
 ## Functions of HLSL that D3D's compilers write out
 
 They are one instruction in SPIR-V, so shaders have them and recipes can make them.
@@ -189,7 +230,8 @@ They are one instruction in SPIR-V, so shaders have them and recipes can make th
 
 | SM5 | DXIL | SPIR-V recipe | Why |
 |---|---|---|---|
-| - | `Wave*`, `Quad*` | - | They calculate from other pixels or threads. SPIR-V has them from version 1.3 on (`GroupNonUniform*`), with features that the device may not have. They can be matched |
+| - | `WaveGetLaneIndex`, `WaveGetLaneCount` | - | Built-in inputs in SPIR-V, `SubgroupLocalInvocationId` and `SubgroupSize`, not instructions |
+| - | `WaveMatch`, `WaveMultiPrefixOp` | - | Only an extension has them, `SPV_NV_shader_subgroup_partitioned` or `SPV_EXT_shader_subgroup_partitioned`. Which one depends on what the game's device was created with, and a recipe can't know that |
 | `eval_*` | `EvalCentroid`, `EvalSnapped`, `EvalSampleIndex` | - | Reads of an input, not of a value |
 | - | matrices, linear algebra | - | Values of a recipe are numbers and vectors. Take the columns of a matrix one by one |
 | - | `alloca`, `load`, `store`, `getelementptr`, `phi`, `extractvalue` | - | A named emit is the variable, and patterns are followed through these |

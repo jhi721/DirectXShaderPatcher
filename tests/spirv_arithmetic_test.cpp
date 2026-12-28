@@ -2,6 +2,7 @@
 // the table of docs/spirv_arithmetic.md.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <format>
@@ -10,6 +11,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "src/dxp/spirv/InstructionInfo.hpp"
@@ -33,8 +36,8 @@ std::string F64(const std::string& value) { return Typed(value, "F64"); }
 std::string I32(const std::string& value) { return Typed(value, "I32"); }
 std::string U32(const std::string& value) { return Typed(value, "U32"); }
 std::string Any(const std::string& value) { return std::format("{{constant: {}}}", value); }
-std::string Op(const std::string& op, const std::string& operands, const std::string& type = "") {
-  return std::format("{{op: {}, operands: [{}]{}}}", op, operands, type.empty() ? "" : ", type: " + type);
+std::string Op(const std::string& op, const std::string& operands, const std::string& type = "", const std::string& group = "") {
+  return std::format("{{op: {}, operands: [{}]{}{}}}", op, operands, type.empty() ? "" : ", type: " + type, group.empty() ? "" : ", group_operation: " + group);
 }
 std::string Bits(const std::string& value) { return Op("Bitcast", U32(value), "F32"); }
 std::string Bool(const std::string& value) { return Op("INotEqual", U32(value) + ", " + Any("0")); }
@@ -49,6 +52,7 @@ struct Case {
   char result = 'f';             ///< `f`, `i`, `u`, `b`, or `d` for a float of another size.
   std::vector<double> expected;  ///< Of the instruction. Empty for one that can't run for a single pixel.
   std::string made;              ///< The instruction with the result, when it isn't `op`.
+  std::string group;             ///< Its group_operation.
 };
 
 /// @brief One with the edges of its range where that says something.
@@ -222,6 +226,32 @@ const std::vector<Case>& Cases() {
       {"VectorExtractDynamic", {F32("[1, 2, 3]"), U32("2")}, "", 'f', {3}},
       {"VectorInsertDynamic", {F32("[1, 2, 3]"), Any("9"), Any("1")}, "", 'f', {1, 9, 3}},
 
+      // Of a group. The interpreter's has four pixels with the same numbers, and this one is the third.
+      {"GroupNonUniformElect", {}, "", 'b', {0}},
+      {"GroupNonUniformAll", {Bool("1")}, "", 'b', {1}},
+      {"GroupNonUniformAny", {Bool("0")}, "", 'b', {0}},
+      {"GroupNonUniformAllEqual", {F32("[1, 2]")}, "", 'b', {1}},
+      {"GroupNonUniformBroadcast", {F32("[1, 2]"), Any("3")}, "", 'f', {1, 2}},
+      {"GroupNonUniformBroadcastFirst", {Bool("[1, 0]")}, "", 'b', {1, 0}},
+      {"GroupNonUniformBallot", {Bool("1")}, "", 'u', {15, 0, 0, 0}},
+      {"GroupNonUniformBallotBitCount", {U32("[13, 0, 0, 0]")}, "", 'u', {3}, "", "reduce"},
+      {"GroupNonUniformShuffle", {I32("[1, 2]"), Any("3")}, "", 'i', {1, 2}},
+      {"GroupNonUniformIAdd", {I32("[5, -5]")}, "", 'i', {20, -20}, "", "reduce"},
+      {"GroupNonUniformFAdd", {F32("[1.5, 2]")}, "", 'f', {4.5, 6}, "", "inclusive_scan"},
+      {"GroupNonUniformIMul", {U32("65537")}, "", 'u', {131073}, "", "exclusive_scan"},
+      {"GroupNonUniformFMul", {F32("[2, 3]")}, "", 'f', {4, 9}, "", "exclusive_scan"},
+      {"GroupNonUniformSMin", {I32("-1")}, "", 'i', {-1}, "", "reduce"},
+      {"GroupNonUniformUMin", {U32("4294967295")}, "", 'u', {4294967295}, "", "reduce"},
+      {"GroupNonUniformFMin", {F32("[1, 2]")}, "", 'f', {1, 2}, "", "reduce"},
+      {"GroupNonUniformSMax", {I32("-1")}, "", 'i', {-1}, "", "reduce"},
+      {"GroupNonUniformUMax", {U32("4294967295")}, "", 'u', {4294967295}, "", "reduce"},
+      {"GroupNonUniformFMax", {F32("[1, 2]")}, "", 'f', {1, 2}, "", "reduce"},
+      {"GroupNonUniformBitwiseAnd", {U32("12")}, "", 'u', {12}, "", "reduce"},
+      {"GroupNonUniformBitwiseOr", {U32("12")}, "", 'u', {12}, "", "reduce"},
+      {"GroupNonUniformBitwiseXor", {U32("12")}, "", 'u', {12}, "", "inclusive_scan"},
+      {"GroupNonUniformQuadBroadcast", {F32("[1, 2]"), Any("3")}, "", 'f', {1, 2}},
+      {"GroupNonUniformQuadSwap", {F32("[1, 2]"), Any("2")}, "", 'f', {1, 2}},
+
       // Pixels next to this one.
       {"DPdx", {"{capture: color}"}},
       {"DPdy", {"{capture: color}"}},
@@ -309,11 +339,12 @@ void CheckMakes(const std::string& entry, char result, const std::vector<double>
 void TestCases() {
   for (const Case& test : Cases()) {
     const std::string made = test.made.empty() ? test.op : test.made;
-    const std::string entry = Op(test.op, Join(test.operands), test.type);
+    const std::string entry = Op(test.op, Join(test.operands), test.type, test.group);
     const bool constructs = test.op == "CompositeConstruct";  // It isn't an instruction until something uses the vector.
     const bool pair = test.op.ends_with("Extended") || test.op.ends_with("Struct") || test.op == "IAddCarry" || test.op == "ISubBorrow";
     Check(FindInstructionInfo(made)->Is(pair ? InstructionInfo::kPair : InstructionInfo::kPure), test.op + " can go when nothing uses it");
-    for (const spv_target_env version : kVersions) {
+    for (spv_target_env version : kVersions) {
+      if (version == SPV_ENV_UNIVERSAL_1_0 && test.op.starts_with("GroupNonUniform")) version = SPV_ENV_UNIVERSAL_1_3;
       const RecipeReport report = Apply(Uses(Named(entry), test.result), Wide(version), test.op);
       if (!report.modified || constructs) continue;
       const auto program = ShaderProgram::FromBytes(report.output_bytes);
@@ -326,7 +357,7 @@ void TestCases() {
       // It can be matched, with all of its operands.
       std::string operands;
       for (size_t i = 0; i < test.operands.size(); ++i) operands += std::format("{}{{capture: operand{}}}", i == 0 ? "" : ", ", i);
-      const auto matched = Run(Rule(std::format("      match: {{op: {}, capture: all, operands: [{}]}}\n", test.op, operands)), report.output_bytes);
+      const auto matched = Run(Rule(std::format("      match: {{op: {}, capture: all, operands: [{}]{}}}\n", test.op, operands, test.group.empty() ? "" : ", group_operation: " + test.group)), report.output_bytes);
       Check(matched && Matches(*matched) >= 1, test.op + " is matched");
     }
   }
@@ -476,6 +507,119 @@ void TestCapabilities() {
   }
 }
 
+/// @brief What the interpreter's group can't tell apart is compared by words.
+void TestGroups() {
+  const auto count = [](const std::string& group, const std::string& ballot) { return Op("GroupNonUniformBallotBitCount", ballot, "", group); };
+  for (const auto& [group, sum, bits, word] : {std::tuple("reduce", 20.0, 3.0, 0U), std::tuple("inclusive_scan", 15.0, 2.0, 1U), std::tuple("exclusive_scan", 10.0, 1.0, 2U)}) {
+    const std::string emit = Op("GroupNonUniformIAdd", U32("5"), "", group);
+    CheckMakes(emit, 'u', {sum}, "GroupNonUniformIAdd", group);
+    CheckMakes(count(group, U32("[13, 0, 0, 0]")), 'u', {bits}, "GroupNonUniformBallotBitCount", group);
+    const auto program = ShaderProgram::FromBytes(Apply(Uses(Named(emit), 'u'), Wide(), group).output_bytes);
+    const Instruction* made = FindLast(*program, FindInstructionInfo("GroupNonUniformIAdd")->opcode);
+    Check(made->operands.size() == 3 && program->ConstantValue({made->operands[0]}) == 3.0 && made->operands[1] == word, std::string(group) + " has its words");
+  }
+  for (const char* direction : {"0", "1", "2"}) {
+    const auto program = ShaderProgram::FromBytes(Apply(Uses(Named(Op("GroupNonUniformQuadSwap", "{capture: color}, " + Any(direction))), 'f'), Wide(), "a swap").output_bytes);
+    const Instruction* made = FindLast(*program, FindInstructionInfo("GroupNonUniformQuadSwap")->opcode);
+    Check(program->ConstantValue({made->operands[0]}) == 3.0 && program->ConstantValue({made->operands[2]}) == std::stod(direction), "a swap has its direction");
+  }
+  // The recipes of the docs for more than one instruction.
+  CheckMakes(count("reduce", Op("GroupNonUniformBallot", Bool("1"))), 'u', {4}, "GroupNonUniformBallotBitCount", "WaveAllBitCount");
+  CheckMakes(count("exclusive_scan", Op("BitwiseAnd", Op("GroupNonUniformBallot", Bool("1")) + ", " + U32("[14, 0, 0, 0]"))), 'u', {1}, "GroupNonUniformBallotBitCount", "WaveMultiPrefixBitCount");
+  const auto either = [](const std::string& value, const std::string& direction) { return Op("LogicalOr", value + ", " + Op("GroupNonUniformQuadSwap", value + ", " + Any(direction))); };
+  CheckMakes(either(either(Bool("1"), "0"), "1"), 'b', {1}, "LogicalOr", "QuadAny");
+
+  // An index can be calculated from SPIR-V 1.5 on, that of a shuffle always.
+  const std::string index = Op("ConvertFToU", "{capture: color, components: x}", "U32");
+  for (const std::string op : {"GroupNonUniformBroadcast", "GroupNonUniformQuadBroadcast"}) {
+    const std::string rule = Uses(Named(Op(op, "{capture: color}, " + index)), 'f');
+    Apply(rule, Wide(SPV_ENV_UNIVERSAL_1_5), op + " with a calculated index");
+    CheckError(rule, Wide(SPV_ENV_UNIVERSAL_1_4), "can't emit '" + op + "': operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
+  }
+  Apply(Uses(Named(Op("GroupNonUniformShuffle", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_3), "a shuffle with a calculated index");
+  CheckError(Uses(Named(Op("GroupNonUniformQuadSwap", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_6), "can't emit 'GroupNonUniformQuadSwap': operand 1 isn't a constant");
+
+  const auto fails = [](const std::string& entry, const std::string& message, char result = 'f') { CheckError(Uses(Named(entry), result), Wide(), message); };
+  fails(Op("GroupNonUniformQuadSwap", F32("1") + ", " + Any("3")), "can't emit 'GroupNonUniformQuadSwap': operand 1 is 3, not 0 to 2");
+  fails(Op("GroupNonUniformQuadBroadcast", F32("1") + ", " + Any("4")), "can't emit 'GroupNonUniformQuadBroadcast': operand 1 is 4, not 0 to 3");
+  fails(Op("GroupNonUniformBroadcast", F32("1") + ", " + I32("1")), "can't emit 'GroupNonUniformBroadcast': operand 1 has the wrong type");
+  fails(Op("GroupNonUniformBroadcast", F32("1") + ", " + Any("[1, 2]")), "can't emit 'GroupNonUniformBroadcast': operand 1 has 2 components, not one");
+  fails(Op("GroupNonUniformAll", Bool("[1, 1]")), "can't emit 'GroupNonUniformAll': its operands have 2 components, not 1", 'b');
+  fails(Op("GroupNonUniformUMin", I32("1"), "", "reduce"), "can't emit 'GroupNonUniformUMin': operand 0 has the wrong type", 'i');
+  fails(Op("GroupNonUniformBallotBitCount", U32("1"), "", "reduce"), "can't emit 'GroupNonUniformBallotBitCount': its operands have 1 components, not 4", 'u');
+  fails(Op("GroupNonUniformFAdd", F32("1")), "'GroupNonUniformFAdd' needs a group_operation");
+  fails(Op("GroupNonUniformBroadcastFirst", F32("1"), "", "reduce"), "'GroupNonUniformBroadcastFirst' has no group_operation");
+  fails(Op("saturate", F32("1"), "", "reduce"), "'saturate' has no group_operation");
+  fails("{constant: 1, type: F32, group_operation: reduce}", "only an op can have a group_operation");
+  CheckError(Rule("      match: {op: FAdd, group_operation: reduce}\n"), Wide(), "'FAdd' has no group_operation");
+  CheckError(Rule("      match: {op: FAdd, operands: [{op: constant, group_operation: reduce}]}\n"), Wide(), "'constant' has no group_operation");
+  CheckError(Rule("      match: {op: FAdd, operands: [{capture: a, group_operation: reduce}]}\n"), Wide(), "only an op can have a group_operation");
+  CheckError(Rule("      match: {op: GroupNonUniformFAdd, operands: [{}, {}, {}]}\n"), Wide(), "'GroupNonUniformFAdd' has 2 operands that can be matched, not 3");
+  for (const Case& test : Cases()) {
+    if (test.op.starts_with("GroupNonUniform")) CheckError(Uses(Named(Op(test.op, Join(test.operands), "", test.group)), test.result), Wide(SPV_ENV_UNIVERSAL_1_0), "can't emit '" + test.op + "': it needs SPIR-V 1.3, the module has 1.0");
+  }
+
+  // Component by component, so a pattern can follow one of them.
+  for (const Case& test : Cases()) {
+    const bool whole = std::ranges::contains(std::array{"Elect", "All", "Any", "AllEqual", "Ballot", "BallotBitCount"}, test.op.substr(std::min<size_t>(test.op.size(), 15)));
+    if (test.op.starts_with("GroupNonUniform")) Check(FindInstructionInfo(test.op)->Is(InstructionInfo::kEach) != whole, test.op + (whole ? " works on whole values" : " works on each component"));
+  }
+
+  using Names = std::vector<std::string>;
+  const std::pair<std::string, std::string> capabilities[] = {{"Elect", ""}, {"All", "Vote"}, {"Any", "Vote"}, {"AllEqual", "Vote"}, {"Broadcast", "Ballot"}, {"BroadcastFirst", "Ballot"}, {"Ballot", "Ballot"}, {"BallotBitCount", "Ballot"}, {"Shuffle", "Shuffle"}, {"QuadBroadcast", "Quad"}, {"QuadSwap", "Quad"}};
+  for (const Case& test : Cases()) {
+    if (!test.op.starts_with("GroupNonUniform")) continue;
+    const auto* const found = std::ranges::find(capabilities, test.op.substr(15), &std::pair<std::string, std::string>::first);
+    const std::string wanted = "GroupNonUniform" + (found == std::end(capabilities) ? "Arithmetic" : found->second);
+    const RecipeReport report = Apply(Uses(Named(Op(test.op, Join(test.operands), "", test.group)), test.result), Wide(), test.op);
+    Check(report.added_capabilities == Names{wanted} && report.added_extensions.empty(), test.op + " needs the capability " + wanted);
+  }
+}
+
+/// @brief In a module that has the same instruction with every group operation and direction.
+void TestGroupPatterns() {
+  const std::string body = R"(%input = OpLoad %vec4 %in
+%scaled = OpFMul %vec4 %input %two4
+%all = OpGroupNonUniformFAdd %vec4 %u3 Reduce %scaled
+%with = OpGroupNonUniformFAdd %vec4 %u3 InclusiveScan %scaled
+%before = OpGroupNonUniformFAdd %vec4 %u3 ExclusiveScan %scaled
+%across_x = OpGroupNonUniformQuadSwap %vec4 %u3 %all %u0
+%across_y = OpGroupNonUniformQuadSwap %vec4 %u3 %with %u1
+%diagonal = OpGroupNonUniformQuadSwap %vec4 %u3 %before %u2
+%sum = OpFAdd %vec4 %across_x %across_y
+%color = OpFAdd %vec4 %sum %diagonal
+OpStore %out %color
+)";
+  std::string text = Module(body, "%uint = OpTypeInt 32 0\n%u0 = OpConstant %uint 0\n%u1 = OpConstant %uint 1\n%u2 = OpConstant %uint 2\n%u3 = OpConstant %uint 3\n%two4 = OpConstantComposite %vec4 %f2 %f2 %f2 %f2\n");
+  for (const char* capability : {"GroupNonUniformArithmetic", "GroupNonUniformQuad"}) text = WithCapability(std::move(text), capability);
+  const Bytes module = Assemble(text, SPV_ENV_UNIVERSAL_1_3);
+  CheckValid(module, "a module with groups");
+  const auto rule = [](const std::string& pattern) { return Rule("      match: " + pattern + "\n"); };
+  const std::string scaled = "{op: FMul, operands: [{capture: color}, {constant: 2}]}";
+  Apply(rule("{op: GroupNonUniformFAdd, operands: [" + scaled + "]}"), module, "any group operation", 3);
+  Apply(rule("{op: GroupNonUniformQuadSwap, operands: [{}, {op: constant}]}"), module, "any direction", 3);
+  Apply(rule("{op: GroupNonUniformQuadSwap, operands: [{}, {constant: 3}]}"), module, "no direction", 0);
+  // What only gets one component has only that one of the operands.
+  const std::string one = Replaced(text, "OpStore %out %color\n", "%x = OpCompositeExtract %float %all 0\n%half_x = OpFMul %float %x %half\n%changed = OpCompositeInsert %vec4 %half_x %color 0\nOpStore %out %changed\n");
+  Apply(Rule("      match: {op: FMul, capture: half, operands: [{op: GroupNonUniformFAdd, operands: [{capture: value}]}, {constant: 0.5}]}\n      emit:\n        - {op: FMul, operands: [{capture: value}, {constant: 2}], replace_captured: half}\n"), Assemble(one, SPV_ENV_UNIVERSAL_1_3), "one component of a group's value");
+  // Each of them is next to another direction. The sum of the color is 2 * (4 + 3 + 2) times the input.
+  const std::tuple<std::string, int, double> operations[] = {{"reduce", 0, 4.0}, {"inclusive_scan", 1, 3.0}, {"exclusive_scan", 2, 2.0}};
+  for (const auto& [group, direction, share] : operations) {
+    const std::string reduction = "{op: GroupNonUniformFAdd, group_operation: " + group + ", operands: [" + scaled + "]}";
+    Apply(rule(reduction), module, group);
+    for (int other = 0; other < 3; ++other) {
+      Apply(rule(std::format("{{op: GroupNonUniformQuadSwap, operands: [{}, {{constant: {}}}]}}", reduction, other)), module, group + " in a swap", other == direction ? 1 : 0);
+    }
+    const RecipeReport report = Apply(Rule("      match: {op: GroupNonUniformFAdd, capture: made, group_operation: " + group + ", operands: [{capture: value}]}\n      emit:\n        - {op: FMul, operands: [{capture: value}, {constant: 0}], replace_captured: made}\n"), module, group + " is replaced");
+    CheckPixels(module, report.output_bytes, group + " is replaced", [&](std::vector<double> pixel, const auto&) {
+      for (size_t i = 0; i < 4; ++i) pixel[i] *= (9.0 - share) / 9.0;
+      return pixel;
+    });
+    const auto program = ShaderProgram::FromBytes(report.output_bytes);
+    Check(std::ranges::count(program->Instructions(), FindInstructionInfo("GroupNonUniformFAdd")->opcode, &Instruction::opcode) == 2, group + " goes when nothing uses it");
+  }
+}
+
 void TestErrors() {
   const Bytes module = Wide();
   const auto fails = [&](const std::string& entry, const std::string& message, char result = 'f') { CheckError(Uses(Named(entry), result), module, message); };
@@ -497,7 +641,7 @@ void TestErrors() {
   fails(Op("GLSL.PackHalf2x16", F32("[1, 2]"), "U32"), "'GLSL.PackHalf2x16' has the type of its operands", 'u');
   fails(Op("udiv", I32("1") + ", " + Any("1")), "can't emit 'udiv': operand 0 has the wrong type", 'u');
   fails(Op("udiv", U32("1")), "'udiv' has 2 operands, not 1", 'u');
-  fails(Op("GroupNonUniformAll", Bool("1")), "'GroupNonUniformAll' can't be emitted", 'b');
+  fails(Op("GroupNonUniformInverseBallot", U32("[1, 0, 0, 0]")), "'GroupNonUniformInverseBallot' can't be emitted", 'b');
 
   const Bytes narrow = Assemble(Module(Color("OpStore %out %color\n")));
   CheckError(Uses(Named(Op("FConvert", F32("1"), "F16")), 'd'), narrow, "can't emit 'FConvert': the module doesn't have the type");
@@ -536,6 +680,8 @@ int main(int argc, char** argv) {
   TestPixels();
   TestPairs();
   TestCapabilities();
+  TestGroups();
+  TestGroupPatterns();
   TestErrors();
   TestCompilers(folder);
   if (failures == 0) std::cout << "spirv_arithmetic_test passed\n";

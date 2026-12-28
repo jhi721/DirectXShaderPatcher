@@ -47,9 +47,15 @@ struct meta<dxp::spirv::step::MatchKind> {
 };
 
 template <>
+struct meta<dxp::spirv::step::GroupOperation> {
+  using T = dxp::spirv::step::GroupOperation;
+  static constexpr auto value = enumerate("reduce", T::Reduce, "inclusive_scan", T::InclusiveScan, "exclusive_scan", T::ExclusiveScan);
+};
+
+template <>
 struct meta<dxp::spirv::step::ValuePattern> {
   using T = dxp::spirv::step::ValuePattern;
-  static constexpr auto value = object("op", &T::op, "capture", &T::capture, "match_capture", &T::match_capture,
+  static constexpr auto value = object("op", &T::op, "group_operation", &T::group_operation, "capture", &T::capture, "match_capture", &T::match_capture,
                                        "constant", &T::constant, "resource", &T::resource, "input", &T::input,
                                        "output", &T::output, "operands", &T::operands);
 };
@@ -59,7 +65,7 @@ struct meta<dxp::spirv::step::EmitPattern> {
   using T = dxp::spirv::step::EmitPattern;
   static constexpr auto value = object("name", &T::name, "op", &T::op, "function", &T::function, "capture", &T::capture,
                                        "constant", &T::constant, "resource", &T::resource, "field", &T::field,
-                                       "components", &T::components, "type", &T::type, "operands", &T::operands,
+                                       "components", &T::components, "type", &T::type, "group_operation", &T::group_operation, "operands", &T::operands,
                                        "replace_captured", &T::replace_captured);
 };
 
@@ -68,7 +74,7 @@ struct meta<dxp::spirv::step::EmitValue> {
   using T = dxp::spirv::step::EmitValue;
   static constexpr auto value = object("op", &T::op, "function", &T::function, "capture", &T::capture,
                                        "constant", &T::constant, "resource", &T::resource, "field", &T::field,
-                                       "components", &T::components, "type", &T::type, "operands", &T::operands);
+                                       "components", &T::components, "type", &T::type, "group_operation", &T::group_operation, "operands", &T::operands);
 };
 
 }  // namespace glz

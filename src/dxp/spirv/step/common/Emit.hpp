@@ -51,7 +51,7 @@ bool EmitHasEffect(const EmitValue& value, const dxp::ValidationContext& context
 /// @brief False for an instruction or a function without a result.
 bool EmitHasValue(const EmitValue& value, const dxp::ValidationContext& context);
 
-/// @brief Checks an `op` that can be emitted and its number of operands.
-std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed);
+/// @brief Checks an `op` that can be emitted and what it is given.
+std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t operands, bool typed, bool grouped);
 
 }  // namespace dxp::spirv::step::common
