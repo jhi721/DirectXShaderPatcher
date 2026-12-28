@@ -653,9 +653,83 @@ class Interpreter {
     }
   }
 
+  /// @brief As if four invocations ran, all with the numbers of this one, which is the third.
+  Value Group(const Instruction& it, const dxp::spirv::InstructionInfo& info) const {
+    constexpr uint32_t kGroup = 4;
+    constexpr uint32_t kIndex = 2;
+    if (values_.at(it.operands[0]).number != SpvScopeSubgroup) Fail("the scope isn't the subgroup");
+    const Value value = it.operands.size() > 1 ? values_.at(it.operands[info.FirstOperand()]) : Value{};
+    const auto check_index = [&](uint32_t end) {
+      if (values_.at(it.operands[2]).number >= end) Fail("an index is out of range");
+    };
+    uint32_t count = kGroup;
+    if (info.HasGroupOperation() && it.operands[1] == SpvGroupOperationInclusiveScan) count = kIndex + 1;
+    if (info.HasGroupOperation() && it.operands[1] == SpvGroupOperationExclusiveScan) count = kIndex;
+    const Type type = ScalarOf(it.type);
+    const auto each = [&](const auto& calculate) {
+      Value result = value;
+      for (Value& part : result.parts) part.number = calculate(part.number);
+      result.number = calculate(value.number);
+      return result;
+    };
+    const auto repeat = [&](const auto& calculate) {
+      return each([&](double number) {
+        double result = number;
+        for (uint32_t i = 1; i < count; ++i) result = calculate(result, number);
+        return result;
+      });
+    };
+    switch (it.opcode) {
+      case SpvOpGroupNonUniformElect:
+        return {.number = 0.0};
+      case SpvOpGroupNonUniformAll:
+      case SpvOpGroupNonUniformAny:
+      case SpvOpGroupNonUniformBroadcastFirst:
+        return value;
+      case SpvOpGroupNonUniformAllEqual: {
+        const auto equal = [](const Value& part) { return !std::isnan(part.number); };
+        return {.number = equal(value) && std::ranges::all_of(value.parts, equal) ? 1.0 : 0.0};
+      }
+      case SpvOpGroupNonUniformBroadcast:
+      case SpvOpGroupNonUniformShuffle:
+      case SpvOpGroupNonUniformQuadBroadcast:
+        check_index(kGroup);
+        return value;
+      case SpvOpGroupNonUniformQuadSwap:
+        check_index(3);
+        return value;
+      case SpvOpGroupNonUniformBallot:
+        return {.parts = {{.number = value.number != 0.0 ? 15.0 : 0.0}, {}, {}, {}}};
+      case SpvOpGroupNonUniformBallotBitCount:
+        return {.number = static_cast<double>(std::popcount(Cut(Pack(Type::U32, value.parts.at(0).number), count)))};
+      case SpvOpGroupNonUniformIAdd:
+        return repeat([&](double a, double b) { return Unpack(type, Pack(type, a) + Pack(type, b)); });
+      case SpvOpGroupNonUniformIMul:
+        return repeat([&](double a, double b) { return Unpack(type, Pack(type, a) * Pack(type, b)); });
+      case SpvOpGroupNonUniformBitwiseXor:
+        return repeat([&](double a, double b) { return Unpack(type, Pack(type, a) ^ Pack(type, b)); });
+      case SpvOpGroupNonUniformFAdd:
+        return repeat([&](double a, double b) { return Fit(type, a + b); });
+      case SpvOpGroupNonUniformFMul:
+        return repeat([&](double a, double b) { return Fit(type, a * b); });
+      case SpvOpGroupNonUniformSMin:
+      case SpvOpGroupNonUniformUMin:
+      case SpvOpGroupNonUniformFMin:
+      case SpvOpGroupNonUniformSMax:
+      case SpvOpGroupNonUniformUMax:
+      case SpvOpGroupNonUniformFMax:
+      case SpvOpGroupNonUniformBitwiseAnd:
+      case SpvOpGroupNonUniformBitwiseOr:
+        return value;
+      default:
+        Fail("instruction " + std::to_string(it.opcode));
+    }
+  }
+
   Value Evaluate(const Instruction& it) {
     const auto value = [&](size_t operand) -> const Value& { return values_.at(it.operands[operand]); };
     const dxp::spirv::InstructionInfo* info = dxp::spirv::FindInstructionInfo(it.opcode);
+    if (info != nullptr && info->IsOfGroup()) return Group(it, *info);
     if (info != nullptr && info->Is(dxp::spirv::InstructionInfo::kEach)) return Each(it);
     switch (it.opcode) {
       case SpvOpLoad:

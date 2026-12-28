@@ -17,6 +17,13 @@ enum class MatchKind : std::uint8_t {
   MatchAll,
 };
 
+/// @brief Of which pixels or threads of its group an instruction like GroupNonUniformIAdd takes the values. The active ones:
+enum class GroupOperation : std::uint8_t {
+  Reduce,         ///< All of them.
+  InclusiveScan,  ///< Those before this one, and this one.
+  ExclusiveScan,  ///< Those before this one.
+};
+
 /// @brief A number, or the name of an env variable that has it.
 using Number = std::variant<std::string, double>;
 /// @brief One number for all components, or one for each.
@@ -38,6 +45,8 @@ struct ValuePattern {
   /// @brief A SPIR-V instruction without its "Op" ("FMul"), a function of GLSL.std.450 ("GLSL.Exp2"), or a group of
   /// instructions that compilers use for the same: "saturate" (operand: the value), "mad" (a, b, c), "constant" (any).
   std::string op;
+  /// @brief Of the op. Without it any matches.
+  std::optional<GroupOperation> group_operation;
   std::string capture;        ///< Names the value, for later steps too.
   std::string match_capture;  ///< It has to be this captured value.
   std::optional<Constant> constant;
@@ -54,6 +63,7 @@ struct FeedsPattern {
 /// @brief The instruction a rule matches.
 struct MatchPattern {
   std::string op;  ///< As in ValuePattern, without "constant".
+  std::optional<GroupOperation> group_operation;
   std::string capture;
   std::vector<ValuePattern> operands;
   std::optional<FeedsPattern> feeds;
@@ -65,6 +75,8 @@ struct EmitValue {
   std::string function;  ///< Declared by an earlier step.
   std::string capture;   ///< A captured value, or the name of an earlier emit of the rule.
   std::optional<Constant> constant;
+  /// @brief Of an op that has one, which needs it.
+  std::optional<GroupOperation> group_operation;
   std::string resource;                    ///< The handle of an added input or cbuffer, or of a texture or sampler as an operand.
   std::string field;                       ///< Of the cbuffer.
   std::string components;                  ///< Only these of the value, some of xyzw in any order.

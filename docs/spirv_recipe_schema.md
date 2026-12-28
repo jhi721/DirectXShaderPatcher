@@ -83,6 +83,7 @@ SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
 |---|---|
 | `op` | what calculates the value; without it any value fits |
 | `operands` | patterns for the first operands, the others are ignored. Two that can change places (`FMul`, `FAdd`, ...) match either way |
+| `group_operation` | which values of its [wave](spirv_arithmetic.md#waves-and-quads) the `op` takes: `reduce`, `inclusive_scan` or `exclusive_scan`. Without it any matches. The scope isn't an operand of a pattern |
 | `constant` | a number, the name of an `env` variable, or a list of 1 to 4 of them, one for each component. Compared at the precision of the module's type |
 | `resource` | what a descriptor has, see below |
 | `capture` | names the value, for `emit` and for later steps. A captured constant is reported in `RecipeReport::immediate_values`, one of a descriptor in `resource_usage` |
@@ -168,7 +169,16 @@ emit:
   - { op: ShiftRightLogical, operands: [{ capture: product, components: y }, { constant: 2 }], replace_captured: quotient }
 ```
 
-  Derivatives (`DPdxFine`, ...) are for pixel shaders only. These can be emitted too:
+  Derivatives (`DPdxFine`, ...) are for pixel shaders only. An instruction of a
+  [wave](spirv_arithmetic.md#waves-and-quads) that reduces or scans needs a `group_operation`, and all of them need
+  SPIR-V 1.3 and a device that supports them:
+
+```yaml
+emit:
+  - { op: GroupNonUniformFMax, group_operation: reduce, operands: [{ capture: brightness }], replace_captured: brightest }
+```
+
+  These can be emitted too:
 
 | op | operands |
 |---|---|

@@ -38,6 +38,6 @@ struct MatchContext {
 std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPattern& pattern, const MatchContext& ctx);
 
 /// @brief Checks an `op` and its number of operands. `root`: for the instruction of a rule.
-std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root);
+std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root, bool grouped);
 
 }  // namespace dxp::spirv::step::common

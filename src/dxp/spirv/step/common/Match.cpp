@@ -20,6 +20,7 @@ constexpr uint32_t kMaxGoals = 1'000'000;  // For one instruction. Real patterns
 /// @brief A pattern with its names looked up.
 struct Node {
   std::vector<uint32_t> opcodes;  ///< One of them, empty for any value.
+  std::optional<GroupOperation> group_operation;
   bool any_constant = false;
   std::string capture;
   std::string match_capture;
@@ -99,10 +100,11 @@ bool IsFollowed(uint32_t opcode) {
   }
 }
 
-/// @brief How many of the first operands are ids. The rest can't be matched.
+/// @brief How many of the operands from the first one on are ids. The rest can't be matched.
 size_t CountOperands(const InstructionInfo& info) {
   std::string_view kinds = info.operands;
   while (kinds.starts_with('t') || kinds.starts_with('r')) kinds.remove_prefix(1);
+  kinds.remove_prefix(info.FirstOperand());
   return std::min(kinds.find_first_not_of('i'), kinds.size());
 }
 
@@ -140,6 +142,7 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
   } else {
     node.opcodes = {FindInstructionInfo(pattern.op)->opcode};
     if (node.opcodes[0] == SpvOpFMul) node.opcodes.push_back(SpvOpVectorTimesScalar);
+    node.group_operation = pattern.group_operation;
     node.operands = std::move(operands);
   }
   return node;
@@ -224,7 +227,8 @@ class Matcher {
       const Instruction& instruction = ctx_.program.Instructions()[definition];
       const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
       if (info == nullptr || !std::ranges::contains(node.opcodes, instruction.opcode)) return false;
-      if (value.path.size() > (info->Is(InstructionInfo::kPair) ? 2U : 1U) || node.operands.size() > instruction.operands.size()) return false;
+      if (value.path.size() > (info->Is(InstructionInfo::kPair) ? 2U : 1U) || info->FirstOperand() + node.operands.size() > instruction.operands.size()) return false;
+      if (node.group_operation && instruction.operands[1] != static_cast<uint32_t>(*node.group_operation)) return false;
       std::vector<Goal> operands = MakeOperandGoals(node, goal, instruction, *info, false);
       const bool swaps = instruction.opcode == SpvOpVectorTimesScalar || info->Is(InstructionInfo::kSwaps);
       if (swaps && !node.operands.empty()) {
@@ -267,7 +271,7 @@ class Matcher {
     const uint32_t index = path.empty() ? 0 : path[0];
     std::vector<Goal> goals;
     for (size_t i = node.operands.size(); i-- > 0;) {
-      const uint32_t id = instruction.operands[swapped && i < 2 ? 1 - i : i];
+      const uint32_t id = instruction.operands[info.FirstOperand() + (swapped && i < 2 ? 1 - i : i)];
       Goal operand{.node = &node.operands[i], .value = {}, .lane = goal.lane, .width = goal.width};
       if (info.Is(InstructionInfo::kEach)) {
         operand.value = {ctx_.program.ComponentOf(id, index)};
@@ -411,14 +415,15 @@ std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPatt
   return matches;
 }
 
-std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root) {
+std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root, bool grouped) {
   size_t most = 0;
+  const InstructionInfo* info = FindInstructionInfo(op);
+  if (grouped && (info == nullptr || !info->HasGroupOperation())) return std::unexpected(std::format("'{}' has no group_operation", op));
   if (op == "constant") {
     if (root) return std::unexpected("a rule can't match just a constant");
   } else if (const Group* group = FindGroup(op)) {
     most = group->operands;
   } else {
-    const InstructionInfo* info = FindInstructionInfo(op);
     if (info == nullptr) return std::unexpected(std::format("unknown op '{}' (names are SPIR-V's without \"Op\", functions are \"GLSL.<Name>\")", op));
     if (IsFollowed(info->opcode)) {
       return std::unexpected(std::format("'{}' can't be matched: values are followed through it, so match what is behind it", op));

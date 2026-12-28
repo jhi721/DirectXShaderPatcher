@@ -236,6 +236,9 @@
                                     },
                                     "additionalProperties": false
                                  },
+                                 "group_operation": {
+                                    "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
+                                 },
                                  "op": {
                                     "type": "string"
                                  },
@@ -533,6 +536,9 @@
             "function": {
                "type": "string"
             },
+            "group_operation": {
+               "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
+            },
             "op": {
                "type": "string"
             },
@@ -547,6 +553,23 @@
             }
          },
          "additionalProperties": false
+      },
+      "dxp::spirv::step::GroupOperation": {
+         "type": "string",
+         "oneOf": [
+            {
+               "title": "reduce",
+               "const": "reduce"
+            },
+            {
+               "title": "inclusive_scan",
+               "const": "inclusive_scan"
+            },
+            {
+               "title": "exclusive_scan",
+               "const": "exclusive_scan"
+            }
+         ]
       },
       "int32_t": {
          "type": "integer",
@@ -730,6 +753,9 @@
                "function": {
                   "type": "string"
                },
+               "group_operation": {
+                  "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
+               },
                "name": {
                   "type": "string"
                },
@@ -768,6 +794,9 @@
                },
                "constant": {
                   "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
+               },
+               "group_operation": {
+                  "$ref": "#/$defs/dxp::spirv::step::GroupOperation"
                },
                "match_capture": {
                   "type": "string"
