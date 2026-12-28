@@ -64,6 +64,11 @@ struct InterfacePattern {
   std::optional<dxp::InterpolationMode> interp_mode;  ///< Of a pixel shader's input.
 };
 
+/// @brief One result of an instruction that has two, like IAddCarry or GLSL.FrexpStruct. Without it both match.
+struct ExtractValuePattern {
+  std::vector<uint32_t> indices;  ///< [0] or [1].
+};
+
 /// @brief A value to match. An empty pattern matches anything.
 ///
 /// Values are followed to where they are calculated: through copies, vectors that are taken apart and put together, and
@@ -74,6 +79,7 @@ struct OperandPattern {
   std::string opcode;
   /// @brief Of the opcode. Without it any matches.
   std::optional<GroupOperation> group_operation;
+  std::optional<ExtractValuePattern> extract;
   std::string capture;        ///< Names the value, for later steps too.
   std::string match_capture;  ///< It has to be this captured value.
   std::optional<Constant> constant;
@@ -93,6 +99,7 @@ struct FeedsPattern {
 struct InstructionPattern {
   std::string opcode;  ///< As in OperandPattern, without "constant".
   std::optional<GroupOperation> group_operation;
+  std::optional<ExtractValuePattern> extract;
   std::string capture;
   std::vector<OperandPattern> operands;
   std::optional<FeedsPattern> feeds;

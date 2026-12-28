@@ -55,7 +55,7 @@ struct meta<dxp::spirv::step::GroupOperation> {
 template <>
 struct meta<dxp::spirv::step::OperandPattern> {
   using T = dxp::spirv::step::OperandPattern;
-  static constexpr auto value = object("opcode", &T::opcode, "group_operation", &T::group_operation, "capture", &T::capture, "match_capture", &T::match_capture,
+  static constexpr auto value = object("opcode", &T::opcode, "group_operation", &T::group_operation, "extract", &T::extract, "capture", &T::capture, "match_capture", &T::match_capture,
                                        "constant", &T::constant, "resource", &T::resource, "input", &T::input,
                                        "output", &T::output, "operands", &T::operands);
 };

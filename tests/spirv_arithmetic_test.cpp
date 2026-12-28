@@ -491,6 +491,84 @@ OpStore %out %color
   CheckError(Rule("      match: {opcode: UMulExtended, capture: pair}\n      emit:\n        - {constant: 1, component_type: U32, replace_captured: pair}\n"), module, "can't replace 'pair': the new value has another type");
 }
 
+/// @brief One result of an instruction with two.
+void TestExtract() {
+  const auto product = [](const std::string& low, const std::string& high, spv_target_env version = SPV_ENV_VULKAN_1_1) {
+    const std::string body =
+        "%input = OpLoad %vec4 %in\n%bits = OpBitcast %uvec4 %input\n%sum = OpUMulExtended %pair %bits %three\n"
+        "%low = OpCompositeExtract %uvec4 %sum 0\n%high = OpCompositeExtract %uvec4 %sum 1\n%changed = OpIAdd %uvec4 %high %three\n";
+    return Assemble(Module(body + "%top = OpShiftRightLogical %uvec4 " + low + " %u28\n%tall = OpIMul %uvec4 " + high + " %u16\n%mixed = OpIAdd %uvec4 %top %tall\n%color = OpConvertUToF %vec4 %mixed\nOpStore %out %color\n",
+                           "%uint = OpTypeInt 32 0\n%uvec4 = OpTypeVector %uint 4\n%pair = OpTypeStruct %uvec4 %uvec4\n%c3 = OpConstant %uint 3\n%c16 = OpConstant %uint 16\n%c28 = OpConstant %uint 28\n%big = OpConstant %uint 1610612736\n"
+                           "%three = OpConstantComposite %uvec4 %c3 %c3 %c3 %c3\n%u16 = OpConstantComposite %uvec4 %c16 %c16 %c16 %c16\n%u28 = OpConstantComposite %uvec4 %c28 %c28 %c28 %c28\n%bigs = OpConstantComposite %uvec4 %big %big %big %big\n"),
+                    version);
+  };
+  const auto match = [](const std::string& index, const std::string& emit) {
+    return Rule("      match: {opcode: UMulExtended, extract: {indices: [" + index + "]}, capture: half, operands: [{opcode: Bitcast}, {constant: 3}]}\n" + (emit.empty() ? "" : "      emit: [{" + emit + ", replace_captured: half}]\n"));
+  };
+  const std::string add = "opcode: IAdd, operands: [{capture: half}, {constant: 3}]";
+  const std::string big = "constant: 1610612736, component_type: U32";
+  for (const auto version : {SPV_ENV_UNIVERSAL_1_0, SPV_ENV_UNIVERSAL_1_6}) {
+    const Bytes module = product("%low", "%high", version);
+    CheckSame(match("1", add), module, product("%low", "%changed", version), "the second result is replaced");
+    CheckSame(match("0", big), module, product("%bigs", "%high", version), "the first result is replaced");
+  }
+  const Bytes module = product("%low", "%high");
+
+  // As an operand.
+  const auto operands = [](const std::string& low, const std::string& high, const std::string& emit = "") {
+    return Rule("      match: {opcode: IAdd, operands: [{opcode: ShiftRightLogical, operands: [{opcode: UMulExtended, extract: {indices: [" + low + "]}, capture: low}]}, {opcode: IMul, operands: [{opcode: UMulExtended, extract: {indices: [" + high + "]}, capture: high}]}]}\n" + emit);
+  };
+  Apply(operands("0", "1"), module, "both results are told apart");
+  Apply(operands("1", "1"), module, "the first result isn't the second", 0);
+  Apply(operands("0", "0"), module, "the second result isn't the first", 0);
+  const std::string both = "      emit:\n        - {" + big + ", replace_captured: low}\n        - {opcode: Bitcast, result_component_type: U32, operands: [{constant: [1, 2, 3, 4], component_type: I32}], replace_captured: high}\n";
+  const auto report = Run(operands("0", "1", both), module);
+  Check(report && report->modified && FindLast(*ShaderProgram::FromBytes(report->output_bytes), 151) == nullptr, "an instruction goes when both of its results are replaced" + (report ? "" : ": " + report.error()));
+  if (report) {
+    CheckValid(report->output_bytes, "both results are replaced");
+    const std::vector<double> drawn = Draw(report->output_bytes, 1);
+    Check(std::ranges::equal(std::span(drawn).first(4), std::vector<double>{6 + 16, 6 + 32, 6 + 48, 6 + 64}), "each result gets its own new value");
+  }
+  CheckError(operands("0", "0", both), product("%low", "%low"), "can't replace 'high': the same value is replaced twice");
+
+  // The results can have different types.
+  const auto split = [](const std::string& significand, const std::string& exponent) {
+    return Assemble(Module(Color("%parts = OpExtInst %pair %glsl FrexpStruct %color\n%s = OpCompositeExtract %vec4 %parts 0\n%e = OpCompositeExtract %ivec4 %parts 1\n%scaled = OpFMul %vec4 %s %twos\n"
+                                 "%f = OpConvertSToF %vec4 "
+                                 + exponent + "\n%both = OpFAdd %vec4 %s %f\nOpStore %out " + significand + "\nOpStore %out1 %both\n"),
+                           "%ivec4 = OpTypeVector %int 4\n%pair = OpTypeStruct %vec4 %ivec4\n%nine = OpConstant %int 9\n%nines = OpConstantComposite %ivec4 %nine %nine %nine %nine\n%twos = OpConstantComposite %vec4 %f2 %f2 %f2 %f2\n"));
+  };
+  const auto frexp = [](const std::string& index, const std::string& feeds, const std::string& emit) {
+    return Rule("      match: {opcode: GLSL.FrexpStruct, extract: {indices: [" + index + "]}, capture: part" + feeds + "}\n      emit: [{" + emit + ", replace_captured: part}]\n");
+  };
+  const std::string twice = "opcode: FMul, operands: [{capture: part}, {constant: 2}]";
+  const std::string output = ", feeds: {output: 0, components: xyzw}";
+  CheckSame(frexp("1", "", "constant: 9, component_type: I32"), split("%s", "%e"), split("%s", "%nines"), "the exponent is replaced");
+  CheckSame(frexp("0", output, twice), split("%s", "%e"), split("%scaled", "%e"), "the result that feeds an output is replaced");
+  Apply(frexp("1", output, twice), split("%s", "%e"), "the exponent doesn't feed the output", 0);
+  CheckError(frexp("1", "", twice), split("%s", "%e"), "FMul");
+
+  // In a function with several calls.
+  const auto called = [](const std::string& returned) {
+    return Assemble(Module(Color("%a = OpFunctionCall %vec4 %f %color\n%b = OpFunctionCall %vec4 %f %a\nOpStore %out %b\n"),
+                           "%pair = OpTypeStruct %vec4 %vec4\n%f_type = OpTypeFunction %vec4 %vec4\n%twos = OpConstantComposite %vec4 %f2 %f2 %f2 %f2\n", "%vec4",
+                           "%f = OpFunction %vec4 None %f_type\n%p = OpFunctionParameter %vec4\n%f_entry = OpLabel\n%parts = OpExtInst %pair %glsl ModfStruct %p\n%x = OpCompositeExtract %vec4 %parts 0\n"
+                           "%y = OpCompositeExtract %vec4 %parts 1\n%yy = OpFAdd %vec4 %y %twos\n%r = OpFAdd %vec4 %x "
+                               + returned + "\nOpReturnValue %r\nOpFunctionEnd\n"));
+  };
+  CheckSame(Rule("      match: {opcode: GLSL.ModfStruct, extract: {indices: [1]}, capture: whole}\n      emit: [{opcode: FAdd, operands: [{capture: whole}, {constant: 2}], replace_captured: whole}]\n"), called("%y"), called("%yy"), "a result in a function is replaced");
+
+  const auto error = [&](const std::string& what, const std::string& message) { CheckError(Rule("      match: {" + what + "}\n"), module, message); };
+  const std::string two = "only an opcode with two results, like IAddCarry, can have an extract";
+  const std::string which = "the indices of an extract are [0] for the first result or [1] for the second";
+  error("opcode: IAdd, extract: {indices: [0]}", two);
+  error("opcode: saturate, extract: {indices: [0]}", two);
+  error("opcode: IAdd, operands: [{capture: a, extract: {indices: [0]}}]", two);
+  error("opcode: UMulExtended, extract: {indices: []}", which);
+  error("opcode: UMulExtended, extract: {indices: [2]}", which);
+  error("opcode: IAdd, operands: [{opcode: UMulExtended, extract: {indices: [0, 1]}}]", which);
+}
+
 void TestCapabilities() {
   const auto emit = [](const std::string& entry, char result) { return Uses(Named(entry), result); };
   const std::string color = "{capture: color}";
@@ -679,6 +757,7 @@ int main(int argc, char** argv) {
   TestMeaningOfD3d();
   TestPixels();
   TestPairs();
+  TestExtract();
   TestCapabilities();
   TestGroups();
   TestGroupPatterns();

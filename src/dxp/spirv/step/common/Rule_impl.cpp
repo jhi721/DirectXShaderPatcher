@@ -38,7 +38,18 @@ std::expected<void, std::string> AddCapture(const std::string& name, const Valid
   return {};
 }
 
+/// @brief Of an instruction or a value.
+std::expected<void, std::string> ValidateExtract(const auto& pattern) {
+  if (!pattern.extract) return {};
+  const InstructionInfo* info = FindInstructionInfo(pattern.opcode);
+  if (info == nullptr || !info->Is(InstructionInfo::kPair)) return std::unexpected("only an opcode with two results, like IAddCarry, can have an extract");
+  const std::vector<uint32_t>& indices = pattern.extract->indices;
+  if (indices.size() != 1 || indices[0] > 1) return std::unexpected("the indices of an extract are [0] for the first result or [1] for the second");
+  return {};
+}
+
 std::expected<void, std::string> ValidatePattern(const OperandPattern& pattern, const ValidationContext& ctx, Names& captures) {
+  if (auto valid = ValidateExtract(pattern); !valid) return valid;
   if (pattern.resource) {
     if (!pattern.opcode.empty() || pattern.constant || !pattern.operands.empty()) return std::unexpected("a pattern with a resource has no opcode, constant or operands");
     if (pattern.resource->offset) {
@@ -164,6 +175,7 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, RewriteKind rewr
   const InstructionPattern& match = rule.match;
   if (match.opcode.empty()) return std::unexpected("match needs an opcode");
   if (auto valid = common::ValidateMatchOpcode(match.opcode, match.operands.size(), !match.capture.empty(), true, match.group_operation.has_value()); !valid) return valid;
+  if (auto valid = ValidateExtract(match); !valid) return valid;
   if (auto added = AddCapture(match.capture, ctx, captures); !added) return added;
   for (const OperandPattern& operand : match.operands) {
     if (auto valid = ValidatePattern(operand, ctx, captures); !valid) return valid;

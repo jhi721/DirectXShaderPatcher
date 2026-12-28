@@ -111,7 +111,7 @@ class Rewrite {
       if (!pattern.name.empty()) emitted_.emplace(pattern.name, std::move(*result->value));
     }
     if (TakesPlace()) program_.Remove(match_.root);
-    return {};
+    return ReplaceResults(emit);
   }
 
  private:
@@ -172,7 +172,18 @@ class Rewrite {
     return std::nullopt;
   }
 
-  /// @brief The id a capture is all of, in a function that these calls lead to: its own, or one that gets it from a call.
+  /// @brief Which result of an instruction with two these components are all of.
+  [[nodiscard]] std::optional<uint32_t> FindResult(const std::vector<Component>& components) const {
+    const auto& [id, path, calls] = components[0];
+    const uint32_t definition = program_.FindDefinition(id);
+    const InstructionInfo* info = definition != kNone ? FindInstructionInfo(program_.Instructions()[definition].opcode) : nullptr;
+    if (info == nullptr || !info->Is(InstructionInfo::kPair) || path.empty()) return std::nullopt;
+    std::vector<Component> result = program_.ComponentsOf(id, path[0]);
+    for (Component& component : result) component.calls = calls;
+    return components == result ? std::optional(path[0]) : std::nullopt;
+  }
+
+  /// @brief The id a capture is all of, or all of a result of, in a function that these calls lead to: its own, or one that gets it from a call.
   [[nodiscard]] std::expected<uint32_t, std::string> FindReplaced(const std::string& name, const std::vector<uint32_t>& calls) const {
     const std::vector<Component>& components = Captured(name);
     const std::vector<uint32_t>& own = components[0].calls;
@@ -184,7 +195,7 @@ class Rewrite {
       component.calls = calls;
       if (own.size() != calls.size()) component = program_.Trace(std::move(component));
     }
-    if (components != whole) return fail(own.size() == calls.size() ? "it is made of parts of other values" : "it is calculated in a function that has other calls too");
+    if (components != whole && (own.size() != calls.size() || !FindResult(components))) return fail(own.size() == calls.size() ? "it is made of parts of other values" : "it is calculated in a function that has other calls too");
     const uint32_t definition = program_.FindDefinition(id);
     if (definition == kNone || !program_.IsReachable(definition)) return fail("it isn't calculated in the shader");
     return id;
@@ -324,8 +335,25 @@ class Rewrite {
       return {};
     }
     const uint32_t with = ComposeValue(value, static_cast<uint32_t>(old.size()), emit);
-    if (auto replaced = program_.Replace(*FindReplaced(name, place_.calls), with, emit.before, owner_); !replaced) {
+    const uint32_t id = *FindReplaced(name, place_.calls);
+    if (const auto result = FindResult(old); result && id == old[0].id) {
+      if (!results_[id].try_emplace(*result, with).second) return std::unexpected(std::format("can't replace '{}': the same value is replaced twice", name));
+      return {};
+    }
+    if (auto replaced = program_.Replace(id, with, emit.before, owner_); !replaced) {
       return std::unexpected(std::format("can't replace '{}': {}", name, replaced.error()));
+    }
+    return {};
+  }
+
+  /// @brief Of instructions with two: what uses them gets a structure with the new ones and what stays of the old.
+  std::expected<void, std::string> ReplaceResults(const EmitContext& emit) {
+    for (const auto& [id, results] : results_) {
+      const auto& [result, with] = *results.begin();
+      const uint32_t type = program_.TypeOf(id);
+      const uint32_t pair = results.size() == 2 ? program_.Insert(emit.before, SpvOpCompositeConstruct, type, {with, results.at(1)}, owner_)
+                                                : program_.Insert(emit.before, SpvOpCompositeInsert, type, {with, id, result}, owner_);
+      if (auto replaced = program_.Replace(id, pair, emit.before, owner_); !replaced) return std::unexpected("can't replace a result: " + replaced.error());
     }
     return {};
   }
@@ -341,6 +369,7 @@ class Rewrite {
   uint32_t owner_;
   Place place_;
   std::map<std::string, EmittedValue> emitted_;
+  std::map<uint32_t, std::map<uint32_t, uint32_t>> results_;  ///< New ones of instructions with two, by the instruction's id.
 };
 
 /// @brief The built-ins that D3D has a semantic for.

@@ -335,6 +335,9 @@
                                  "entry_point": {
                                     "type": "boolean"
                                  },
+                                 "extract": {
+                                    "$ref": "#/$defs/dxp::spirv::step::ExtractValuePattern"
+                                 },
                                  "feeds": {
                                     "type": "object",
                                     "properties": {
@@ -809,6 +812,18 @@
          },
          "additionalProperties": false
       },
+      "dxp::spirv::step::ExtractValuePattern": {
+         "type": "object",
+         "properties": {
+            "indices": {
+               "type": "array",
+               "items": {
+                  "$ref": "#/$defs/uint32_t"
+               }
+            }
+         },
+         "additionalProperties": false
+      },
       "dxp::spirv::step::GroupOperation": {
          "type": "string",
          "oneOf": [
@@ -1070,6 +1085,9 @@
                },
                "constant": {
                   "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
+               },
+               "extract": {
+                  "$ref": "#/$defs/dxp::spirv::step::ExtractValuePattern"
                },
                "group_operation": {
                   "$ref": "#/$defs/dxp::spirv::step::GroupOperation"

@@ -567,6 +567,13 @@ std::vector<Component> ShaderProgram::ComponentsOf(uint32_t id) const {
   return components;
 }
 
+std::vector<Component> ShaderProgram::ComponentsOf(uint32_t id, uint32_t member) const {
+  std::vector<Component> components;
+  const std::optional<Shape> shape = ShapeOf(TypeAt(TypeOf(id), std::array{member}));
+  for (uint32_t i = 0; shape && i < shape->count; ++i) components.push_back({id, shape->count > 1 ? std::vector{member, i} : std::vector{member}});
+  return components;
+}
+
 std::optional<double> ShaderProgram::ConstantValue(const Component& component) const {
   const Component traced = Trace(component);
   const uint32_t definition = FindDefinition(traced.id);

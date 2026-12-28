@@ -23,7 +23,8 @@ aren't the same.
 - **Two results.** `IAddCarry`, `ISubBorrow`, `UMulExtended`, `SMulExtended`, `GLSL.ModfStruct` and
   `GLSL.FrexpStruct` make a structure. Emitted, it is a value of two components: `x` is the first
   result, `y` the second. So their operands have one component; write one for each component of a
-  vector. A pattern matches the instruction for both of its results and can't tell them apart.
+  vector. A pattern matches the instruction for both of its results, or for one of them with
+  [`extract`](spirv_recipe_schema.md#two-results).
 - **Sizes.** Other types than 32 bit ones and bool have to be in the module already, as they need a
   capability. Bit fields, bit counts, `GLSL.Find*`, derivatives and `GLSL.Pack*` work with 32 bits
   only, functions like `GLSL.Sin` and `GLSL.Pow` not with 64.

@@ -86,6 +86,7 @@ SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
 | `opcode` | what calculates the value; without it any value fits |
 | `operands` | patterns for the first operands, the others are ignored. Two that can change places (`FMul`, `FAdd`, ...) match either way |
 | `group_operation` | which values of its [wave](spirv_arithmetic.md#waves-and-quads) the `opcode` takes: `reduce`, `inclusive_scan` or `exclusive_scan`. Without it any matches. The scope isn't an operand of a pattern |
+| `extract` | `{indices: [0]}` or `{indices: [1]}`: only this result of an `opcode` that has [two](#two-results) |
 | `constant` | a number, the name of an `env` variable, or a list of 1 to 4 of them, one for each component. Compared at the precision of the module's type |
 | `resource` | what a descriptor has, or a pointer to it, see [resources](#resources) |
 | `input`, `output` | an input or output of the shader, or a pointer to it, see [inputs and outputs](#inputs-and-outputs) |
@@ -110,6 +111,20 @@ the way to an output (`feeds`).
   has, that's an error.
 - With `feeds` such a value may be in the function: it gets to the output next to the
   function's own result.
+
+### Two results
+
+`IAddCarry`, `ISubBorrow`, `UMulExtended`, `SMulExtended`, `GLSL.ModfStruct` and
+`GLSL.FrexpStruct` have two results. `extract` says which one a pattern is about, with
+the index in the structure they are in. Without it both match. In `match` the capture is
+this result alone, so it can be replaced and the other one stays:
+
+```yaml
+match: { opcode: UMulExtended, extract: { indices: [1] }, capture: high, operands: [{ capture: a }, { constant: 3435973837 }] }
+emit: [{ opcode: ShiftRightLogical, operands: [{ capture: high }, { constant: 2 }], replace_captured: high }]
+```
+
+A rule with an operand captured for each result can replace both.
 
 ### Resources
 

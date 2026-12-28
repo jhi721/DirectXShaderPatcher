@@ -31,6 +31,7 @@ constexpr uint32_t kMaxGoals = 1'000'000;  // For one instruction. Real patterns
 struct Node {
   std::vector<uint32_t> opcodes;  ///< One of them, empty for any value.
   std::optional<GroupOperation> group_operation;
+  std::optional<uint32_t> result;  ///< Of an instruction with two.
   bool any_constant = false;
   std::string capture;
   std::string match_capture;
@@ -238,6 +239,7 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
     node.opcodes = {FindInstructionInfo(pattern.opcode)->opcode};
     if (node.opcodes[0] == SpvOpFMul) node.opcodes.push_back(SpvOpVectorTimesScalar);
     node.group_operation = pattern.group_operation;
+    if (pattern.extract) node.result = pattern.extract->indices[0];
     node.operands = std::move(operands);
   }
   return node;
@@ -259,7 +261,9 @@ class Matcher {
   /// @brief Matches an instruction. Every component of its result has to match, on its own way through the module.
   bool MatchRoot(const Node& root, uint32_t instruction, const std::vector<uint32_t>& calls, MatchResult& result) {
     const uint32_t id = ctx_.program.Instructions()[instruction].id;
-    std::vector<Component> value = id != 0 ? ComponentsOf(id, calls) : std::vector<Component>{{.calls = calls}};
+    std::vector<Component> value(1);
+    if (id != 0) value = root.result ? ctx_.program.ComponentsOf(id, *root.result) : ctx_.program.ComponentsOf(id);
+    for (Component& component : value) component.calls = calls;
     result.root = instruction;
     result.calls = calls;
     result.captures.clear();
@@ -325,6 +329,7 @@ class Matcher {
       const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
       if (info == nullptr || !std::ranges::contains(node.opcodes, instruction.opcode)) return false;
       if (value.path.size() > (info->Is(InstructionInfo::kPair) ? 2U : 1U) || info->FirstOperand() + node.operands.size() > instruction.operands.size()) return false;
+      if (node.result && (value.path.empty() || value.path[0] != *node.result)) return false;
       if (node.group_operation && instruction.operands[1] != static_cast<uint32_t>(*node.group_operation)) return false;
       std::vector<Goal> operands = MakeOperandGoals(node, goal, instruction, *info, false);
       const bool swaps = instruction.opcode == SpvOpVectorTimesScalar || info->Is(InstructionInfo::kSwaps);

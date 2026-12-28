@@ -149,6 +149,8 @@ class ShaderProgram {
   /// @brief The component an operand gives to component `index` of a component-wise result.
   [[nodiscard]] Component ComponentOf(uint32_t id, uint32_t index) const;
   [[nodiscard]] std::vector<Component> ComponentsOf(uint32_t id) const;
+  /// @brief Of a member of a structure. Empty when it isn't a number or a vector.
+  [[nodiscard]] std::vector<Component> ComponentsOf(uint32_t id, uint32_t member) const;
   /// @brief The value of a constant. nullopt for anything else, specialization constants included.
   [[nodiscard]] std::optional<double> ConstantValue(const Component& component) const;
   /// @brief Follows a component to the instruction that calculates it: through copies, vectors taken apart and put
