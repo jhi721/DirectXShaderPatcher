@@ -51,6 +51,12 @@ struct AddedResource {
   dxp::CBufferLayout layout;  ///< Its fields are the members of a cbuffer's structure.
 };
 
+/// @brief What a rule has read back from an output.
+struct OutputRead {
+  std::string name;  ///< The handle or the capture.
+  std::vector<Component> components;
+};
+
 /// @brief What a value is before it goes through calls, by the value: the same one in other functions.
 using Aliases = std::map<Component, std::vector<Component>>;
 
@@ -69,6 +75,7 @@ struct ExecutionContext : VariableStore {
   Aliases aliases;                                                              ///< Until the next change.
   std::unordered_map<std::string, AddedResource> resources;                     ///< By handle.
   std::set<std::pair<uint32_t, uint32_t>> chosen_bindings;                      ///< Sets and bindings that DXP has chosen. Nothing else can share them.
+  std::vector<OutputRead> output_reads;                                         ///< Of all rules. Something has to be written before them, which only the whole recipe tells.
   std::unordered_map<std::string, const step::DeclareFunctionStep*> functions;  ///< Those whose step ran. The recipe has them.
 
   std::unordered_map<std::string, dxp::ResourceUsage> resource_exports;

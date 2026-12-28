@@ -48,6 +48,7 @@ class Interpreter {
     try {
       Call(entry, {});
     } catch (const Killed&) {
+      discarded_ = true;
       return {};
     }
     std::map<uint32_t, Value> outputs;
@@ -57,12 +58,19 @@ class Interpreter {
     return outputs;
   }
 
+  /// @brief Whether Run() has killed or demoted the pixel. A demoted one still has outputs, but nobody sees them.
+  bool Discarded() const { return discarded_; }
+
   /// @brief The last value that the instruction got in Run().
   const Value& ValueOf(uint32_t id) const { return values_.at(id); }
 
  private:
   using Instruction = dxp::spirv::Instruction;
   struct Killed {};
+
+  // See Group().
+  static constexpr uint32_t kGroup = 4;
+  static constexpr uint32_t kIndex = 2;
 
   [[noreturn]] static void Fail(const std::string& what) { throw std::runtime_error("interpreter: " + what); }
 
@@ -101,7 +109,11 @@ class Interpreter {
       const uint32_t storage = it.operands[0];
       const uint32_t type = TypeOf(it.type).operands[1];
       values_[it.id] = {.variable = it.id};
-      if (storage == SpvStorageClassInput) memory_[it.id] = Make(type, true, 17 + program_.FindDecoration(it.id, SpvDecorationBuiltIn).value_or(0));
+      const uint32_t built_in = program_.FindDecoration(it.id, SpvDecorationBuiltIn).value_or(0);
+      if (storage == SpvStorageClassInput && (built_in == SpvBuiltInSubgroupSize || built_in == SpvBuiltInSubgroupLocalInvocationId))
+        memory_[it.id] = {.number = static_cast<double>(built_in == SpvBuiltInSubgroupSize ? kGroup : kIndex)};
+      else if (storage == SpvStorageClassInput)
+        memory_[it.id] = Make(type, true, 17 + built_in);
       if (storage == SpvStorageClassOutput || storage == SpvStorageClassPrivate) memory_[it.id] = it.operands.size() > 1 ? values_.at(it.operands[1]) : Make(type, false, 0);
     } else if (it.opcode == SpvOpConstantComposite) {
       for (const uint32_t part : it.operands) values_[it.id].parts.push_back(values_.at(part));
@@ -655,8 +667,6 @@ class Interpreter {
 
   /// @brief As if four invocations ran, all with the numbers of this one, which is the third.
   Value Group(const Instruction& it, const dxp::spirv::InstructionInfo& info) const {
-    constexpr uint32_t kGroup = 4;
-    constexpr uint32_t kIndex = 2;
     if (values_.at(it.operands[0]).number != SpvScopeSubgroup) Fail("the scope isn't the subgroup");
     const Value value = it.operands.size() > 1 ? values_.at(it.operands[info.FirstOperand()]) : Value{};
     const auto check_index = [&](uint32_t end) {
@@ -862,6 +872,7 @@ class Interpreter {
           continue;
         }
         case SpvOpDemoteToHelperInvocation:
+          discarded_ = true;
           break;
         case SpvOpKill:
           throw Killed();
@@ -887,6 +898,7 @@ class Interpreter {
   std::span<const Instruction> code_;
   uint32_t seed_;
   bool clamps_;
+  bool discarded_ = false;
   uint32_t steps_ = 0;
   std::map<uint32_t, uint32_t> functions_;
   std::map<uint32_t, uint32_t> labels_;

@@ -166,6 +166,7 @@ that run the instruction at the same time. SM5 has none.
 
 | SM5 | DXIL | SPIR-V recipe | Differences |
 |---|---|---|---|
+| - | `WaveGetLaneIndex`, `WaveGetLaneCount` | `{handle: lane}` | Not instructions but inputs: add the `built_in` `SubgroupLocalInvocationId` or `SubgroupSize` with [`add_resource`](spirv_recipe_schema.md#inputs-and-outputs-1). `GroupNonUniform` |
 | - | `WaveIsFirstLane` | `GroupNonUniformElect()` | Needs the capability `GroupNonUniform`. Without operands |
 | - | `WaveAnyTrue`, `WaveAllTrue` | `GroupNonUniformAny(c)`, `GroupNonUniformAll(c)` | `GroupNonUniformVote`. Of one bool |
 | - | `WaveActiveAllEqual` | `GroupNonUniformAllEqual(a)` | `GroupNonUniformVote`. One bool for a whole vector, D3D has one for each component |
@@ -180,7 +181,8 @@ that run the instruction at the same time. SM5 has none.
 | - | `WaveActiveOp` max | `GroupNonUniformFMax(a)`, `GroupNonUniformSMax(a)`, `GroupNonUniformUMax(a)` | The same for `GroupNonUniformUMax` |
 | - | `WaveActiveBit` | `GroupNonUniformBitwiseAnd(a)`, `GroupNonUniformBitwiseOr(a)`, `GroupNonUniformBitwiseXor(a)` | |
 | - | `WavePrefixOp` | `GroupNonUniformFAdd(a)`, `GroupNonUniformIAdd(a)`, `GroupNonUniformFMul(a)`, `GroupNonUniformIMul(a)` | With `exclusive_scan`: D3D's prefixes are without the lane itself. `inclusive_scan` is with it |
-| - | `QuadReadLaneAt` | `GroupNonUniformQuadBroadcast(a, 2)` | `GroupNonUniformQuad`. The index is 0 to 3, a constant or from SPIR-V 1.5 on the same in the whole quad. D3D takes any |
+| - | `QuadReadLaneAt` | `GroupNonUniformQuadBroadcast(a, 2)` | `GroupNonUniformQuad`. The index is 0 to 3, a constant or from SPIR-V 1.5 on the same in the whole quad |
+| - | `QuadReadLaneAt` with an index that differs | `Select(IEqual(i, 3), GroupNonUniformQuadBroadcast(a, 3), rest)` | `rest` is the same for 2, then for 1, and at last `GroupNonUniformQuadBroadcast(a, 0)`. Vulkan doesn't promise which lanes of the wave are a quad, so don't calculate one from the lane's index |
 | - | `QuadOp` | `GroupNonUniformQuadSwap(a, 0)` | `GroupNonUniformQuad`. A constant: 0 is `QuadReadAcrossX`, 1 `QuadReadAcrossY`, 2 `QuadReadAcrossDiagonal` |
 | - | `QuadVote` | `LogicalOr(q, GroupNonUniformQuadSwap(q, 1))` | Any, with `q = LogicalOr(c, GroupNonUniformQuadSwap(c, 0))`. All: with `LogicalAnd` |
 | - | `WaveMultiPrefixBitCount` | `GroupNonUniformBallotBitCount(BitwiseAnd(GroupNonUniformBallot(c), mask))` | With `exclusive_scan` |
@@ -231,7 +233,6 @@ They are one instruction in SPIR-V, so shaders have them and recipes can make th
 
 | SM5 | DXIL | SPIR-V recipe | Why |
 |---|---|---|---|
-| - | `WaveGetLaneIndex`, `WaveGetLaneCount` | - | Built-in inputs in SPIR-V, `SubgroupLocalInvocationId` and `SubgroupSize`, not instructions |
 | - | `WaveMatch`, `WaveMultiPrefixOp` | - | Only an extension has them, `SPV_NV_shader_subgroup_partitioned` or `SPV_EXT_shader_subgroup_partitioned`. Which one depends on what the game's device was created with, and a recipe can't know that |
 | `eval_*` | `EvalCentroid`, `EvalSnapped`, `EvalSampleIndex` | - | Reads of an input, not of a value |
 | - | matrices, linear algebra | - | Values of a recipe are numbers and vectors. Take the columns of a matrix one by one |

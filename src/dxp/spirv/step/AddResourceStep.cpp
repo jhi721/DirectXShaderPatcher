@@ -125,7 +125,7 @@ const Format* FindFormat(std::string_view name) {
 struct BuiltIn {
   std::string_view name;
   uint32_t number = 0;
-  uint32_t model = 0;
+  uint32_t model = 0;  ///< kNone: any.
   dxp::ComponentType type = dxp::ComponentType::Invalid;
   uint32_t width = 0;
   uint32_t storage = SpvStorageClassInput;
@@ -148,6 +148,8 @@ constexpr BuiltIn kBuiltIns[] = {
     {.name = "GlobalInvocationId", .number = SpvBuiltInGlobalInvocationId, .model = SpvExecutionModelGLCompute, .type = dxp::ComponentType::U32, .width = 3},
     {.name = "LocalInvocationIndex", .number = SpvBuiltInLocalInvocationIndex, .model = SpvExecutionModelGLCompute, .type = dxp::ComponentType::U32, .width = 1},
     {.name = "NumWorkgroups", .number = SpvBuiltInNumWorkgroups, .model = SpvExecutionModelGLCompute, .type = dxp::ComponentType::U32, .width = 3},
+    {.name = "SubgroupSize", .number = SpvBuiltInSubgroupSize, .model = kNone, .type = dxp::ComponentType::U32, .width = 1},
+    {.name = "SubgroupLocalInvocationId", .number = SpvBuiltInSubgroupLocalInvocationId, .model = kNone, .type = dxp::ComponentType::U32, .width = 1},
     {.name = "Position", .number = SpvBuiltInPosition, .model = SpvExecutionModelVertex, .type = dxp::ComponentType::F32, .width = 4, .storage = SpvStorageClassOutput},
     {.name = "Layer", .number = SpvBuiltInLayer, .model = SpvExecutionModelVertex, .type = dxp::ComponentType::U32, .width = 1, .storage = SpvStorageClassOutput},
     {.name = "ViewportIndex", .number = SpvBuiltInViewportIndex, .model = SpvExecutionModelVertex, .type = dxp::ComponentType::U32, .width = 1, .storage = SpvStorageClassOutput},
@@ -571,9 +573,14 @@ class Addition {
 
   [[nodiscard]] std::span<const Instruction> Globals() const { return program_.Instructions().first(program_.FirstFunction()); }
 
-  /// @brief Whether it is the stage of all entry points.
+  /// @brief Whether it is the stage of all entry points. kNone: any but those of ray tracing, where an invocation can go on in
+  /// another subgroup.
   [[nodiscard]] bool IsStage(uint32_t model) const {
-    return std::ranges::all_of(Globals(), [&](const Instruction& instruction) { return instruction.opcode != SpvOpEntryPoint || instruction.operands[0] == model; });
+    return std::ranges::all_of(Globals(), [&](const Instruction& instruction) {
+      if (instruction.opcode != SpvOpEntryPoint) return true;
+      const uint32_t stage = instruction.operands[0];
+      return model == kNone ? stage < SpvExecutionModelRayGenerationKHR || stage > SpvExecutionModelCallableKHR : stage == model;
+    });
   }
 
   [[nodiscard]] bool IsVersion(uint32_t major, uint32_t minor) const { return ctx_.major_version > major || (ctx_.major_version == major && ctx_.minor_version >= minor); }
@@ -606,6 +613,10 @@ class Addition {
     switch (built_in.number) {
       case SpvBuiltInSampleId:
         program_.AddCapability(SpvCapabilitySampleRateShading);
+        break;
+      case SpvBuiltInSubgroupSize:
+      case SpvBuiltInSubgroupLocalInvocationId:
+        if (!program_.HasCapability(SpvCapabilitySubgroupBallotKHR)) program_.AddCapability(SpvCapabilityGroupNonUniform);
         break;
       case SpvBuiltInPrimitiveId:
         if (!program_.HasCapability(SpvCapabilityTessellation) && !program_.HasCapability(SpvCapabilityMeshShadingEXT)) program_.AddCapability(SpvCapabilityGeometry);
@@ -673,12 +684,13 @@ class Addition {
       return {};
     }
     if (depth && HasMode(SpvExecutionModeEarlyFragmentTests)) return std::unexpected("the depth test comes before the shader (EarlyFragmentTests), so 'FragDepth' would do nothing");
+    if (built_in.model == kNone && !IsVersion(1, 3) && !program_.HasCapability(SpvCapabilitySubgroupBallotKHR)) return std::unexpected(std::format("it needs SPIR-V 1.3, the module has {}.{}", ctx_.major_version, ctx_.minor_version));
     AddCapabilitiesOf(built_in);
     if (depth) AddDepthReplacing();
     InterfaceValue value{.built_in = built_in.number};
     value.resource.storage = storage;
     value.resource.type = program_.AddVectorType(AddScalar(program_, built_in.type), built_in.width);
-    if (storage == SpvStorageClassInput && built_in.model == SpvExecutionModelFragment && IsInteger(built_in.type)) value.interpolation = {SpvDecorationFlat};
+    if (storage == SpvStorageClassInput && IsStage(SpvExecutionModelFragment) && IsInteger(built_in.type)) value.interpolation = {SpvDecorationFlat};
     uint32_t pointee = value.resource.type;
     if (built_in.array) {
       pointee = program_.AddType(SpvOpTypeArray, {pointee, program_.AddConstant(AddScalar(program_, dxp::ComponentType::U32), 1.0)});

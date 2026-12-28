@@ -100,7 +100,7 @@ class Rewrite {
   /// @brief `redirected` gets what an output has to get instead, for a rule with `feeds`.
   std::expected<void, std::string> Apply(std::map<Component, Component>& redirected) {
     if (auto found = FindPlace(); !found) return found;
-    const EmitContext emit{.execution = ctx_, .program = program_, .before = place_.before, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }};
+    const EmitContext emit{.execution = ctx_, .program = program_, .before = place_.before, .owner = owner_, .resolve = [this](const std::string& name) { return FindValue(name); }, .resolve_pointer = [this](const std::string& name) { return FindPointer(name); }};
     for (const EmitPattern& pattern : rule_.emit) {
       auto result = EmitInstruction(pattern, emit);
       if (!result) return std::unexpected(std::move(result.error()));
@@ -132,15 +132,30 @@ class Rewrite {
     return local != match.captures.end() ? local->second : ctx_.captures.at(name).components;
   }
 
-  [[nodiscard]] std::expected<EmittedValue, std::string> FindValue(const std::string& name) const {
-    if (const auto emitted = emitted_.find(name); emitted != emitted_.end()) return emitted->second;
+  /// @brief A capture, at the place of the rewrite.
+  [[nodiscard]] std::expected<std::vector<Component>, std::string> FindCaptured(const std::string& name) const {
     if (!match_.captures.contains(name)) {
       const auto captured = ctx_.captures.find(name);
       if (captured == ctx_.captures.end()) return std::unexpected(std::format("'{}' wasn't captured, its rule didn't match", name));
       if (captured->second.ambiguous) return std::unexpected(std::format("'{}' was captured several times, by a rule that matched them all", name));
     }
-    EmittedValue value;
-    for (const Component& component : Captured(name)) value.components.push_back(*FindAt(component, place_));
+    std::vector<Component> components;
+    for (const Component& component : Captured(name)) components.push_back(*FindAt(component, place_));
+    return components;
+  }
+
+  [[nodiscard]] std::expected<Component, std::string> FindPointer(const std::string& name) const {
+    if (emitted_.contains(name)) return std::unexpected(std::format("'{}' is a value, not an output", name));
+    const auto captured = FindCaptured(name);
+    if (!captured) return std::unexpected(captured.error());
+    return captured->at(0);
+  }
+
+  [[nodiscard]] std::expected<EmittedValue, std::string> FindValue(const std::string& name) const {
+    if (const auto emitted = emitted_.find(name); emitted != emitted_.end()) return emitted->second;
+    auto captured = FindCaptured(name);
+    if (!captured) return std::unexpected(std::move(captured.error()));
+    EmittedValue value{.components = std::move(*captured)};
     value.scalar = ScalarOf(value.components[0]);
     if (program_.ScalarType(value.scalar) == ComponentType::Invalid) return std::unexpected(std::format("'{}' isn't a number", name));
     if (std::ranges::any_of(value.components, [&](const Component& component) { return ScalarOf(component) != value.scalar; })) {

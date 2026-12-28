@@ -9,9 +9,10 @@ steps:
       - { handle: history, set: 7, kind: Texture2DArray, format: Rgba16f }
     outputs:
       - { handle: layer, built_in: Layer }
-  # A recipe that only declares something leaves the module as it is.
+  # A recipe that only declares something leaves the module as it is, and an added output has to be written.
   - kind: apply_rule
-    name: touch
+    name: write_layer
+    rewrite_mode: before
     rule:
-      match: { opcode: Label }
-      emit: [{ opcode: Nop }]
+      match: { opcode: Return, entry_point: true }
+      emit: [{ opcode: StoreOutput, operands: [{ handle: layer }, { constant: 0 }] }]

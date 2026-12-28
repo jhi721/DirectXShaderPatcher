@@ -375,6 +375,10 @@ emit:
 | opcode | operands |
 |---|---|
 | `Nop` | none. It does nothing, but shows where a rule matches |
+| `StoreOutput` | an output and the value, see [below](#writing-and-reading-outputs) |
+| `Kill` | a bool: the pixel is [discarded](#discarding-a-pixel) where it is true |
+
+  `LoadOutput` runs at the matched instruction too, but it has a result: it can have a `name`, replace a value and be an operand.
 
 - `replace_captured` names a capture of this rule. Without `feeds`, everything that
   uses it gets the new value, except the instructions of the match itself. It has
@@ -382,6 +386,63 @@ emit:
 
 What nothing uses anymore is removed after the rule. The other instructions
 aren't changed.
+
+#### Writing and reading outputs
+
+```yaml
+- kind: add_resource
+  name: add
+  outputs:
+    - { handle: velocity, location: 1, vector_size: 2 }
+    - { handle: color, location: 0 }
+- kind: apply_rule
+  name: at_the_end
+  match_mode: match_all
+  rewrite_mode: before
+  rule:
+    match: { opcode: Return, entry_point: true }
+    emit:
+      - { opcode: StoreOutput, operands: [{ handle: velocity }, { constant: [0, 0] }] }
+      - { name: drawn, opcode: LoadOutput, operands: [{ handle: color, components: xyz }] }
+      - { opcode: StoreOutput, operands: [{ handle: color, components: xyz }, { opcode: FMul, operands: [{ capture: drawn }, { constant: 0.5 }] }] }
+```
+
+- The output is the `handle` of an [added](#inputs-and-outputs-1) one, which can be one that the shader has
+  already, or the `capture` of a pointer to one:
+
+```yaml
+match: { opcode: Store, operands: [{ output: { built_in: Position }, capture: position }, { capture: value }] }
+emit: [{ opcode: StoreOutput, operands: [{ capture: position, components: w }, { constant: 1 }] }]
+```
+
+- `components` of the output are those that are written or read, in this order. The others stay as they are. Without
+  it that is all of them, or what a captured pointer points to.
+- The value needs as many components, or one for all, and the type of the output. A constant gets it.
+- `LoadOutput` gives what is written so far, by the shader and by rules. A later store doesn't change it. Something has
+  to be written on every way there, otherwise it is an error.
+- **An added output has to be written on every way through the shader** that doesn't discard the pixel, with all of
+  its components. That is checked when the whole recipe has run, so several rules can do it together. A
+  rule that doesn't match, or whose `condition` is false, writes nothing. When the recipe changes something else then,
+  it is an error: give the `add_resource` step the same condition. An output that the shader had before isn't checked.
+- `feeds` and patterns of later steps find what a rule has written.
+- **`FragDepth`.** A shader can promise the depth test that its depth is only greater, less or unchanged (`DepthGreater`,
+  `DepthLess`, `DepthUnchanged`, D3D's `SV_DepthGreaterEqual` and `SV_DepthLessEqual`). The test may rely on it, so
+  `StoreOutput` to `FragDepth` takes the promise out, and the early test that it allows is lost. A rule
+  that changes the shader's own value with `replace_captured` leaves the promise in: use `StoreOutput` when the new
+  depth can break it. With `EarlyFragmentTests` a written depth does nothing, so that is an error.
+
+#### Discarding a pixel
+
+```yaml
+emit: [{ opcode: Kill, operands: [{ opcode: FOrdLessThan, operands: [{ capture: alpha }, { constant: 0.5 }] }] }]
+```
+
+It is SM5's `discard_nz`; for `discard_z` give it a `LogicalNot`. The instruction depends on what the game's device can do:
+
+| module | instruction |
+|---|---|
+| has the capability `DemoteToHelperInvocation`, as those of DXVK, and of DXC for Vulkan 1.3, that discard pixels themselves | `DemoteToHelperInvocation`, as D3D: the pixel isn't drawn, and derivatives in its neighbors stay right |
+| hasn't | `Kill`, so nothing new has to be enabled. Derivatives after it are undefined in the neighbors, so put it behind the texture reads |
 
 ### Errors
 
@@ -434,7 +495,8 @@ steps:
 | `inputs` | `built_in`, or `location` with `component`, `comp_type`, `vector_size`, `interp_mode` |
 | `outputs` | the same without `interp_mode` |
 
-- The step only declares. Emits of later rules read textures, cbuffers and inputs so far.
+- The step only declares. Emits of later rules read textures, cbuffers and inputs so far, and read and
+  write [outputs](#writing-and-reading-outputs).
 - `handle` is the name for later steps, and also the variable's `OpName`.
 - With `required: false` the step leaves out what can't be added, with a warning.
 
@@ -511,6 +573,7 @@ outputs:
 | vertex | `VertexIndex`, `InstanceIndex` | `Position`, `Layer`, `ViewportIndex` |
 | pixel | `FragCoord`, `FrontFacing`, `PrimitiveId`, `SampleId`, `SampleMask`, `Layer`, `ViewportIndex` | `FragDepth`, `SampleMask` |
 | compute | `WorkgroupId`, `LocalInvocationId`, `GlobalInvocationId`, `LocalInvocationIndex`, `NumWorkgroups` | |
+| all but ray tracing | `SubgroupLocalInvocationId`, `SubgroupSize`: the index in the [wave](spirv_arithmetic.md#waves-and-quads) and its size. They need SPIR-V 1.3 | |
 
 - What the shader has already is used, also a member of a block like `gl_PerVertex`.
 - A `location` can be added to vertex and pixel shaders. `component` is the first one (0 by

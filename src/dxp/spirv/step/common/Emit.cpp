@@ -243,11 +243,18 @@ struct Effect {
   std::expected<EmittedValue, std::string> (*make)(const EmitOperand& value, const EmitContext& ctx) = nullptr;
 };
 
+std::expected<EmittedValue, std::string> EmitLoadOutput(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitStoreOutput(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitKill(const EmitOperand& value, const EmitContext& ctx);
+
 constexpr Effect kEffects[] = {
     {.op = "Nop", .make = [](const EmitOperand&, const EmitContext& ctx) -> std::expected<EmittedValue, std::string> {
        ctx.program.Insert(ctx.before, SpvOpNop, 0, {}, ctx.owner);
        return EmittedValue{};
      }},
+    {.op = "Kill", .operands = 1, .make = EmitKill},
+    {.op = "LoadOutput", .operands = 1, .has_value = true, .make = EmitLoadOutput},
+    {.op = "StoreOutput", .operands = 2, .make = EmitStoreOutput},
 };
 
 constexpr std::string_view kConstruct = "CompositeConstruct";
@@ -469,6 +476,7 @@ std::expected<EmittedValue, std::string> EmitResource(const EmitOperand& value, 
     for (const uint32_t index : (*resource)->path) operands.push_back(program.AddConstant(program.AddType(SpvOpTypeInt, {32, 0}), index));
     return load((*resource)->type, program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {(*resource)->storage, (*resource)->type}), std::move(operands), ctx.owner));
   }
+  if ((*resource)->binding_class == BindingClass::Output && !value.cbuffer_field) return std::unexpected(std::format("'{}' is an output, only LoadOutput reads one", handle));
   if ((*resource)->binding_class != BindingClass::CBuffer || !value.cbuffer_field) return std::unexpected(std::format("'{}' has no value of its own", handle));
   const std::vector<dxp::CBufferField>& fields = (*resource)->layout.fields;
   const auto field = std::ranges::find(fields, value.cbuffer_field->field, &dxp::CBufferField::name);
@@ -529,6 +537,123 @@ std::expected<EmittedValue, std::string> EmitImageRead(const EmitOperand& value,
   return EmittedValue{.components = program.ComponentsOf(id), .scalar = (*texture)->scalar};
 }
 
+/// @brief What the first operand of LoadOutput and StoreOutput names: an added output, or one that a pattern has found.
+struct OutputPlace {
+  uint32_t pointer = 0;
+  std::vector<uint32_t> path;  ///< From there to the number or vector.
+  uint32_t variable = 0;       ///< 0 when it isn't known, in a function that gets the pointer.
+  Shape shape;
+  std::vector<uint32_t> components;  ///< Those that are read or written.
+};
+
+std::expected<OutputPlace, std::string> FindOutput(const EmitOperand& output, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  const std::string& name = output.handle.empty() ? output.capture : output.handle;
+  if (name.empty()) return std::unexpected("operand 0 isn't an output");
+  OutputPlace place;
+  uint32_t type = 0;
+  if (!output.handle.empty()) {
+    const auto resource = FindAdded(name, ctx);
+    if (!resource) return std::unexpected(resource.error());
+    if ((*resource)->binding_class != BindingClass::Output) return std::unexpected(std::format("'{}' isn't an output", name));
+    place = {.pointer = (*resource)->variable, .path = (*resource)->path, .variable = (*resource)->variable};
+    type = (*resource)->type;
+  } else {
+    const auto pointer = ctx.resolve_pointer(name);
+    if (!pointer) return std::unexpected(pointer.error());
+    const uint32_t declared = program.FindDefinition(program.TypeOf(pointer->id));
+    const Instruction* pointer_type = declared != kNone ? &program.Instructions()[declared] : nullptr;
+    if (pointer_type == nullptr || pointer_type->opcode != SpvOpTypePointer || pointer_type->operands[0] != SpvStorageClassOutput) return std::unexpected(std::format("'{}' isn't a pointer to an output", name));
+    place.pointer = pointer->id;
+    if (const auto part = program.FindVariable(*pointer)) place.variable = part->variable;
+    type = pointer_type->operands[1];
+  }
+  const auto shape = program.ShapeOf(type);
+  if (!shape) return std::unexpected(std::format("'{}' isn't a number or a vector", name));
+  place.shape = *shape;
+  for (const char component : output.components.empty() ? std::string_view("xyzw").substr(0, shape->count) : std::string_view(output.components)) {
+    const auto index = static_cast<uint32_t>(std::string_view("xyzw").find(component));
+    if (index >= shape->count) return std::unexpected(std::format("'{}' has {} components and no '{}'", name, shape->count, component));
+    if (std::ranges::contains(place.components, index)) return std::unexpected(std::format("'{}' has the component '{}' twice", name, component));
+    place.components.push_back(index);
+  }
+  return place;
+}
+
+/// @brief A pointer to the output, or to one component of it.
+uint32_t PointTo(const OutputPlace& output, std::optional<uint32_t> component, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  std::vector<uint32_t> path = output.path;
+  if (component) path.push_back(*component);
+  if (path.empty()) return output.pointer;
+  const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
+  std::vector<uint32_t> operands = {output.pointer};
+  for (const uint32_t index : path) operands.push_back(program.AddConstant(number, index));
+  const uint32_t type = component ? output.shape.scalar : program.AddVectorType(output.shape.scalar, output.shape.count);
+  return program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {SpvStorageClassOutput, type}), std::move(operands), ctx.owner);
+}
+
+/// @brief An execution mode can promise the depth test what a pixel shader writes to FragDepth. It's only there to make the
+/// test faster, so it goes when a rule writes another depth.
+std::expected<void, std::string> PrepareDepth(ShaderProgram& program) {
+  constexpr std::array kPromises = {SpvExecutionModeDepthGreater, SpvExecutionModeDepthLess, SpvExecutionModeDepthUnchanged, SpvExecutionModeEarlyAndLateFragmentTestsAMD};  // The last one needs one of the others.
+  for (uint32_t i = 0; i < program.FirstFunction(); ++i) {
+    const Instruction& instruction = program.Instructions()[i];
+    if (instruction.opcode != SpvOpExecutionMode) continue;
+    if (instruction.operands[1] == SpvExecutionModeEarlyFragmentTests) return std::unexpected("the depth test comes before the shader (EarlyFragmentTests), so 'FragDepth' would do nothing");
+    if (std::ranges::contains(kPromises, instruction.operands[1])) program.Remove(i);
+  }
+  return {};
+}
+
+std::expected<EmittedValue, std::string> EmitLoadOutput(const EmitOperand& value, const EmitContext& ctx) {
+  const auto output = FindOutput(value.operands[0], ctx);
+  if (!output) return std::unexpected(std::format("can't emit '{}': {}", value.opcode, output.error()));
+  ShaderProgram& program = ctx.program;
+  const uint32_t id = program.Insert(ctx.before, SpvOpLoad, program.AddVectorType(output->shape.scalar, output->shape.count), {PointTo(*output, std::nullopt, ctx)}, ctx.owner);
+  EmittedValue loaded{.scalar = output->shape.scalar};
+  for (const uint32_t component : output->components) loaded.components.push_back(program.ComponentOf(id, component));
+  ctx.execution.output_reads.push_back({value.operands[0].handle.empty() ? value.operands[0].capture : value.operands[0].handle, loaded.components});
+  return loaded;
+}
+
+std::expected<EmittedValue, std::string> EmitStoreOutput(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  const auto output = FindOutput(value.operands[0], ctx);
+  if (!output) return fail(output.error());
+  const auto stored = EmitAs(value.operands[1], output->shape.scalar, ctx);
+  if (!stored) return stored;
+  if (stored->scalar != output->shape.scalar) return fail("the value has another type than the output");
+  const size_t width = output->components.size();
+  if (stored->components.size() != width && stored->components.size() != 1) return fail(std::format("the value has {} components, not {}", stored->components.size(), width));
+  if (output->variable != 0 && program.FindDecoration(output->variable, SpvDecorationBuiltIn) == SpvBuiltInFragDepth) {
+    if (auto prepared = PrepareDepth(program); !prepared) return fail(prepared.error());
+  }
+  const auto store = [&](std::optional<uint32_t> component, const EmittedValue& part, uint32_t count) {
+    const uint32_t pointer = PointTo(*output, component, ctx);
+    program.Insert(ctx.before, SpvOpStore, 0, {pointer, ComposeValue(part, count, ctx)}, ctx.owner);
+  };
+  if (std::ranges::is_sorted(output->components) && width == output->shape.count) {
+    store(std::nullopt, *stored, output->shape.count);
+    return EmittedValue{};
+  }
+  // One at a time, so the others are left alone.
+  for (size_t i = 0; i < width; ++i) store(output->components[i], {.components = {stored->components[stored->components.size() == 1 ? 0 : i]}, .scalar = stored->scalar, .constant = stored->constant}, 1);
+  return EmittedValue{};
+}
+
+std::expected<EmittedValue, std::string> EmitKill(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  if (!ctx.program.IsPixelShader()) return fail("only a pixel shader can discard its pixel");
+  const auto condition = EmitAs(value.operands[0], ctx.program.AddType(SpvOpTypeBool, {}), ctx);
+  if (!condition) return condition;
+  if (ctx.program.ScalarType(condition->scalar) != ComponentType::I1) return fail("operand 0 has the wrong type");
+  if (condition->components.size() != 1) return fail(std::format("operand 0 has {} components, not one", condition->components.size()));
+  ctx.program.InsertKill(ctx.before, ComposeValue(*condition, 1, ctx), ctx.owner);
+  return EmittedValue{};
+}
+
 /// @brief One vector of all components. It is only made where it's used.
 std::expected<EmittedValue, std::string> EmitConstruct(const EmitOperand& value, const EmitContext& ctx) {
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
@@ -582,6 +707,7 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, 
   EmitContext body = ctx;
   // Validation has checked the names.
   body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
+  body.resolve_pointer = [](const std::string& name) -> std::expected<Component, std::string> { return std::unexpected(std::format("'{}' is a value, not an output", name)); };
   const auto emit = [&](EmitOperand inner) -> std::expected<EmittedValue, std::string> {
     PassConstants(inner, constants);
     auto emitted = Emit(inner, body);

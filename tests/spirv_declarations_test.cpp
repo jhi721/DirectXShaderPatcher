@@ -31,6 +31,13 @@ std::string Adds(const std::string& added, const std::string& env = "luma_set: 7
   return "version: 1\nenv: {" + env + "}\nsteps:\n  - kind: add_resource\n    name: add\n" + added;
 }
 
+/// @brief Writes added outputs, as one that isn't written is an error.
+std::string Stores(const std::vector<std::string>& outputs) {
+  std::string step = "  - kind: apply_rule\n    name: stores\n    match_mode: match_all\n    rewrite_mode: before\n    rule:\n      match: {opcode: Return, entry_point: true}\n      emit:\n";
+  for (const auto& output : outputs) step += "        - {opcode: StoreOutput, operands: [{handle: " + output + "}, {constant: 0}]}\n";
+  return step;
+}
+
 /// @brief The module as text, with the names it has.
 std::string TextOf(const Bytes& module) {
   std::string text;
@@ -424,7 +431,7 @@ void CheckBuiltIns() {
       const std::string storage = it.output ? "Output" : "Input";
       const std::string yaml = std::format("    {}s: [{{handle: it, built_in: {}}}]\n", it.output ? "output" : "input", it.name);
       const Bytes module = Assemble(it.stage, version);
-      const Patched patched = Add(Adds(yaml), module, what, {std::format("OpDecorate %it BuiltIn {}", it.name), std::format("%it = OpVariable %_ptr_{}_{} {}", storage, it.type + 1, storage)});
+      const Patched patched = Add(Adds(yaml) + (it.output ? Stores({"it"}) : ""), module, what, {std::format("OpDecorate %it BuiltIn {}", it.name), std::format("%it = OpVariable %_ptr_{}_{} {}", storage, it.type + 1, storage)});
       if (patched.text.empty()) continue;
       CheckNeeds(patched.report, it.capabilities, what);
       Check(patched.text.contains("OpDecorate %it Flat\n") == it.flat, what + ": integers of a pixel shader aren't interpolated");
@@ -437,7 +444,7 @@ void CheckBuiltIns() {
   }
   // The two that a vertex shader can only write with an extension, or a newer version.
   const auto layers = [](const std::string& text, spv_target_env version, const std::string& what, const Names& capabilities, const Names& extensions = {}) {
-    const Patched patched = Add(Adds("    outputs: [{handle: layer, built_in: Layer}, {handle: viewport, built_in: ViewportIndex}]\n"), Assemble(text, version), what, {"OpDecorate %layer BuiltIn Layer", "OpDecorate %viewport BuiltIn ViewportIndex"});
+    const Patched patched = Add(Adds("    outputs: [{handle: layer, built_in: Layer}, {handle: viewport, built_in: ViewportIndex}]\n") + Stores({"layer", "viewport"}), Assemble(text, version), what, {"OpDecorate %layer BuiltIn Layer", "OpDecorate %viewport BuiltIn ViewportIndex"});
     CheckNeeds(patched.report, capabilities, what, extensions);
   };
   layers(kVertex, SPV_ENV_UNIVERSAL_1_0, "layers in 1.0", {"ShaderViewportIndexLayerEXT"}, {kLayerExtension});
@@ -471,7 +478,7 @@ void CheckReuse() {
     const Patched patched = Add(Adds("    outputs: [{handle: a, built_in: FragDepth}, {handle: b, built_in: FragDepth}]\n"), Assemble(replacing, version), "the shader's FragDepth");
     Check(Count(patched.text, "BuiltIn FragDepth") == 1 && Count(patched.text, "DepthReplacing") == 1, "the shader's FragDepth stays the only one");
   }
-  const Patched twice = Add(Adds("    outputs: [{handle: a, built_in: FragDepth}, {handle: b, built_in: FragDepth}]\n"), Assemble(kPixel), "FragDepth with two handles");
+  const Patched twice = Add(Adds("    outputs: [{handle: a, built_in: FragDepth}, {handle: b, built_in: FragDepth}]\n") + Stores({"a", "b"}), Assemble(kPixel), "FragDepth with two handles");
   Check(Count(twice.text, "BuiltIn FragDepth") == 1 && Count(twice.text, "DepthReplacing") == 1, "FragDepth is added once");
 
   // The mask is an array: its first element is the input.
@@ -496,7 +503,7 @@ OpStore %out %all
     Check(type.element_type == ComponentType::F32 && type.vector_width == 4U, "Position in a block has its type");
   }
 
-  CheckBroken(Adds("    outputs: [{handle: a, built_in: Position}, {handle: b, built_in: Layer}, {handle: c, location: 1}]\n"), Assemble(block));
+  CheckBroken(Adds("    outputs: [{handle: a, built_in: Position}, {handle: b, built_in: Layer}, {handle: c, location: 1}]\n") + Stores({"a", "b", "c"}), Assemble(block));
 
   // What the next steps get to know of them.
   dxp::spirv::ExecutionContext ctx;
@@ -545,7 +552,8 @@ void CheckLocations() {
   for (const spv_target_env version : kVersions) {
     const Bytes module = Assemble(kPixel, version);
     const Patched patched = Add(Adds("    inputs: [{handle: uv, location: 3, vector_size: 2}, {handle: z, location: 3, component: 2, vector_size: 1}, {handle: id, location: 5, comp_type: U32, vector_size: 1}, {handle: whole, location: 6}, {handle: rest, "
-                                     "location: 7, component: 1}]\n    outputs: [{handle: target, location: 1}, {handle: ids, location: 2, comp_type: U32}]\n"),
+                                     "location: 7, component: 1}]\n    outputs: [{handle: target, location: 1}, {handle: ids, location: 2, comp_type: U32}]\n")
+                                    + Stores({"target", "ids"}),
                                 module, "locations",
                                 {"OpDecorate %uv Location 3", "OpDecorate %z Location 3", "OpDecorate %z Component 2", "OpDecorate %id Location 5", "OpDecorate %id Flat", "%uv = OpVariable %_ptr_Input_v2float Input", "%z = OpVariable %_ptr_Input_float Input",
                                  "%id = OpVariable %_ptr_Input_uint Input", "%whole = OpVariable %_ptr_Input_v4float Input", "%rest = OpVariable %_ptr_Input_v3float Input", "%target = OpVariable %_ptr_Output_v4float Output",
@@ -575,7 +583,7 @@ void CheckLocations() {
 
   const Bytes module = Assemble(kPixel);
   const Bytes vertex = Assemble(kVertex);
-  Add(Adds("    inputs: [{handle: a, location: 2, comp_type: I32}]\n    outputs: [{handle: b, location: 2, comp_type: I32}]\n"), vertex, "locations of a vertex shader", {"OpDecorate %a Location 2", "OpDecorate %b Location 2"});
+  Add(Adds("    inputs: [{handle: a, location: 2, comp_type: I32}]\n    outputs: [{handle: b, location: 2, comp_type: I32}]\n") + Stores({"b"}), vertex, "locations of a vertex shader", {"OpDecorate %a Location 2", "OpDecorate %b Location 2"});
   const auto fails = [&](const std::string& yaml, std::string_view message) { CheckError(Adds("    " + yaml + "\n"), module, message); };
   fails("inputs: [{handle: a, location: 1, comp_type: F16}]", "'a': comp_type must be F32, U32 or I32");
   for (const char* wrong : {"component: 4", "vector_size: 0", "vector_size: 5", "component: 2, vector_size: 3"}) {
@@ -613,7 +621,7 @@ void CheckLocations() {
     const std::string what = std::string("a free place beside a block: ") + free;
     Check(Count(Add(Adds(std::format("    inputs: [{{handle: a, {}}}]\n", free)), blocks, what).text, "%a = OpVariable") == 1, what);
   }
-  CheckBroken(Adds("    textures: [{handle: t}, {handle: raw, kind: RawBuffer}]\n    inputs: [{handle: a, location: 6}, {handle: b, built_in: SampleMask}, {handle: c, location: 7}]\n    outputs: [{handle: d, built_in: FragDepth}]\n"), blocks);
+  CheckBroken(Adds("    textures: [{handle: t}, {handle: raw, kind: RawBuffer}]\n    inputs: [{handle: a, location: 6}, {handle: b, built_in: SampleMask}, {handle: c, location: 7}]\n    outputs: [{handle: d, built_in: FragDepth}]\n") + Stores({"d"}), blocks);
   const std::string column = kSum + "      emit: [{opcode: FMul, operands: [{capture: sum}, {handle: column}], replace_captured: sum}]\n";
   const std::string column_wanted = "%column_pointer = OpAccessChain %in_pointer %block %n2 %n1\n%column = OpLoad %vec4 %column_pointer\n%all = OpFMul %vec4 %color %column\nOpStore %out %all\n";
   CheckSame(Additions("    inputs: [{handle: column, location: 6}]\n", column), blocks, Assemble(Replaced(block, "OpStore %out %color\n", column_wanted)), "a column of a matrix in a block", {}, 1, 1);
@@ -625,8 +633,9 @@ const std::string kEverything = R"(    textures: [{handle: luma_t, set: 7, kind:
     uavs: [{handle: luma_u, set: 7, format: R11fG11fB10f, globally_coherent: true}, {handle: luma_elements, set: 7, kind: StructuredBuffer, stride: 32}]
     samplers: [{handle: luma_s, set: 7, reverse_bind: true}]
     inputs: [{handle: luma_position, built_in: FragCoord}, {handle: luma_primitive, built_in: PrimitiveId}, {handle: luma_mask, built_in: SampleMask}, {handle: luma_extra, location: 14, interp_mode: linear_centroid}]
-    outputs: [{handle: luma_depth, built_in: FragDepth}, {handle: luma_target, location: 6, comp_type: U32, vector_size: 2}]
 )";
+
+const std::string kEverythingOutputs = "    outputs: [{handle: luma_depth, built_in: FragDepth}, {handle: luma_target, location: 6, comp_type: U32, vector_size: 2}]\n";
 
 void CheckCompilers(const std::filesystem::path& folder) {
   for (const char* file : {"dxc_1", "dxc_2", "dxc_3", "glslang_1", "glslang_2", "glslang_3", "dxvk2_1", "dxvk3_1", "dxvk3_2", "dxvk3_3"}) {
@@ -634,7 +643,7 @@ void CheckCompilers(const std::filesystem::path& folder) {
     const char minor = text[text.find("Version: 1.") + 11];
     const Bytes module = Assemble(text, minor == '6' ? SPV_ENV_UNIVERSAL_1_6 : minor == '0' ? SPV_ENV_UNIVERSAL_1_0
                                                                                             : SPV_ENV_UNIVERSAL_1_3);
-    const Patched patched = Add(Adds(kEverything), module, file, {}, {}, "Store");
+    const Patched patched = Add(Adds(kEverything + kEverythingOutputs) + Stores({"luma_depth", "luma_target"}), module, file, {}, {}, "Store");
     if (patched.text.empty()) continue;
     Check(patched.report.new_bindings.size() == 13, std::string(file) + ": all are reported");
     // They draw what they drew.
@@ -655,7 +664,7 @@ void CheckCompilers(const std::filesystem::path& folder) {
   }
 }
 
-/// @brief What can't be added to a module, as its stage doesn't have it, is left out.
+/// @brief What can't be added to a module, as its stage doesn't have it, is left out. spirv_interface_test does it with outputs.
 void CheckFolder(const std::filesystem::path& folder) {
   size_t modules = 0;
   size_t skipped = 0;

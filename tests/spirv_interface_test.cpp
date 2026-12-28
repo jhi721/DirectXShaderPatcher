@@ -1,18 +1,578 @@
-// SPIR-V recipes: inputs and outputs of a shader.
+// SPIR-V recipes: inputs and outputs of a shader, and discarding its pixel. What a rule makes is compared with modules that
+// are written by hand, and with numbers.
+//
+// Optional second argument: a folder of modules (.spv) that outputs are added to, validated only.
 
+#include <algorithm>
+#include <filesystem>
+#include <format>
 #include <iostream>
+#include <map>
+#include <string>
+#include <vector>
 
 #include "tests/helper/SpirvRecipeHelper.hpp"
 
 using namespace spirv_test;
 
+namespace {
+
+/// @brief A recipe that adds something and has steps.
+std::string Recipes(const std::string& added, const std::string& steps) {
+  return "version: 1\nenv: {lane: 2}\nsteps:\n" + (added.empty() ? "" : "  - kind: add_resource\n    name: add\n" + added) + steps;
+}
+
+/// @brief A step with a rule that replaces nothing.
+std::string At(const std::string& match, const std::string& emit, const std::string& rewrite_mode = "after", const std::string& name = "rule", const std::string& more = "") {
+  return "  - kind: apply_rule\n    name: " + name + "\n    match_mode: match_all\n    rewrite_mode: " + rewrite_mode + "\n" + more + "    rule:\n      match: {" + match + "}\n      emit:\n" + emit;
+}
+
+std::string AtEnd(const std::string& emit, const std::string& name = "end") { return At("opcode: Return, entry_point: true", emit, "before", name); }
+
+const std::string kSumMatch = "opcode: FAdd, capture: color";
+const std::string kVelocity = "    outputs: [{handle: velocity, location: 1, vector_size: 2}]\n";
+const std::string kOut = "    outputs: [{handle: color, location: 0}]\n";
+const std::string kDepth = "    outputs: [{handle: depth, built_in: FragDepth}]\n";
+const std::string kWriteVelocity = "        - {opcode: StoreOutput, operands: [{handle: velocity}, {capture: color, components: xy}]}\n";
+const std::string kWriteDepth = "        - {opcode: StoreOutput, operands: [{handle: depth}, {constant: 0.25}]}\n";
+const std::string kVelocityGlobals = "%out_vec2 = OpTypePointer Output %vec2\n%velocity = OpVariable %out_vec2 Output\n";
+const std::string kVelocityDecorations = "OpDecorate %velocity Location 1\n";
+
+std::string TextOf(const Bytes& module) {
+  std::string text;
+  spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_6);
+  Check(tools.Disassemble(ToWords(module), &text, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER | SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES), "a module has a text");
+  return text;
+}
+
+size_t Count(const std::string& text, const std::string& part) {
+  size_t count = 0;
+  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;
+  return count;
+}
+
+/// @brief Runs it and checks that the result is valid.
+RecipeReport Patch(const std::string& yaml, const Bytes& module, const std::string& what) {
+  CheckValid(module, what + ", before");
+  auto report = Run(yaml, module);
+  Check(report.has_value(), what + ": " + (report ? "" : report.error()));
+  if (!report) return {};
+  Check(report->modified, what + ": the module changes");
+  CheckValid(report->output_bytes, what);
+  return std::move(*report);
+}
+
+/// @brief Compares with a module that has the same change, in the oldest and in a new version.
+void CheckBoth(const std::string& yaml, const std::string& module, const std::string& wanted, const std::string& what, size_t step = 1, uint32_t matches = 1) {
+  for (const spv_target_env version : kVersions) CheckSame(yaml, Assemble(module, version), Assemble(wanted, version), what, {}, matches, step);
+}
+
+std::map<uint32_t, std::vector<double>> Outputs(const Bytes& module, uint32_t seed) {
+  std::map<uint32_t, std::vector<double>> outputs;
+  const auto program = ShaderProgram::FromBytes(module);
+  try {
+    for (const auto& [id, value] : Interpreter(*program, seed).Run()) Flatten(value, outputs[id]);
+  } catch (const std::exception& error) {
+    Check(false, error.what());
+  }
+  return outputs;
+}
+
+bool IsDiscarded(const Bytes& module, uint32_t seed) {
+  const auto program = ShaderProgram::FromBytes(module);
+  Interpreter interpreter(*program, seed);
+  try {
+    interpreter.Run();
+  } catch (const std::exception& error) {
+    Check(false, error.what());
+  }
+  return interpreter.Discarded();
+}
+
+const std::string kColor = Module(Color("OpStore %out %color\n"));
+
+std::string Stage(const std::string& stage, const std::string& mode = "", const std::string& capabilities = "") {
+  return capabilities + "OpCapability Shader\nOpMemoryModel Logical GLSL450\nOpEntryPoint " + stage + " %main \"main\"\n" + mode + "%void = OpTypeVoid\n%main_type = OpTypeFunction %void\n%main = OpFunction %void None %main_type\n%entry = OpLabel\nOpReturn\nOpFunctionEnd\n";
+}
+
+// ── Inputs ──────────────────────────────────────────────────────────────────
+
+void CheckInputs() {
+  const std::string added = "    inputs: [{handle: position, built_in: FragCoord}, {handle: motion, location: 5, vector_size: 2, interp_mode: linear}, {handle: own, location: 0}]\n";
+  const std::string rule = At(kSumMatch,
+                              "        - {name: moved, opcode: FMul, operands: [{handle: position, components: zyxw}, {handle: motion, components: y}]}\n"
+                              "        - {opcode: FSub, operands: [{capture: moved}, {handle: own, components: wwxy}], replace_captured: color}\n");
+  const std::string wanted = Added(R"(%all = OpLoad %vec4 %position
+%turned = OpVectorShuffle %vec4 %all %all 2 1 0 3
+%both = OpLoad %vec2 %motion
+%y = OpCompositeExtract %float %both 1
+%moved = OpVectorTimesScalar %vec4 %turned %y
+%old = OpLoad %vec4 %in
+%picked = OpVectorShuffle %vec4 %old %old 3 3 0 1
+%new = OpFSub %vec4 %moved %picked
+OpStore %out %new
+)",
+                                   "%in_vec2 = OpTypePointer Input %vec2\n%position = OpVariable %in_pointer Input\n%motion = OpVariable %in_vec2 Input\n",
+                                   "OpDecorate %position BuiltIn FragCoord\nOpDecorate %motion Location 5\n", " %position %motion");
+  CheckBoth(Recipes(added, rule), kColor, wanted, "inputs are read whole and by component");
+}
+
+/// @brief The index of the invocation in its wave, and the wave's size.
+void CheckLanes() {
+  const std::string added = "    inputs: [{handle: lane, built_in: SubgroupLocalInvocationId}, {handle: lanes, built_in: SubgroupSize}]\n    uavs: [{handle: result, kind: RawBuffer}]\n";
+  const std::string touch = At("opcode: Label", "        - {opcode: Nop}\n");
+  for (const auto& [stage, mode] : {std::pair("Vertex", ""), std::pair("Fragment", "OpExecutionMode %main OriginUpperLeft\n"), std::pair("GLCompute", "OpExecutionMode %main LocalSize 8 8 1\n")}) {
+    const std::string module = Stage(stage, mode);
+    for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) {
+      const RecipeReport report = Patch(Recipes(added, touch), Assemble(module, version), std::string("lanes of ") + stage);
+      const std::string text = TextOf(report.output_bytes);
+      Check(Count(text, "BuiltIn SubgroupLocalInvocationId\n") == 1 && Count(text, "BuiltIn SubgroupSize\n") == 1, "a shader gets its lane");
+      Check(Count(text, " Flat\n") == (std::string(stage) == "Fragment" ? 2U : 0U), "only a pixel shader's integers are flat");
+      Check(report.added_capabilities == std::vector<std::string>{"GroupNonUniform"}, "the lane needs a capability");
+    }
+    CheckError(Recipes(added, touch), Assemble(module, SPV_ENV_UNIVERSAL_1_0), "'lane': it needs SPIR-V 1.3, the module has 1.0");
+  }
+  const std::string old = Stage("Vertex", "", "OpCapability SubgroupBallotKHR\n");
+  const auto report = Run(Recipes(added, touch), Assemble(Replaced(old, "OpMemoryModel", "OpExtension \"SPV_KHR_shader_ballot\"\nOpMemoryModel"), SPV_ENV_UNIVERSAL_1_0));
+  Check(report && report->added_capabilities.empty(), "an extension has the lane before SPIR-V 1.3");
+  const std::string rays = "OpCapability RayTracingKHR\nOpExtension \"SPV_KHR_ray_tracing\"\nOpMemoryModel Logical GLSL450\nOpEntryPoint RayGenerationKHR %main \"main\"\n" + Stage("").substr(Stage("").find("%void"));
+  CheckError(Recipes(added, touch), Assemble(rays, SPV_ENV_UNIVERSAL_1_6), "'SubgroupLocalInvocationId' isn't an input of this shader stage");
+
+  // The interpreter's invocation is the third of four.
+  const std::string scale = At(kSumMatch, "        - {name: index, opcode: ConvertUToF, operands: [{handle: lane}], result_component_type: F32}\n        - {opcode: FMul, operands: [{capture: color}, {capture: index}], replace_captured: color}\n");
+  const std::string wanted = Module(Color("%scaled = OpVectorTimesScalar %vec4 %color %f2\nOpStore %out %scaled\n"));
+  const std::string lane = "    inputs: [{handle: lane, built_in: SubgroupLocalInvocationId}]\n";
+  for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) CheckSame(Recipes(lane, scale), Assemble(kColor, version), Assemble(wanted, version), "the lane's index", {}, 1, 1);
+
+  // QuadReadLaneAt with an index that differs, as docs/spirv_arithmetic.md has it.
+  std::string emit = "        - {name: lane, opcode: ConvertFToU, operands: [{opcode: saturate, operands: [{capture: color, components: x}]}], result_component_type: U32}\n        - {name: read, opcode: GroupNonUniformQuadBroadcast, operands: [{capture: color}, {constant: 0}]}\n";
+  for (const std::string i : {"1", "2", "3"}) {
+    emit += "        - {name: read" + i + ", opcode: Select, operands: [{opcode: IEqual, operands: [{capture: lane}, {constant: " + i + "}]}, {opcode: GroupNonUniformQuadBroadcast, operands: [{capture: color}, {constant: " + i + "}]}, {capture: read" + (i == "1" ? "" : std::to_string(std::stoi(i) - 1)) + "}]}\n";
+  }
+  emit += "        - {opcode: FMul, operands: [{capture: read3}, {constant: 2}], replace_captured: color}\n";
+  for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) {
+    CheckSame(Recipes("", At(kSumMatch, emit)), Assemble(kColor, version), Assemble(wanted, version), "a lane of the quad", {}, 1, 0);
+    Check(Count(TextOf(Patch(Recipes("", At(kSumMatch, emit)), Assemble(kColor, version), "a lane of the quad").output_bytes), "OpGroupNonUniformQuadBroadcast") == 4, "each lane of the quad is read");
+  }
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────
+
+void CheckStores() {
+  CheckBoth(Recipes(kVelocity, At(kSumMatch, kWriteVelocity)), kColor,
+            Added("%xy = OpVectorShuffle %vec2 %color %color 0 1\nOpStore %velocity %xy\nOpStore %out %color\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "an added output is written");
+  // At the end of the shader, one component at a time and in another order.
+  CheckBoth(Recipes(kVelocity, At(kSumMatch, "        - {opcode: StoreOutput, operands: [{handle: velocity, components: yx}, {capture: color, components: zw}]}\n")), kColor,
+            Added("%yx = OpVectorShuffle %vec2 %color %color 3 2\nOpStore %velocity %yx\nOpStore %out %color\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "the components of an output in another order");
+  const std::string both = AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity, components: x}, {constant: 0.5}]}\n        - {opcode: StoreOutput, operands: [{handle: velocity, components: y}, {constant: 2}]}\n");
+  CheckBoth(Recipes(kVelocity, both), kColor, Added("OpStore %out %color\n%x = OpCompositeConstruct %vec2 %half %f2\nOpStore %velocity %x\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "an output is written by component");
+  // Constants, for all components and for each.
+  CheckBoth(Recipes(kVelocity, AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity}, {constant: 2}]}\n")), kColor,
+            Added("OpStore %out %color\n%x = OpCompositeConstruct %vec2 %f2 %f2\nOpStore %velocity %x\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "a constant for all components");
+  CheckBoth(Recipes(kVelocity, AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity}, {constant: [2, 0.5]}]}\n")), kColor,
+            Added("OpStore %out %color\n%x = OpCompositeConstruct %vec2 %f2 %half\nOpStore %velocity %x\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "a constant for each component");
+
+  // The shader's own output keeps the components that aren't written.
+  const std::string alpha = "        - {opcode: StoreOutput, operands: [{handle: color, components: w}, {constant: 0.5}]}\n";
+  CheckBoth(Recipes(kOut, AtEnd(alpha)), kColor, Module(Color("%new = OpCompositeInsert %vec4 %half %color 3\nOpStore %out %new\n")), "a component of the shader's own output");
+  const std::string two = "        - {opcode: StoreOutput, operands: [{handle: color, components: zx}, {capture: color2, components: yw}]}\n";
+  CheckBoth(Recipes(kOut, At("opcode: Store, operands: [{output: {location: 0}}, {capture: color2}]", two)), kColor, Module(Color("%new = OpVectorShuffle %vec4 %color %color 3 1 1 3\nOpStore %out %new\n")), "two components of the shader's own output");
+
+  // An array of outputs has a location for each element.
+  const std::string targets = Module(Color("%second = OpAccessChain %out_vec4 %out %n1\n%first = OpAccessChain %out_vec4 %out %n0\nOpStore %first %input\nOpStore %second %color\n"), "", "%targets");
+  const std::string changed = Module(Color("%second = OpAccessChain %out_vec4 %out %n1\n%first = OpAccessChain %out_vec4 %out %n0\nOpStore %first %input\nOpStore %second %one4\n"), "", "%targets");
+  CheckBoth(Recipes("    outputs: [{handle: second, location: 1}]\n", AtEnd("        - {opcode: StoreOutput, operands: [{handle: second}, {constant: 1}]}\n")), targets, changed, "an element of an array of outputs");
+
+  // Integers need integers.
+  const std::string mask = "    outputs: [{handle: mask, built_in: SampleMask}]\n";
+  for (const spv_target_env version : kVersions) {
+    const RecipeReport report = Patch(Recipes(mask, AtEnd("        - {opcode: StoreOutput, operands: [{handle: mask}, {constant: 5}]}\n")), Assemble(kColor, version), "the sample mask");
+    Check(Outputs(report.output_bytes, 1).rbegin()->second == std::vector{5.0}, "the first element of the sample mask is written");
+  }
+}
+
+/// @brief Outputs that a pattern finds.
+void CheckCaptured() {
+  const std::string half = "        - {opcode: StoreOutput, operands: [{capture: target}, {opcode: FMul, operands: [{capture: value}, {constant: 0.5}]}]}\n";
+  const std::string store = "opcode: Store, operands: [{output: {location: 0}, capture: target}, {capture: value}]";
+  const std::string wanted = Module(Color("%new = OpVectorTimesScalar %vec4 %color %half\nOpStore %out %new\n"));
+  for (const std::string mode : {"replace", "after"}) CheckBoth(Recipes("", At(store, half, mode)), kColor, wanted, "a found output is written, " + mode, 0);
+  const std::string text = TextOf(Patch(Recipes("", At(store, half, "replace")), Assemble(kColor), "a store is replaced").output_bytes);
+  Check(Count(text, "OpStore") == 1, "a store takes the place of the matched one");
+
+  const std::string component = "        - {opcode: StoreOutput, operands: [{capture: target, components: y}, {constant: 0.5}]}\n";
+  CheckBoth(Recipes("", At(store, component)), kColor, Module(Color("%new = OpCompositeInsert %vec4 %half %color 1\nOpStore %out %new\n")), "a component of a found output", 0);
+  // A pointer to one component, and one that a later step uses.
+  const std::string parts = Module(Color("OpStore %out %color\n%y = OpAccessChain %out_float %out %n1\nOpStore %y %f2\n"));
+  const std::string wanted_parts = Module(Color("%new = OpCompositeInsert %vec4 %half %color 1\nOpStore %out %new\n"));
+  const std::string one = "opcode: Store, operands: [{output: {location: 0, components: y}, capture: target}, {constant: 2}]";
+  CheckBoth(Recipes("", At(one, "        - {opcode: StoreOutput, operands: [{capture: target}, {constant: 0.5}]}\n")), parts, wanted_parts, "a pointer to a component", 0);
+  CheckBoth(Recipes("", "  - kind: apply_rule\n    name: find\n    rule: {match: {" + one + "}}\n" + AtEnd("        - {opcode: StoreOutput, operands: [{capture: target}, {constant: 0.5}]}\n")), parts, wanted_parts, "an output that an earlier step has found", 1);
+}
+
+// ── Reading back ────────────────────────────────────────────────────────────
+
+void CheckReads() {
+  const std::string halve = "        - {name: old, opcode: LoadOutput, operands: [{handle: color}]}\n        - {opcode: StoreOutput, operands: [{handle: color}, {opcode: FMul, operands: [{capture: old}, {constant: 0.5}]}]}\n";
+  CheckBoth(Recipes(kOut, AtEnd(halve)), kColor, Module(Color("%new = OpVectorTimesScalar %vec4 %color %half\nOpStore %out %new\n")), "an output is read back and written");
+
+  // It reads what is written so far, whatever comes later: the shader's stores and those of the same rule.
+  const std::string twice = Module(Color("OpStore %out %color\nOpStore %out %one4\n"));
+  const std::string copy = "    outputs: [{handle: color, location: 0}, {handle: other, location: 4}]\n";
+  const std::string read = "        - {opcode: StoreOutput, operands: [{handle: other}, {opcode: LoadOutput, operands: [{handle: color}]}]}\n";
+  const std::string first = "opcode: Store, operands: [{output: {location: 0}}, {opcode: FAdd}]";
+  CheckBoth(Recipes(copy, At(first, read)), twice, Module(Color("OpStore %out %one4\nOpStore %out1 %color\n")), "between two stores the first one counts");
+  CheckBoth(Recipes(copy, AtEnd(read)), twice, Module(Color("OpStore %out %one4\nOpStore %out1 %one4\n")), "at the end the last store counts");
+  CheckBoth(Recipes(copy, AtEnd("        - {name: old, opcode: LoadOutput, operands: [{handle: color}]}\n        - {opcode: StoreOutput, operands: [{handle: color}, {constant: 0.5}]}\n        - {opcode: StoreOutput, operands: [{handle: other}, {capture: old}]}\n")), kColor,
+            Module(Color("%halves = OpCompositeConstruct %vec4 %half %half %half %half\nOpStore %out %halves\nOpStore %out1 %color\n")), "a value that is read stays the one before the next store");
+  CheckBoth(Recipes(copy, AtEnd("        - {opcode: StoreOutput, operands: [{handle: color}, {constant: 0.5}]}\n" + read)), kColor,
+            Module(Color("%halves = OpCompositeConstruct %vec4 %half %half %half %half\nOpStore %out %halves\nOpStore %out1 %halves\n")), "a rule reads what it has written");
+
+  // As a value that replaces another one, with only the components it needs.
+  const std::string later = Module(Color("OpStore %out %color\n%product = OpFMul %vec4 %color %color\nOpStore %out1 %product\n"));
+  CheckBoth(Recipes(kOut, "  - kind: apply_rule\n    name: rule\n    rule:\n      match: {opcode: FMul, capture: product}\n      emit: [{opcode: LoadOutput, operands: [{handle: color, components: wzyx}], replace_captured: product}]\n"), later,
+            Module(Color("OpStore %out %color\n%turned = OpVectorShuffle %vec4 %color %color 3 2 1 0\nOpStore %out1 %turned\n")), "a value that is read back replaces another one");
+  // It is read at the matched instruction. Where the replaced value was calculated it would be an earlier one.
+  const std::string earlier = Module(Color("OpStore %out %one4\n%early = OpFAdd %vec4 %color %input\nOpStore %out %color\n%product = OpFMul %vec4 %early %early\nOpStore %out1 %product\n"));
+  CheckError(Recipes(kOut, "  - kind: apply_rule\n    name: rule\n    rule:\n      match: {opcode: FMul, operands: [{opcode: FAdd, capture: early}]}\n      emit: [{opcode: LoadOutput, operands: [{handle: color}], replace_captured: early}]\n"), Assemble(earlier),
+             "can't replace 'early': the replaced value is also used before the instruction that replaces it");
+  const std::string part = Module(Color("%y = OpAccessChain %out_float %out %n1\nOpStore %y %f2\n%product = OpFMul %vec4 %color %color\nOpStore %out1 %product\n"));
+  const auto read_part = [&](const std::string& components) { return Recipes(kOut, At("opcode: FMul, capture: product", "        - {name: old, opcode: LoadOutput, operands: [{handle: color" + components + "}]}\n        - {opcode: FMul, operands: [{capture: color}, {capture: old, components: x}], replace_captured: product}\n", "after").insert(0, "  - kind: apply_rule\n    name: find\n    rule: {match: {" + kSumMatch + "}}\n")); };
+  CheckBoth(read_part(", components: y"), part, Module(Color("%y = OpAccessChain %out_float %out %n1\nOpStore %y %f2\n%product = OpVectorTimesScalar %vec4 %color %f2\nOpStore %out1 %product\n")), "a component that is written", 2);
+  CheckError(read_part(""), Assemble(part), "the output 'color' is read where it isn't written on every way (components xzw)");
+  CheckError(read_part(", components: xy"), Assemble(part), "the output 'color' is read where it isn't written on every way (component x)");
+  CheckError(Recipes(copy, At(kSumMatch, read)), Assemble(kColor), "the output 'color' is read where it isn't written on every way (components xyzw)");
+  const std::string captured = "opcode: Store, operands: [{output: {location: 0}, capture: target}]";
+  CheckError(Recipes(copy, At(captured, "        - {opcode: StoreOutput, operands: [{handle: other}, {opcode: LoadOutput, operands: [{capture: target}]}]}\n", "before")), Assemble(kColor), "the output 'target' is read where it isn't written on every way");
+  CheckBoth(Recipes(copy, At(captured, "        - {opcode: StoreOutput, operands: [{handle: other}, {opcode: LoadOutput, operands: [{capture: target}]}]}\n")), kColor, Module(Color("OpStore %out %color\nOpStore %out1 %color\n")), "a found output is read");
+
+  // In a called function: the caller has written it, or not.
+  const std::string functions = "%calculate = OpFunction %void None %main_type\n%calculate_entry = OpLabel\n%second = OpLoad %vec4 %in\n%product = OpFMul %vec4 %second %second\nOpStore %out1 %product\nOpReturn\nOpFunctionEnd\n";
+  const std::string in_function = Recipes(copy, At("opcode: FMul, capture: product", "        - {opcode: LoadOutput, operands: [{handle: color}], replace_captured: product}\n"));
+  CheckBoth(in_function, Module(Color("OpStore %out %color\n%done = OpFunctionCall %void %calculate\n"), "", "%vec4", functions), Module(Color("OpStore %out %color\nOpStore %out1 %color\n")), "a called function reads what the caller has written");
+  const std::string writer = "%calculate = OpFunction %void None %main_type\n%calculate_entry = OpLabel\nOpStore %out %one4\nOpReturn\nOpFunctionEnd\n";
+  CheckError(in_function, Assemble(Module(Color("%product = OpFMul %vec4 %color %color\nOpStore %out1 %product\n%done = OpFunctionCall %void %calculate\n"), "", "%vec4", writer)), "the output 'color' is read where it isn't written on every way");
+  CheckBoth(in_function, Module(Color("%done = OpFunctionCall %void %calculate\n%product = OpFMul %vec4 %color %color\nOpStore %out1 %product\n"), "", "%vec4", writer), Module(Color("OpStore %out %one4\nOpStore %out1 %one4\n")), "a called function has written the output");
+  CheckError(in_function, Assemble(Module(Color("%done = OpFunctionCall %void %calculate\nOpStore %out %color\n%again = OpFunctionCall %void %calculate\n"), "", "%vec4", functions)), "the output 'color' is read where it isn't written on every way");
+}
+
+// ── Discarding ──────────────────────────────────────────────────────────────
+
+void CheckKill() {
+  const std::string condition = "{opcode: FOrdLessThan, operands: [{capture: color, components: x}, {constant: 1}]}";
+  const std::string rule = At(kSumMatch, "        - {opcode: Kill, operands: [" + condition + "]}\n");
+  const std::string by_hand = "%x = OpCompositeExtract %float %color 0\n%less = OpFOrdLessThan %bool %x %f1\nOpSelectionMerge %go_on None\nOpBranchConditional %less %kill %go_on\n%kill = OpLabel\nOpKill\n%go_on = OpLabel\nOpStore %out %color\n";
+  CheckBoth(Recipes("", rule), kColor, Module(Color(by_hand)), "a pixel is discarded", 0);
+  const std::string demotes = Replaced(kColor, "%glsl =", "OpCapability DemoteToHelperInvocation\nOpExtension \"SPV_EXT_demote_to_helper_invocation\"\n%glsl =");
+  for (const spv_target_env version : kVersions) {
+    const Bytes wanted = Assemble(Module(Color(by_hand)), version);
+    const RecipeReport kills = Patch(Recipes("", rule), Assemble(kColor, version), "OpKill");
+    const RecipeReport demoted = Patch(Recipes("", rule), Assemble(demotes, version), "a pixel is demoted");
+    Check(Count(TextOf(kills.output_bytes), "OpKill\n") == 1 && kills.added_capabilities.empty(), "a module without the capability gets OpKill");
+    const std::string text = TextOf(demoted.output_bytes);
+    Check(Count(text, "OpDemoteToHelperInvocation\n") == 1 && Count(text, "OpKill") == 0, "a module with the capability demotes");
+    size_t count = 0;
+    for (uint32_t seed = 1; seed <= 24; ++seed) {
+      const bool discarded = IsDiscarded(wanted, seed);
+      count += discarded ? 1 : 0;
+      Check(IsDiscarded(kills.output_bytes, seed) == discarded && IsDiscarded(demoted.output_bytes, seed) == discarded, "the right pixels are discarded");
+      Check(discarded || Draw(demoted.output_bytes, seed) == Draw(wanted, seed), "the other pixels stay");
+    }
+    Check(count > 0 && count < 24, "some pixels are discarded");
+  }
+  // From an env variable, as a constant.
+  Check(IsDiscarded(Patch(Recipes("", At(kSumMatch, "        - {opcode: Kill, operands: [{constant: lane}]}\n")), Assemble(kColor), "all pixels").output_bytes, 1), "a constant discards all pixels");
+  // Discarded pixels need no outputs: before the shader's own end and next to it.
+  const std::string killed = Module(Color(by_hand));
+  Patch(Recipes("", At("opcode: Kill", "        - {opcode: Nop}\n", "before")), Assemble(killed), "something before the shader's own OpKill");
+
+  const auto kill = [&](const std::string& operand) { return Recipes("", At("opcode: Label", "        - {opcode: Kill, operands: [" + operand + "]}\n")); };
+  CheckError(kill("{constant: 1}"), Assemble(Stage("Vertex")), "can't emit 'Kill': only a pixel shader can discard its pixel");
+  CheckError(kill("{constant: 1, component_type: F32}"), Assemble(kColor), "can't emit 'Kill': operand 0 has the wrong type");
+  CheckError(kill("{constant: [1, 0]}"), Assemble(kColor), "can't emit 'Kill': operand 0 has 2 components, not one");
+}
+
+// ── Every way through the shader ────────────────────────────────────────────
+
+/// @brief The output is written where %written is calculated.
+void CheckWays() {
+  const std::string flag = "%x = OpCompositeExtract %float %color 0\n%flag = OpFOrdLessThan %bool %x %f1\n";
+  const std::string flag_end = flag + "%other = OpFOrdLessThan %bool %x %f2\n";
+  const std::string written = "%written = OpFMul %vec4 %color %color\n";
+  const std::string branch = "OpSelectionMerge %end None\nOpBranchConditional %flag %yes %no\n%yes = OpLabel\n";
+  const std::string calls = "%write = OpFunction %void None %main_type\n%write_entry = OpLabel\n%second = OpLoad %vec4 %in\n%written = OpFMul %vec4 %second %second\nOpReturn\nOpFunctionEnd\n";
+  const std::string sometimes = "%write = OpFunction %void None %main_type\n%write_entry = OpLabel\n%second = OpLoad %vec4 %in\n%part = OpCompositeExtract %float %second 0\n%less = OpFOrdLessThan %bool %part %f1\nOpSelectionMerge %after None\nOpBranchConditional %less %then %after\n%then = OpLabel\nOpReturn\n%after = OpLabel\n%written = OpFMul %vec4 %second %second\nOpReturn\nOpFunctionEnd\n";
+  const std::string outer = "%outer = OpFunction %void None %main_type\n%outer_entry = OpLabel\n%inner = OpFunctionCall %void %write\nOpReturn\nOpFunctionEnd\n";
+  struct Case {
+    const char* what;
+    bool every;
+    std::string body;
+    std::string functions;
+  };
+  const std::vector<Case> cases = {
+      {"in a straight line", true, written},
+      {"on one branch", false, flag + branch + written + "OpBranch %end\n%no = OpLabel\nOpBranch %end\n%end = OpLabel\n"},
+      {"on both branches", true, flag + branch + written + "OpBranch %end\n%no = OpLabel\n%again = OpFMul %vec4 %color %one4\nOpBranch %end\n%end = OpLabel\n"},
+      {"on one branch, the other kills", true, flag + branch + written + "OpBranch %end\n%no = OpLabel\nOpKill\n%end = OpLabel\n"},
+      {"on one branch, the other demotes", true, flag + branch + written + "OpBranch %end\n%no = OpLabel\nOpDemoteToHelperInvocation\nOpBranch %end\n%end = OpLabel\n"},
+      {"before a kill only", false, flag + branch + written + "OpKill\n%no = OpLabel\nOpBranch %end\n%end = OpLabel\n"},
+      {"behind an early return", false, flag + "OpSelectionMerge %end None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\nOpReturn\n%end = OpLabel\n" + written},
+      {"before a return on a branch", true, written + flag + "OpSelectionMerge %end None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\nOpReturn\n%end = OpLabel\n"},
+      {"in a loop that may not run", false, flag + "OpBranch %head\n%head = OpLabel\nOpLoopMerge %end %next None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\n" + written + "OpBranch %next\n%next = OpLabel\nOpBranch %head\n%end = OpLabel\n"},
+      {"in a loop that runs once at least", true, flag + "OpBranch %head\n%head = OpLabel\n" + written + "OpLoopMerge %end %next None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\nOpBranch %next\n%next = OpLabel\nOpBranch %head\n%end = OpLabel\n"},
+      {"in a called function", true, "%done = OpFunctionCall %void %write\n", calls},
+      {"in a function of a function", true, "%done = OpFunctionCall %void %outer\n", calls + outer},
+      {"in a function that one branch calls", false, flag + branch + "%done = OpFunctionCall %void %write\nOpBranch %end\n%no = OpLabel\nOpBranch %end\n%end = OpLabel\n", calls},
+      {"on one way through a function", false, "%done = OpFunctionCall %void %write\n", sometimes},
+      {"on one way through a function of a function", false, "%done = OpFunctionCall %void %outer\n", sometimes + outer},
+      {"on both of two ways to different ends", true, flag_end + branch + written + "OpReturn\n%no = OpLabel\n%again = OpFMul %vec4 %color %one4\nOpReturn\n%end = OpLabel\nOpUnreachable\n%never = OpLabel\n"},
+  };
+  const std::string recipe = Recipes(kVelocity, At("opcode: FMul, capture: color", kWriteVelocity));
+  for (const Case& test : cases) {
+    const std::string text = WithCapability(Module(Color("OpStore %out %color\n" + test.body), "", "%vec4", test.functions), "DemoteToHelperInvocation\nOpExtension \"SPV_EXT_demote_to_helper_invocation\"");
+    for (const spv_target_env version : kVersions) {
+      const Bytes module = Assemble(text, version);
+      CheckValid(module, test.what);
+      if (test.every) {
+        Patch(recipe, module, std::string("an output is written ") + test.what);
+      } else {
+        const auto report = Run(recipe, module);
+        Check(!report && report.error() == "the added output 'velocity' isn't written on every way through the shader (components xy)", std::string("an output is only written ") + test.what + ": " + (report ? "no error" : report.error()));
+      }
+    }
+  }
+
+  // Several rules can write it, together.
+  const std::string x = At("opcode: FAdd", "        - {opcode: StoreOutput, operands: [{handle: velocity, components: x}, {constant: 1}]}\n", "after", "x");
+  const std::string y = AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity, components: y}, {constant: 1}]}\n", "y");
+  Patch(Recipes(kVelocity, x + y), Assemble(kColor), "two rules write an output");
+  CheckError(Recipes(kVelocity, x), Assemble(kColor), "the added output 'velocity' isn't written on every way through the shader (component y)");
+  CheckError(Recipes(kDepth, AtEnd("        - {opcode: Nop}\n")), Assemble(kColor), "the added output 'depth' isn't written on every way through the shader");
+  // A step that doesn't run or match writes nothing.
+  const auto skipped = [&](const std::string& more, const std::string& match) { return Recipes(kVelocity, x + At(match, "        - {opcode: StoreOutput, operands: [{handle: velocity, components: y}, {constant: 1}]}\n", "after", "y", more)); };
+  CheckError(skipped("    condition: {is: x, not: true}\n", "opcode: FAdd"), Assemble(kColor), "the added output 'velocity' isn't written on every way through the shader (component y)");
+  CheckError(skipped("    required: false\n", "opcode: FDiv"), Assemble(kColor), "the added output 'velocity' isn't written on every way through the shader (component y)");
+  CheckError(skipped("", "opcode: FDiv"), Assemble(kColor), "the added output 'velocity' isn't written on every way through the shader (component y)");
+  // Without any change the shader is as it was.
+  const auto unchanged = Run(Recipes(kVelocity, At("opcode: FDiv", "        - {opcode: StoreOutput, operands: [{handle: velocity}, {constant: 1}]}\n")), Assemble(kColor));
+  Check(unchanged && !unchanged->modified && unchanged->output_bytes == Assemble(kColor), "a recipe that changes nothing needs no output");
+  // The shader's own output is its own business.
+  const std::string own = Module(Color(flag + "OpSelectionMerge %end None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\nOpStore %out %color\nOpBranch %end\n%end = OpLabel\n"));
+  Patch(Recipes(kOut, At("opcode: Store, operands: [{output: {location: 0}}]", "        - {opcode: StoreOutput, operands: [{handle: color}, {constant: 1}]}\n")), Assemble(own), "the shader's own output on one way");
+  // A second step that adds the same output again doesn't make it the shader's own.
+  CheckError(Recipes(kVelocity, "  - kind: add_resource\n    name: again\n    outputs: [{handle: same, location: 1, vector_size: 2}]\n" + x), Assemble(kColor), "the added output 'same' isn't written on every way through the shader (component y)");
+}
+
+// ── Depth ───────────────────────────────────────────────────────────────────
+
+void CheckDepth() {
+  const std::string writes = "OpStore %out %color\nOpStore %depth %half\n";
+  const std::string plain = Replaced(Added(writes, "%depth = OpVariable %out_float Output\n", "OpDecorate %depth BuiltIn FragDepth\n", " %depth"), "OpExecutionMode %main OriginUpperLeft\n", "OpExecutionMode %main OriginUpperLeft\nOpExecutionMode %main DepthReplacing\n");
+  const auto with = [&](const std::string& mode) { return Replaced(plain, "OpExecutionMode %main DepthReplacing\n", "OpExecutionMode %main DepthReplacing\nOpExecutionMode %main " + mode + "\n"); };
+  const std::string add = Recipes(kDepth, AtEnd(kWriteDepth));
+  for (const spv_target_env version : kVersions) {
+    const std::string text = TextOf(Patch(add, Assemble(kColor, version), "an added depth").output_bytes);
+    Check(Count(text, "DepthReplacing\n") == 1, "an added depth replaces");
+    for (const std::string mode : {"DepthGreater", "DepthLess", "DepthUnchanged"}) {
+      const Bytes module = Assemble(with(mode), version);
+      CheckValid(module, mode);
+      const auto is_kept = [&](const std::string& recipe, const std::string& what) {
+        const std::string changed = TextOf(Patch(recipe, module, mode + ", " + what).output_bytes);
+        Check(Count(changed, "DepthReplacing\n") == 1, "the shader still replaces its depth");
+        return Count(changed, mode) == 1;
+      };
+      Check(!is_kept(add, "another depth"), mode + ": the promise goes with another depth");
+      Check(!is_kept(Recipes("", At("opcode: Store, operands: [{output: {built_in: FragDepth}, capture: target}, {capture: value}]", "        - {opcode: StoreOutput, operands: [{capture: target}, {opcode: FMul, operands: [{capture: value}, {constant: 0.5}]}]}\n", "replace")), "a found depth"), mode + ": the promise goes with a found depth");
+      Check(is_kept(Recipes(kDepth, AtEnd("        - {name: old, opcode: LoadOutput, operands: [{handle: depth}]}\n        - {opcode: Kill, operands: [{opcode: FOrdLessThan, operands: [{capture: old}, {constant: 0.1}]}]}\n")), "a depth that is read"), mode + ": the promise stays when the depth is only read");
+      Check(is_kept(Recipes(kVelocity, AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity}, {constant: 1}]}\n")), "another output"), mode + ": the promise stays when another output is written");
+    }
+    CheckError(add, Assemble(with("EarlyFragmentTests"), version), "can't emit 'StoreOutput': the depth test comes before the shader (EarlyFragmentTests), so 'FragDepth' would do nothing");
+    const std::string both = Replaced(with("DepthLess\nOpExecutionMode %main EarlyAndLateFragmentTestsAMD"), "%glsl =", "OpExtension \"SPV_AMD_shader_early_and_late_fragment_tests\"\n%glsl =");
+    const std::string changed = TextOf(Patch(add, Assemble(both, version), "early and late tests").output_bytes);
+    Check(Count(changed, "DepthLess") == 0 && Count(changed, "EarlyAndLate") == 0, "early and late tests need the promise");
+  }
+}
+
+// ── Later steps ─────────────────────────────────────────────────────────────
+
+/// @brief `feeds` follows an output that an earlier step has written.
+void CheckFeeds() {
+  const std::string half = "  - kind: apply_rule\n    name: halve\n    rule:\n      match: {opcode: FAdd, capture: sum, feeds: {output: 1, components: xy}}\n      emit: [{opcode: FMul, operands: [{capture: sum}, {constant: 0.5}], replace_captured: sum}]\n";
+  const std::string wanted = Added("%scaled = OpVectorTimesScalar %vec4 %color %half\n%xy = OpVectorShuffle %vec2 %scaled %scaled 0 1\nOpStore %velocity %xy\nOpStore %out %color\n", kVelocityGlobals, kVelocityDecorations, " %velocity");
+  CheckBoth(Recipes(kVelocity, At(kSumMatch, kWriteVelocity) + half), kColor, wanted, "feeds follows an added output", 2);
+  const std::string parts = At(kSumMatch, "        - {opcode: StoreOutput, operands: [{handle: velocity, components: x}, {capture: color, components: x}]}\n        - {opcode: StoreOutput, operands: [{handle: velocity, components: y}, {capture: color, components: y}]}\n");
+  CheckBoth(Recipes(kVelocity, parts + half), kColor, wanted, "feeds follows an output that is written by component", 2);
+  // Through what is read back, too.
+  const std::string back = AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity}, {opcode: LoadOutput, operands: [{handle: color, components: xy}]}]}\n");
+  CheckBoth(Recipes("    outputs: [{handle: velocity, location: 1, vector_size: 2}, {handle: color, location: 0}]\n", back + half), kColor, wanted, "feeds follows an output that is read back", 2);
+  CheckBoth(Recipes(kVelocity, At(kSumMatch, kWriteVelocity) + "  - kind: apply_rule\n    name: again\n    rewrite_mode: replace\n    rule:\n      match: {opcode: Store, operands: [{output: {location: 1}, capture: target}, {capture: value}]}\n      emit: [{opcode: StoreOutput, operands: [{capture: target}, {opcode: FMul, operands: [{capture: value}, {constant: 0.5}]}]}]\n"), kColor, wanted, "a pattern finds an added output", 2);
+}
+
+// ── Vertex shaders ──────────────────────────────────────────────────────────
+
+void CheckVertex(const std::filesystem::path& folder) {
+  // Position is a member of gl_PerVertex.
+  const std::string vertex = ReadText(folder / "interface_vert.spvasm");
+  const std::string added = "    outputs: [{handle: position, built_in: Position}]\n";
+  const std::string flip = "        - {name: clip, opcode: LoadOutput, operands: [{handle: position}]}\n        - {opcode: StoreOutput, operands: [{handle: position, components: z}, {opcode: FSub, operands: [{capture: clip, components: w}, {capture: clip, components: z}]}]}\n";
+  const std::string by_hand = "%whole = OpAccessChain %_ptr_Output_v4float %_ %int_0\n%clip = OpLoad %v4float %whole\n%z = OpCompositeExtract %float %clip 2\n%w = OpCompositeExtract %float %clip 3\n%flipped = OpFSub %float %w %z\n%new = OpCompositeInsert %v4float %flipped %clip 2\nOpStore %whole %new\nOpReturn";
+  CheckBoth(Recipes(added, AtEnd(flip)), vertex, Replaced(vertex, "OpReturn", by_hand), "the position of a block");
+  const std::string found = "  - kind: apply_rule\n    name: rule\n    rewrite_mode: after\n    rule:\n      match: {opcode: Store, operands: [{output: {built_in: Position}, capture: position}, {opcode: FMul}]}\n      emit: [{opcode: StoreOutput, operands: [{capture: position, components: w}, {constant: 1}]}]\n";
+  const std::string wanted = Replaced(vertex, "OpStore %22 %20", "%new = OpCompositeInsert %v4float %float_1 %20 3\nOpStore %22 %new");
+  CheckBoth(Recipes("", found), vertex, wanted, "a found position of a block", 0);
+
+  for (const spv_target_env version : kVersions) {
+    const RecipeReport report = Patch(Recipes("    outputs: [{handle: slice, built_in: Layer}]\n", AtEnd("        - {opcode: StoreOutput, operands: [{handle: slice}, {constant: 2}]}\n")), Assemble(vertex, version), "a layer");
+    Check(Outputs(report.output_bytes, 1).rbegin()->second == std::vector{2.0}, "a vertex shader chooses the layer");
+  }
+}
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+void CheckErrors() {
+  const std::string added = "    textures: [{handle: lut}]\n    inputs: [{handle: position, built_in: FragCoord}]\n    outputs: [{handle: velocity, location: 1, vector_size: 2}]\n";
+  const auto fails = [&](const std::string& emit, const std::string& message, const std::string& match = kSumMatch) { CheckError(Recipes(added, At(match, "        - " + emit + "\n")), Assemble(kColor), message); };
+  const auto store = [](const std::string& output, const std::string& value) { return "{opcode: StoreOutput, operands: [" + output + ", " + value + "]}"; };
+  fails(store("{handle: position}", "{constant: 1}"), "can't emit 'StoreOutput': 'position' isn't an output");
+  fails(store("{handle: lut}", "{constant: 1}"), "can't emit 'StoreOutput': 'lut' isn't an output");
+  fails(store("{constant: 1}", "{constant: 1}"), "can't emit 'StoreOutput': operand 0 isn't an output");
+  fails(store("{capture: color}", "{constant: 1}"), "can't emit 'StoreOutput': 'color' isn't a pointer to an output");
+  fails(store("{handle: velocity}", "{capture: color}"), "can't emit 'StoreOutput': the value has 4 components, not 2");
+  fails(store("{handle: velocity, components: x}", "{constant: [1, 2]}"), "can't emit 'StoreOutput': the value has 2 components, not 1");
+  fails(store("{handle: velocity}", "{constant: 1, component_type: I32}"), "can't emit 'StoreOutput': the value has another type than the output");
+  fails(store("{handle: velocity, components: z}", "{constant: 1}"), "can't emit 'StoreOutput': 'velocity' has 2 components and no 'z'");
+  fails(store("{handle: velocity, components: xx}", "{constant: 1}"), "can't emit 'StoreOutput': 'velocity' has the component 'x' twice");
+  fails(store("{handle: velocity}", "{handle: velocity}"), "'velocity' is an output, only LoadOutput reads one");
+  fails(store("{handle: nothing}", "{constant: 1}"), "the resource 'nothing' isn't added before");
+  fails("{opcode: StoreOutput, operands: [{handle: velocity}]}", "'StoreOutput' has 2 operands, not 1");
+  fails("{opcode: StoreOutput, name: x, operands: [{handle: velocity}, {constant: 1}]}", "'StoreOutput' has no result, so it can't have a name or replace a value");
+  fails("{opcode: LoadOutput, name: x, operands: [{handle: position}]}", "can't emit 'LoadOutput': 'position' isn't an output");
+  fails("{opcode: Kill}", "'Kill' has 1 operands, not 0");
+  fails(store("{capture: target}", "{constant: 1}"), "can't emit 'StoreOutput': 'target' isn't a pointer to an output", "opcode: Load, operands: [{input: {location: 0}, capture: target}]");
+  CheckError(Recipes(added, At(kSumMatch, "        - {name: value, opcode: FMul, operands: [{capture: color}, {constant: 2}]}\n        - " + store("{capture: value}", "{constant: 1}") + "\n")), Assemble(kColor), "can't emit 'StoreOutput': 'value' is a value, not an output");
+  // An output that a skipped step would have added.
+  CheckError(Recipes("    required: false\n    outputs: [{handle: mask, location: 0, comp_type: U32}]\n", At(kSumMatch, "        - " + store("{handle: mask}", "{constant: 1}") + "\n")), Assemble(kColor), "can't emit 'StoreOutput': 'mask' wasn't added, its step didn't run");
+  // A function can write added outputs, but gets only values.
+  const std::string function = "  - kind: declare_function\n    name: write\n    params: [value]\n    emit:\n      - {opcode: StoreOutput, operands: [{handle: velocity}, {capture: value}]}\n";
+  CheckBoth(Recipes(kVelocity, function + At(kSumMatch, "        - {function: write, operands: [{capture: color, components: xy}]}\n")), kColor,
+            Added("%xy = OpVectorShuffle %vec2 %color %color 0 1\nOpStore %velocity %xy\nOpStore %out %color\n", kVelocityGlobals, kVelocityDecorations, " %velocity"), "a function writes an output", 2);
+  CheckError(Recipes(kVelocity, "  - kind: declare_function\n    name: write\n    params: [target]\n    emit:\n      - {opcode: StoreOutput, operands: [{capture: target}, {constant: 1}]}\n" + At(kSumMatch, "        - {function: write, operands: [{capture: color}]}\n")), Assemble(kColor), "'target' is a value, not an output");
+}
+
+// ── Modules of compilers ────────────────────────────────────────────────────
+
+const std::string kEverything = Recipes("    inputs: [{handle: position, built_in: FragCoord}]\n    outputs: [{handle: velocity, location: 6, vector_size: 2}, {handle: depth, built_in: FragDepth}]\n",
+                                        AtEnd("        - {opcode: StoreOutput, operands: [{handle: velocity}, {handle: position, components: yx}]}\n"
+                                              "        - {opcode: StoreOutput, operands: [{handle: depth}, {handle: position, components: z}]}\n"
+                                              "        - {opcode: Kill, operands: [{opcode: FOrdLessThan, operands: [{handle: position, components: x}, {constant: 0}]}]}\n"));
+
+void CheckCompilers(const std::filesystem::path& folder) {
+  for (const std::string name : {"dxc_1", "dxc_2", "glslang_1", "glslang_3", "dxvk2_1", "dxvk3_1", "dxvk3_3", "calls_1", "calls_4", "calls_5", "material", "resources_1", "resources_2", "resources_4"}) {
+    const std::string text = ReadText(folder / (name + ".spvasm"));
+    const size_t minor = text.find("; Version: 1.") + 13;
+    const Bytes module = Assemble(text, text[minor] == '0' ? SPV_ENV_UNIVERSAL_1_0 : text[minor] == '3' ? SPV_ENV_UNIVERSAL_1_3
+                                                                                                        : SPV_ENV_UNIVERSAL_1_6);
+    const RecipeReport report = Patch(kEverything, module, name);
+    if (name.starts_with("resources")) continue;  // The interpreter doesn't know all of their reads.
+    for (uint32_t seed = 1; seed <= 8; ++seed) {
+      std::vector<double> before = Draw(module, seed);
+      const std::vector<double> after = Draw(report.output_bytes, seed);
+      if (after.empty()) {
+        Check(IsDiscarded(report.output_bytes, seed), name + ": the pixel is discarded");
+        continue;
+      }
+      if (after.size() != before.size() + 3) {
+        Check(false, std::format("{}: {} numbers become {}", name, before.size(), after.size()));
+        break;
+      }
+      // FragCoord is made up, so the added ones only have to fit each other: a killed pixel has a negative x.
+      Check(std::equal(before.begin(), before.end(), after.begin(), IsClose), name + ": the shader's own outputs stay");
+      Check(IsDiscarded(report.output_bytes, seed) || after[before.size() + 1] >= 0.0, name + ": the right pixels are discarded");
+      Check(after[before.size()] != after[before.size() + 1], name + ": the added outputs are written");
+    }
+  }
+  // Half of the color, in all forms that compilers write it in.
+  for (const std::string name : {"dxc_1", "glslang_1", "dxvk2_1", "dxvk3_1", "calls_1", "calls_5", "material"}) {
+    const Bytes module = Assemble(ReadText(folder / (name + ".spvasm")), name == "dxvk3_1" ? SPV_ENV_UNIVERSAL_1_6 : SPV_ENV_UNIVERSAL_1_3);
+    const std::string half = Recipes(kOut, AtEnd("        - {opcode: StoreOutput, operands: [{handle: color, components: xyz}, {opcode: FMul, operands: [{opcode: LoadOutput, operands: [{handle: color, components: xyz}]}, {constant: 0.5}]}]}\n"));
+    const RecipeReport report = Patch(half, module, name + ", half of the color");
+    if (report.output_bytes.empty()) continue;
+    const auto program = ShaderProgram::FromBytes(module);
+    uint32_t color = 0;
+    for (const auto& instruction : program->Instructions()) {
+      if (instruction.opcode == SpvOpVariable && instruction.operands[0] == SpvStorageClassOutput && program->FindDecoration(instruction.id, SpvDecorationLocation) == 0U) color = instruction.id;
+    }
+    for (uint32_t seed = 1; seed <= 8; ++seed) {
+      std::vector<double> wanted = Outputs(module, seed)[color];
+      for (size_t i = 0; i < 3 && i < wanted.size(); ++i) wanted[i] *= 0.5;
+      Check(std::ranges::equal(Outputs(report.output_bytes, seed)[color], wanted, IsClose), name + ": half of the color");
+    }
+  }
+}
+
+/// @brief Real shaders: every result is valid, and an error is one that the shader has a reason for.
+void CheckFolder(const std::filesystem::path& folder) {
+  std::map<std::string, size_t> outcomes;
+  for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+    if (entry.path().extension() != ".spv") continue;
+    const std::string text = ReadText(entry.path());
+    const Bytes module(text.begin(), text.end());
+    if (!IsValid(module)) continue;
+    const auto program = ShaderProgram::FromBytes(module);
+    if (!program || !program->IsPixelShader()) continue;
+    const auto report = Run(kEverything, module);
+    ++outcomes[report ? report->modified ? "patched" : "unchanged" : report.error()];
+    if (report) CheckValid(report->output_bytes, entry.path().filename().string());
+  }
+  for (const auto& [outcome, count] : outcomes) std::cout << count << " " << outcome << "\n";
+  Check(outcomes["patched"] > 0, "some real shaders are patched");
+}
+
+/// @brief Broken modules may be patched or not, but there is always an end, and an error has a message.
+void CheckBroken() {
+  const std::string body = Color("%x = OpCompositeExtract %float %color 0\n%flag = OpFOrdLessThan %bool %x %f1\nOpStore %out %color\nOpSelectionMerge %end None\nOpBranchConditional %flag %yes %end\n%yes = OpLabel\n%done = OpFunctionCall %void %write\nOpBranch %end\n%end = OpLabel\n");
+  const std::string module = Module(body, "", "%vec4", "%write = OpFunction %void None %main_type\n%write_entry = OpLabel\nOpStore %out1 %one4\nOpReturn\nOpFunctionEnd\n");
+  const auto recipe = Recipe::ParseFromText(Recipes("    outputs: [{handle: color, location: 0}, {handle: depth, built_in: FragDepth}]\n",
+                                                    At("opcode: Store, operands: [{output: {}, capture: target}]", "        - {opcode: StoreOutput, operands: [{capture: target, components: x}, {opcode: LoadOutput, operands: [{capture: target, components: y}]}]}\n") + AtEnd("        - {opcode: StoreOutput, operands: [{handle: depth}, {opcode: LoadOutput, operands: [{handle: color, components: x}]}]}\n        - {opcode: Kill, operands: [{constant: 1}]}\n")));
+  if (!recipe) return Check(false, recipe.error());
+  const std::vector<uint32_t> words = ToWords(Assemble(module));
+  Check(recipe->Execute(ToBytes(words)).has_value(), "the module works before it is broken");
+  size_t patched = 0;
+  for (size_t i = 0; i < words.size(); ++i) {
+    for (const uint32_t value : {0U, 0xFFFFFFFFU, words[i] + 1, words[i] - 1, words[i] ^ 0x10000U, words[i] ^ 0x20U}) {
+      std::vector<uint32_t> changed = words;
+      changed[i] = value;
+      const auto report = recipe->Execute(ToBytes(changed));
+      if (!report) Check(!report.error().empty(), "an error has a message");
+      if (!report || !IsValid(ToBytes(changed))) continue;
+      ++patched;
+      CheckValid(report->output_bytes, std::format("a module that stays valid with word {} as {}", i, value));
+    }
+  }
+  Check(patched > 100, "some changed modules are valid");
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
-  if (argc != 2) {
-    std::cerr << "Usage: spirv_interface_test <folder of the test modules>\n";
+  if (argc < 2) {
+    std::cerr << "Usage: spirv_interface_test <folder of the test modules> [folder of more modules]\n";
     return 1;
   }
-  Check(!ReadText(std::filesystem::path(argv[1]) / "dxc_1.spvasm").empty(), "the folder has the test modules");
-  for (const spv_target_env version : kVersions) CheckValid(Assemble(Module(Color("OpStore %out %color\n")), version), "the module that tests change");
+  CheckInputs();
+  CheckLanes();
+  CheckStores();
+  CheckCaptured();
+  CheckReads();
+  CheckKill();
+  CheckWays();
+  CheckDepth();
+  CheckFeeds();
+  CheckVertex(argv[1]);
+  CheckErrors();
+  CheckCompilers(argv[1]);
+  CheckBroken();
+  if (argc > 2) CheckFolder(argv[2]);
   if (failures == 0) std::cout << "spirv_interface_test passed\n";
   return failures == 0 ? 0 : 1;
 }

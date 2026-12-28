@@ -177,6 +177,11 @@ class ShaderProgram {
   [[nodiscard]] bool IsPixelShader() const;
   /// @brief The reachable stores to a variable whose place in it is constant.
   [[nodiscard]] std::vector<VariableStoreInfo> StoresTo(uint32_t variable) const;
+  /// @brief Whether one number of a variable has a value at the instruction, on every way to it. Where it isn't known what is
+  /// written, it is.
+  [[nodiscard]] bool IsWritten(const VariablePart& number, uint32_t instruction) const;
+  /// @brief The same at every end of the shader. An invocation that is killed or demoted has none.
+  [[nodiscard]] bool IsWrittenAtEnd(const VariablePart& number) const;
 
   // ── Control flow ──────────────────────────────────────────────────────────
 
@@ -226,8 +231,9 @@ class ShaderProgram {
   uint32_t Insert(uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
   /// @brief As Insert, with an id from NewId().
   void InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, uint32_t owner = 0);
-  /// @brief Ends the invocation where the bool is true. OpKill has to end a block, so this calls a function that has it:
-  /// the blocks around stay as they are.
+  /// @brief Discards the pixel where the bool is true. OpKill has to end a block, so this calls a function that has it:
+  /// the blocks around stay as they are. A module that can demote to a helper invocation does that instead, as DXC then
+  /// does for `discard`: the derivatives after it stay defined.
   void InsertKill(uint32_t before, uint32_t condition, uint32_t owner = 0);
   /// @brief What is inserted so far, for the next Commit().
   [[nodiscard]] std::span<const Insertion> Insertions() const { return insertions_; }
@@ -253,6 +259,7 @@ class ShaderProgram {
     std::vector<uint32_t> predecessors;
     std::vector<uint32_t> successors;
     std::vector<uint32_t> calls;
+    uint32_t demote = kNone;  ///< The first instruction that makes it a helper invocation.
     uint32_t dominator = kNone;
     uint32_t order = kNone;  ///< In reverse postorder, kNone when it is never reached.
   };
@@ -312,6 +319,10 @@ class ShaderProgram {
   /// @brief `wanted`: the part of the variable that is read at `instruction`.
   [[nodiscard]] Reaching FindReachingStores(uint32_t instruction, uint32_t variable, std::span<const uint32_t> wanted) const;
   [[nodiscard]] Reaching FindReachingStores(uint32_t load, std::span<const uint32_t> path) const;
+  /// @brief Goes back from the instructions of one function. False when a way gets to its begin without a write. `written`:
+  /// the functions that write the number whenever they return, as far as they are known. `depth`: of calls in calls.
+  bool IsWrittenBefore(std::span<const uint32_t> instructions, const VariablePart& number, std::unordered_map<uint32_t, bool>& written, size_t depth) const;
+  bool IsWrittenBy(uint32_t function, const VariablePart& number, std::unordered_map<uint32_t, bool>& written, size_t depth) const;
   /// @brief Takes a value from a call into the function or from a parameter to the caller. False when it is neither.
   bool FollowCall(Component& component) const;
   /// @brief What the last call in `calls` passes, and takes that one off. 0 when it isn't known.

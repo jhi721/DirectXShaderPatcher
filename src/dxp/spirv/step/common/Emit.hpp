@@ -38,6 +38,8 @@ struct EmitContext {
   uint32_t owner = 0;   ///< See ShaderProgram::Insert.
   /// @brief A captured value, or one of an earlier emit.
   std::function<std::expected<EmittedValue, std::string>(const std::string& name)> resolve;
+  /// @brief A captured pointer.
+  std::function<std::expected<Component, std::string>(const std::string& name)> resolve_pointer;
 };
 
 std::expected<EmitResult, std::string> EmitInstruction(const EmitPattern& pattern, const EmitContext& ctx);

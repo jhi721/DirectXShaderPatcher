@@ -312,6 +312,7 @@ std::expected<void, std::string> ShaderProgram::IndexBlocks() {
     if (!in_block) continue;
     block_of_[i] = static_cast<uint32_t>(blocks_.size() - 1);
     if (instruction.opcode == SpvOpFunctionCall) blocks_.back().calls.push_back(i);
+    if (instruction.opcode == SpvOpDemoteToHelperInvocation && blocks_.back().demote == kNone) blocks_.back().demote = i;
     if (IsTerminator(instruction.opcode)) {
       blocks_.back().end = i;
       in_block = false;
@@ -825,6 +826,74 @@ ShaderProgram::Reaching ShaderProgram::FindReachingStores(uint32_t load, uint32_
   return reaching;
 }
 
+bool ShaderProgram::IsWrittenBefore(std::span<const uint32_t> instructions, const VariablePart& number, std::unordered_map<uint32_t, bool>& written, size_t depth) const {
+  const std::map<uint32_t, std::vector<Write>>& writes = variables_.at(number.variable).writes;
+  const auto writes_in = [&](uint32_t block, uint32_t before) {
+    if (blocks_[block].demote < before) return true;
+    const auto found = writes.find(block);
+    if (found != writes.end() && std::ranges::any_of(found->second, [&](const Write& write) { return write.instruction < before && StartsWith(number.path, write.place.path); })) return true;
+    return std::ranges::any_of(blocks_[block].calls, [&](uint32_t call) {
+      const auto function = call < before ? function_of_.find(instructions_[call].operands[0]) : function_of_.end();
+      return function != function_of_.end() && IsWrittenBy(function->second, number, written, depth + 1);
+    });
+  };
+  std::vector<std::pair<uint32_t, uint32_t>> waiting;  // A block and the end of what counts in it.
+  for (const uint32_t instruction : instructions) waiting.emplace_back(block_of_[instruction], instruction);
+  std::unordered_set<uint32_t> seen;
+  while (!waiting.empty()) {
+    if (++blocks_visited_ > kMaxBlocksVisited) return false;
+    const auto [block, before] = waiting.back();
+    waiting.pop_back();
+    if (writes_in(block, before)) continue;
+    if (block == functions_[blocks_[block].function].first_block) return false;
+    for (const uint32_t predecessor : blocks_[block].predecessors) {
+      if (blocks_[predecessor].order != kNone && seen.insert(predecessor).second) waiting.emplace_back(predecessor, kNone);
+    }
+  }
+  return true;
+}
+
+bool ShaderProgram::IsWrittenBy(uint32_t function, const VariablePart& number, std::unordered_map<uint32_t, bool>& written, size_t depth) const {
+  if (depth > kMaxCalls) return false;
+  const auto [it, added] = written.try_emplace(function, false);  // False also for one that calls itself, in a broken module.
+  if (!added) return it->second;
+  std::vector<uint32_t> ends;
+  for (uint32_t block = functions_[function].first_block; block < functions_[function].end_block; ++block) {
+    const uint32_t opcode = instructions_[blocks_[block].end].opcode;
+    // One that is never reached is no matter: no way leads back from it to the begin.
+    if (opcode == SpvOpReturn || opcode == SpvOpReturnValue) ends.push_back(blocks_[block].end);
+  }
+  return written[function] = IsWrittenBefore(ends, number, written, depth);
+}
+
+bool ShaderProgram::IsWritten(const VariablePart& number, uint32_t instruction) const {
+  const auto variable = variables_.find(number.variable);
+  if (variable == variables_.end() || variable->second.initialized || variable->second.escaped || !number.exact || !IsReachable(instruction)) return true;
+  std::unordered_map<uint32_t, bool> written;
+  std::vector<uint32_t> waiting = {instruction};
+  std::unordered_set<uint32_t> seen;
+  while (!waiting.empty()) {
+    const uint32_t from = waiting.back();
+    waiting.pop_back();
+    if (IsWrittenBefore({&from, 1}, number, written, 0)) continue;
+    const uint32_t function = blocks_[block_of_[from]].function;
+    if (functions_[function].entry_point) return false;
+    if (!seen.insert(function).second) continue;
+    waiting.insert(waiting.end(), functions_[function].callers.begin(), functions_[function].callers.end());
+  }
+  return true;
+}
+
+bool ShaderProgram::IsWrittenAtEnd(const VariablePart& number) const {
+  const auto variable = variables_.find(number.variable);
+  if (variable == variables_.end() || variable->second.initialized || variable->second.escaped || !number.exact) return true;
+  std::unordered_map<uint32_t, bool> written;
+  for (uint32_t i = 0; i < functions_.size(); ++i) {
+    if (functions_[i].entry_point && !IsWrittenBy(i, number, written, 0)) return false;
+  }
+  return true;
+}
+
 std::optional<Merge> ShaderProgram::FindMerge(const Component& component) const {
   const uint32_t definition = FindDefinition(component.id);
   if (definition == kNone) return std::nullopt;
@@ -1220,7 +1289,12 @@ void ShaderProgram::InsertKill(uint32_t before, uint32_t condition, uint32_t own
     add(SpvOpSelectionMerge, 0, 0, {end, SpvSelectionControlMaskNone});
     add(SpvOpBranchConditional, 0, 0, {parameter, kill, end});
     add(SpvOpLabel, 0, kill, {});
-    add(SpvOpKill, 0, 0, {});
+    if (HasCapability(SpvCapabilityDemoteToHelperInvocation)) {
+      add(SpvOpDemoteToHelperInvocation, 0, 0, {});
+      add(SpvOpBranch, 0, 0, {end});
+    } else {
+      add(SpvOpKill, 0, 0, {});
+    }
     add(SpvOpLabel, 0, end, {});
     add(SpvOpReturn, 0, 0, {});
     add(SpvOpFunctionEnd, 0, 0, {});
