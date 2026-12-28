@@ -27,7 +27,7 @@ variables. So a pattern describes a calculation, not a sequence of instructions.
 | kind | Purpose |
 |---|---|
 | `apply_rule` | Matches a calculation and rewrites it, or only captures values without `emit` |
-| `add_resource` | Declares textures, uniform buffers, samplers and built-in inputs that later rules can read |
+| `add_resource` | Declares textures, UAVs, buffers, samplers, inputs and outputs for later rules |
 | `declare_function` | Names a calculation that later rules can emit |
 | `check_shader_version` | Matches when the module has the SPIR-V version `major`.`minor` |
 | `check_opcode_count` | Counts the instructions named in `opcodes` |
@@ -399,20 +399,104 @@ steps:
 
 | list | fields |
 |---|---|
-| `textures` | `kind` (`Texture2D` by default, `Texture2DArray`, `Texture3D`, `TextureCube`), `element_type` (`F32` by default, `U32`, `I32`) |
+| `textures` | what is only read: `kind`, `element_type` (`F32` by default, `U32`, `I32`), `stride` |
+| `uavs` | the same, and `format`, `globally_coherent` |
 | `cbuffers` | `fields` (required), `type`, `size`: as in [resource declarations](resource_declarations.md#cbuffer-fields) |
 | `samplers` | |
-| `inputs` | `built_in`: `FragCoord`, `FrontFacing` (pixel shaders), `VertexIndex`, `InstanceIndex` (vertex shaders), `WorkgroupId`, `LocalInvocationId`, `GlobalInvocationId` (compute shaders). One that the shader has already is used |
+| `inputs` | `built_in`, or `location` with `component`, `comp_type`, `vector_size`, `interp_mode` |
+| `outputs` | the same without `interp_mode` |
 
-- Textures, cbuffers and samplers have a `handle`, `set` (0 by default), `binding`
-  (required, as a free one can't be known: the pipeline layout is the host's) and
-  [`meta`](resource_declarations.md). `set` and `binding` can be the name of an `env` variable.
-- The handle is also the variable's `OpName`.
+- The step only declares. Emits of later rules read textures, cbuffers and inputs so far.
+- `handle` is the name for later steps, and also the variable's `OpName`.
+- With `required: false` the step leaves out what can't be added, with a warning.
+
+### Bindings
+
+Textures, UAVs, cbuffers and samplers have a `handle`, `set` (0 by default), `binding`
+and [`meta`](resource_declarations.md). `set`, `binding` and `binding_limit` can be the
+name of an `env` variable.
+
+- Without a `binding` it is the lowest free one of the set. With `reverse_bind: true` it is
+  the highest free one below `binding_limit` (128 by default). An array takes one binding.
+- Free means that this module doesn't use it. Other stages of the pipeline, and the game's
+  set layout, can: a set that the game doesn't have is the safe place. A high binding
+  can cost memory, as a layout may have room for all below it.
 - Vulkan has one set of numbers for all kinds. A binding that is another kind of
-  resource in the module is an error, two variables of the same kind can share one.
+  resource in the module is an error. Two variables of the same kind can share one, but
+  not one that DXP has chosen.
 - The host adds the bindings to the pipeline layout. `RecipeReport::new_bindings` has
   them: `register_index` is the binding, `space` the set.
-- With `required: false` the step leaves out what can't be added, with a warning.
+
+### Textures and UAVs
+
+`kind` has the names of SM6 recipes, `Texture2D` by default:
+
+| kind | texture | UAV |
+|---|---|---|
+| `Texture1D`, `Texture1DArray` | sampled image | storage image |
+| `Texture2D`, `Texture2DArray`, `Texture3D` | sampled image | storage image |
+| `Texture2DMS`, `Texture2DMSArray` | sampled image | storage image |
+| `TextureCube`, `TextureCubeArray` | sampled image | none, use a `Texture2DArray` of the faces |
+| `TypedBuffer` | uniform texel buffer | storage texel buffer |
+| `RawBuffer` | storage buffer, `NonWritable` | storage buffer |
+| `StructuredBuffer`, with `stride` | storage buffer, `NonWritable` | storage buffer |
+
+```yaml
+textures:
+  - { handle: lights, set: added_set, kind: StructuredBuffer, stride: 48 }
+uavs:
+  - { handle: history, set: added_set, format: Rgba16f, globally_coherent: true }
+  - { handle: exposure, set: added_set, kind: RawBuffer, element_type: U32 }
+```
+
+- A UAV that isn't a raw or structured buffer needs a `format`: the name of the
+  specification, like `Rgba16f`, `R11fG11fB10f` or `R32ui`. The view that the host binds
+  has to have this format. `element_type` has to fit: `U32` for `...ui`, `I32` for `...i`,
+  `F32` for the others.
+- `format: Unknown` works with any format of the view, but needs the features
+  `shaderStorageImageReadWithoutFormat` and `shaderStorageImageWriteWithoutFormat`.
+- `stride` is a multiple of 4 up to 2048. Buffers consist of 32 bit numbers.
+- Storage buffers get the form that the module uses, or else the one of its version, so
+  they never need an extension.
+- `globally_coherent` is the `Coherent` decoration. A module with the Vulkan memory model
+  (DXVK 3) can't have it: its reads and writes say it themselves.
+- There is no counter of a UAV as in D3D. Add a buffer of your own for it,
+  `{handle: counter, kind: RawBuffer, element_type: U32}` in `uavs`, and count with `AtomicIAdd`.
+
+Two features don't show in the module's capabilities, so the host has to know about them:
+a pixel shader with a UAV needs `fragmentStoresAndAtomics`, and a vertex shader
+`vertexPipelineStoresAndAtomics`.
+
+### Inputs and outputs
+
+```yaml
+inputs:
+  - { handle: position, built_in: FragCoord }
+  - { handle: motion, location: 5, vector_size: 3, interp_mode: linear_noperspective }
+outputs:
+  - { handle: velocity, location: 1, vector_size: 2 }
+  - { handle: depth, built_in: FragDepth }
+```
+
+| stage | `built_in` of an input | of an output |
+|---|---|---|
+| vertex | `VertexIndex`, `InstanceIndex` | `Position`, `Layer`, `ViewportIndex` |
+| pixel | `FragCoord`, `FrontFacing`, `PrimitiveId`, `SampleId`, `SampleMask`, `Layer`, `ViewportIndex` | `FragDepth`, `SampleMask` |
+| compute | `WorkgroupId`, `LocalInvocationId`, `GlobalInvocationId`, `LocalInvocationIndex`, `NumWorkgroups` | |
+
+- What the shader has already is used, also a member of a block like `gl_PerVertex`.
+- A `location` can be added to vertex and pixel shaders. `component` is the first one (0 by
+  default), `vector_size` is 1 to 4 (by default the rest of the location) and `comp_type`
+  is `F32` (default), `U32` or `I32`. The shader's own one gives those that aren't written.
+- A location that something else uses is an error, and so are pixel shader outputs of
+  different types at one location.
+- `interp_mode` has the names of [SM6 recipes](sm6_recipe_schema.md), for pixel shaders.
+  Integers are always `constant`.
+- The stage before has to write an added input, and the render pass needs an attachment for
+  an added output. DXP sees one module and can't check that.
+- `SampleId`, and an `interp_mode` with `sample`, make the shader run once per sample.
+- `FragDepth` also adds the execution mode `DepthReplacing`, so the depth test comes after the
+  shader. It is an error with `EarlyFragmentTests`.
 
 ## `declare_function`
 

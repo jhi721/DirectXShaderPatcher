@@ -412,7 +412,12 @@ std::expected<EmittedValue, std::string> EmitResource(const EmitValue& value, co
     const uint32_t id = program.Insert(ctx.before, SpvOpLoad, type, {pointer}, ctx.owner);
     return EmittedValue{.components = program.ComponentsOf(id), .scalar = program.ShapeOf(type)->scalar};
   };
-  if ((*resource)->binding_class == BindingClass::Input && value.field.empty()) return load((*resource)->type, (*resource)->variable);
+  if ((*resource)->binding_class == BindingClass::Input && value.field.empty()) {
+    if ((*resource)->path.empty()) return load((*resource)->type, (*resource)->variable);
+    std::vector<uint32_t> operands = {(*resource)->variable};
+    for (const uint32_t index : (*resource)->path) operands.push_back(program.AddConstant(program.AddType(SpvOpTypeInt, {32, 0}), index));
+    return load((*resource)->type, program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {(*resource)->storage, (*resource)->type}), std::move(operands), ctx.owner));
+  }
   if ((*resource)->binding_class != BindingClass::CBuffer) return std::unexpected(std::format("'{}' has no value of its own", value.resource));
   const std::vector<dxp::CBufferField>& fields = (*resource)->layout.fields;
   const auto field = std::ranges::find(fields, value.field, &dxp::CBufferField::name);
@@ -438,6 +443,8 @@ std::expected<EmittedValue, std::string> EmitImageRead(const EmitValue& value, c
   };
   const auto texture = load(0, BindingClass::Texture);
   if (!texture) return std::unexpected(texture.error());
+  const dxp::sm6::ResourceKind kind = *(*texture)->kind;
+  if (kind == dxp::sm6::ResourceKind::Texture2DMS || kind == dxp::sm6::ResourceKind::Texture2DMSArray || kind == dxp::sm6::ResourceKind::TypedBuffer) return fail(std::format("'{}' has no levels of detail", value.operands[0].resource));
   const bool explicit_lod = value.operands.size() == (read.samples ? 4U : 3U);
   if (read.samples && !explicit_lod && !program.IsPixelShader()) return fail("only a pixel shader has an implicit level of detail");
   if (read.samples && program.ScalarType((*texture)->scalar) != ComponentType::F32) return fail("a texture of integers can't be sampled");

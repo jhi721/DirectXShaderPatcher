@@ -164,6 +164,7 @@ struct ResourceTypeInfo {
   std::optional<uint32_t> vector_width;        ///< Element component count (SM6 textures/UAVs).
   std::optional<uint32_t> structure_stride;    ///< Structured buffers.
   std::optional<CBufferLayout> cbuffer;        ///< Constant buffers declared with fields.
+  std::optional<std::string> format;           ///< SPIR-V typed UAVs: the specification's name, like Rgba16f. The bound view has to have it.
 };
 
 /// @brief Resource binding produced by patching.

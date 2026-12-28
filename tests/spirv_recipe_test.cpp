@@ -790,11 +790,10 @@ OpStore %out %all
   }
   adds("", "it adds nothing");
   adds("    textures: [{binding: 1}]\n", "needs a handle");
-  adds("    textures: [{handle: t}]\n", "'t' needs a binding");
   adds("    textures: [{handle: t, binding: 1}]\n    samplers: [{handle: t, binding: 2}]\n", "the handle 't' is taken");
   adds("    textures: [{handle: t, binding: 1, element_type: F16}]\n", "element_type must be F32, U32 or I32");
   adds("    cbuffers: [{handle: c, binding: 1, size: 16}]\n", "needs fields");
-  adds("    inputs: [{handle: i, built_in: Layer}]\n", "'Layer' can't be added");
+  adds("    inputs: [{handle: i, built_in: PointCoord}]\n", "'PointCoord' can't be added");
   const auto emits = [&](const std::string& emit, std::string_view message) {
     CheckError(Additions(kSettings + kLut + "    inputs: [{handle: position, built_in: FragCoord}]\n", kSum + "      emit: [{" + emit + ", replace_captured: sum}]\n"), module, message);
   };

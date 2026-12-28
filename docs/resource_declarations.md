@@ -17,8 +17,8 @@ resources and never interprets `meta`.
 | `RecipeReport::added_capabilities`, `added_extensions` | after `Execute` | SPIR-V only: what the patched module declares and the input doesn't, see [SPIR-V recipes](spirv_recipe_schema.md#c) |
 
 Type info (`dxp::ResourceTypeInfo`) carries `dimension`, `element_type` and
-`vector_width` (SM6 textures and UAVs), `structure_stride` (structured buffers)
-and `cbuffer` (the field layout). Anything a shader model doesn't express is left
+`vector_width` (SM6 and SPIR-V textures and UAVs), `structure_stride` (structured
+buffers), `format` (SPIR-V UAVs, like `Rgba16f`) and `cbuffer` (the field layout). Anything a shader model doesn't express is left
 unset; for example, SM5 textures have no element type.
 
 `dxp sm5|sm6|spirv inspect <recipe>` prints the same information.

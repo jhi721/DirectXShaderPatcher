@@ -285,6 +285,14 @@ if(NOT DXP_ARCH STREQUAL "x86")
     add_test(NAME dxp_patch_spirv_recipe COMMAND dxp spirv patch "${SPIRV_CLI_RECIPE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv/dxc_1.spv" "${CMAKE_CURRENT_BINARY_DIR}/test-output/dxc_1.unclamp.cli.patched.spv")
     set_tests_properties(dxp_patch_spirv_recipe PROPERTIES PASS_REGULAR_EXPRESSION "Patched SPIR-V shader")
+    set(SPIRV_CLI_DECLARATIONS "${CMAKE_CURRENT_SOURCE_DIR}/recipes/spirv_declarations.recipe.yml")
+    add_test(NAME dxp_inspect_spirv_declarations COMMAND dxp spirv inspect "${SPIRV_CLI_DECLARATIONS}")
+    set_tests_properties(dxp_inspect_spirv_declarations PROPERTIES PASS_REGULAR_EXPRESSION "'lights' [^\n]*stride 48, t<auto> space7.*'history' [^\n]*format Rgba16f, u<auto> space7")
+    # empty_vertex.spv is SPIR-V 1.0, where a vertex shader needs the extension to write a layer.
+    add_test(NAME dxp_patch_spirv_declarations COMMAND dxp spirv patch "${SPIRV_CLI_DECLARATIONS}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv/empty_vertex.spv" "${CMAKE_CURRENT_BINARY_DIR}/test-output/empty_vertex.declarations.cli.patched.spv")
+    set_tests_properties(dxp_patch_spirv_declarations PROPERTIES PASS_REGULAR_EXPRESSION
+        "added capability: SampledCubeArray.*added capability: ShaderViewportIndexLayerEXT.*added extension: SPV_EXT_shader_viewport_index_layer")
 endif()
 
 # Benchmarks (conditional)

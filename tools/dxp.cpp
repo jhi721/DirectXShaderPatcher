@@ -185,6 +185,7 @@ int RunInspectCommand(const char* backend, const char* recipe_path) {
       type += std::format(" {}x{}", ComponentTypeName(*declaration.type.element_type), declaration.type.vector_width.value_or(1));
     }
     if (declaration.type.structure_stride) type += std::format(" stride {}", *declaration.type.structure_stride);
+    if (declaration.type.format) type += std::format(" format {}", *declaration.type.format);
     std::cout << "  " << class_name << " '" << declaration.handle << "'" << type << ", " << binding << " (step '" << declaration.step
               << "'" << (declaration.conditional ? ", conditional" : "") << ")\n";
     if (declaration.meta) std::cout << "    meta: " << FormatMeta(*declaration.meta) << "\n";

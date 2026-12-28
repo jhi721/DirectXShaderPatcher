@@ -1,0 +1,17 @@
+version: 1
+steps:
+  - kind: add_resource
+    name: layers
+    textures:
+      - { handle: lights, set: 7, kind: StructuredBuffer, stride: 48 }
+      - { handle: probes, set: 7, binding: 40, kind: TextureCubeArray }
+    uavs:
+      - { handle: history, set: 7, kind: Texture2DArray, format: Rgba16f }
+    outputs:
+      - { handle: layer, built_in: Layer }
+  # A recipe that only declares something leaves the module as it is.
+  - kind: apply_rule
+    name: touch
+    rule:
+      match: { op: Label }
+      emit: [{ op: Nop }]
