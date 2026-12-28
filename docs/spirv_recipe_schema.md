@@ -71,9 +71,12 @@ GLSL.std.450 (`GLSL.Exp2`). Some names stand for what compilers use for the same
 |---|---|---|---|
 | `saturate` | value | `FClamp`/`NClamp` to 0 and 1, and both orders of min and max | `GLSL.NClamp`: as in D3D, NaN becomes 0 |
 | `mad` | a, b, c | `Fma`, and `FAdd` of an `FMul` | `FMul` and `FAdd` |
+| `ftoi`, `ftou` | a float | `ConvertFToS`, `ConvertFToU` | the same, clamped to the range as in D3D. NaN becomes 0 |
+| `udiv`, `umod` | a, b, unsigned | `UDiv`, `UMod` | the same, and ~0 for b = 0 as in D3D |
 | `constant` | none | any constant, as an operand only | - |
 
-`FMul` also matches `VectorTimesScalar`.
+`FMul` also matches `VectorTimesScalar`. The other instructions of D3D and their names in
+SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
 
 ### Patterns
 
@@ -197,13 +200,23 @@ Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` 
 
 - `capture` is a captured value or the `name` of an earlier entry.
 - Operands need the same type; constants get it from the others. `type` is only for
-  conversions (`ConvertFToU`, `Bitcast`, ...), which need it, and for constants
-  that aren't an operand.
+  conversions (`ConvertFToU`, `UConvert`, `Bitcast`, ...), which need it, and for constants
+  that aren't an operand. A type that isn't 32 bit has to be in the module already.
 - Numbers and vectors can be mixed: a number is used for every component.
 - `components: zyx` takes these components of the value, also of an `op` or a `function`.
 - `resource` with `field` reads a field of an added cbuffer, without one it is an
   added input. `function` calls a declared one, with `operands` for its parameters.
-- Most instructions that calculate a number from numbers can be emitted, and these:
+- The instructions of [this table](spirv_arithmetic.md) can be emitted. One with two results gives
+  both as a value: `components: x` is the first, `y` the second. For example the high half of a
+  product:
+
+```yaml
+emit:
+  - { name: product, op: UMulExtended, operands: [{ capture: a }, { constant: 3435973837 }] }
+  - { op: ShiftRightLogical, operands: [{ capture: product, components: y }, { constant: 2 }], replace_captured: quotient }
+```
+
+  Derivatives (`DPdxFine`, ...) are for pixel shaders only. These can be emitted too:
 
 | op | operands |
 |---|---|

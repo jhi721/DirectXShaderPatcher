@@ -9,6 +9,7 @@ namespace {
 constexpr auto kPure = InstructionInfo::kPure;
 constexpr auto kEach = InstructionInfo::kEach;
 constexpr auto kSwaps = InstructionInfo::kSwaps;
+constexpr auto kPair = InstructionInfo::kPair;
 
 // spirv_program_test compares this with SPIRV-Headers' grammar.
 // clang-format off
@@ -134,10 +135,10 @@ constexpr InstructionInfo kInfos[] = {
   {146, "MatrixTimesMatrix", "trii", kPure},
   {147, "OuterProduct", "trii", kPure},
   {148, "Dot", "trii", kPure | kSwaps},
-  {149, "IAddCarry", "trii", kPure},
-  {150, "ISubBorrow", "trii", kPure},
-  {151, "UMulExtended", "trii", kPure},
-  {152, "SMulExtended", "trii", kPure},
+  {149, "IAddCarry", "trii", kPair | kSwaps},
+  {150, "ISubBorrow", "trii", kPair},
+  {151, "UMulExtended", "trii", kPair | kSwaps},
+  {152, "SMulExtended", "trii", kPair | kSwaps},
   {154, "Any", "tri", kPure},
   {155, "All", "tri", kPure},
   {156, "IsNan", "tri", kEach},
@@ -306,12 +307,12 @@ constexpr InstructionInfo kInfos[] = {
   {4447, "ConvertUToAccelerationStructureKHR", "tri", 0},
   {4448, "IgnoreIntersectionKHR", "", 0},
   {4449, "TerminateRayKHR", "", 0},
-  {4450, "SDot", "triil?", 0},
-  {4451, "UDot", "triil?", 0},
-  {4452, "SUDot", "triil?", 0},
-  {4453, "SDotAccSat", "triiil?", 0},
-  {4454, "UDotAccSat", "triiil?", 0},
-  {4455, "SUDotAccSat", "triiil?", 0},
+  {4450, "SDot", "triil?", kPure | kSwaps},
+  {4451, "UDot", "triil?", kPure | kSwaps},
+  {4452, "SUDot", "triil?", kPure},
+  {4453, "SDotAccSat", "triiil?", kPure | kSwaps},
+  {4454, "UDotAccSat", "triiil?", kPure | kSwaps},
+  {4455, "SUDotAccSat", "triiil?", kPure},
   {4461, "ConstantCompositeReplicateEXT", "tri", 0},
   {4462, "SpecConstantCompositeReplicateEXT", "tri", 0},
   {4463, "CompositeConstructReplicateEXT", "tri", 0},
@@ -365,7 +366,7 @@ constexpr InstructionInfo kInfos[] = {
   {kGlsl | 33, "GLSL.Determinant", "tri", kPure},
   {kGlsl | 34, "GLSL.MatrixInverse", "tri", kPure},
   {kGlsl | 35, "GLSL.Modf", "trii", 0},
-  {kGlsl | 36, "GLSL.ModfStruct", "tri", kPure},
+  {kGlsl | 36, "GLSL.ModfStruct", "tri", kPair},
   {kGlsl | 37, "GLSL.FMin", "trii", kEach | kSwaps},
   {kGlsl | 38, "GLSL.UMin", "trii", kEach | kSwaps},
   {kGlsl | 39, "GLSL.SMin", "trii", kEach | kSwaps},
@@ -380,7 +381,7 @@ constexpr InstructionInfo kInfos[] = {
   {kGlsl | 49, "GLSL.SmoothStep", "triii", kEach},
   {kGlsl | 50, "GLSL.Fma", "triii", kEach | kSwaps},
   {kGlsl | 51, "GLSL.Frexp", "trii", 0},
-  {kGlsl | 52, "GLSL.FrexpStruct", "tri", kPure},
+  {kGlsl | 52, "GLSL.FrexpStruct", "tri", kPair},
   {kGlsl | 53, "GLSL.Ldexp", "trii", kEach},
   {kGlsl | 54, "GLSL.PackSnorm4x8", "tri", kPure},
   {kGlsl | 55, "GLSL.PackUnorm4x8", "tri", kPure},

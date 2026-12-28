@@ -18,14 +18,21 @@
 namespace dxp::spirv::step::common {
 namespace {
 
+constexpr uint32_t kVector = 5;  // See Signature::takes.
+
 /// @brief What an instruction takes and makes, so that a rule can't make one the module can't have.
 struct Signature {
   std::string_view op;
-  /// @brief A letter per operand: `f` float, `i` integer, `u` unsigned integer, `b` bool, `*` any number. All but the
-  /// first operand of Select have the same type.
+  /// @brief A letter per operand: `f` float, `i` integer, `u` unsigned integer, `b` bool, `*` any number, `a` these or
+  /// bool. They have the same type, and so has `s`, which is a scalar. Others have a type of their own: `c` a condition,
+  /// `e` an integer, `n` an integer that is a scalar.
   std::string_view operands;
-  /// @brief `=` the operands' type, or a letter as above: then it has another one, of `type` unless it's bool.
+  /// @brief `=` the operands' type, or a letter as above: then it has another one, of `type` unless it's bool. `U`, `F`
+  /// and `D` are always 32 bit unsigned, 32 bit float and 64 bit float. `2`: a structure of two results.
   char result = '=';
+  uint32_t takes = 0;  ///< The components of the operands that aren't scalars, 0 for any number, kVector for 2 to 4.
+  uint32_t gives = 0;  ///< The components of the result, 0 for as many as the operands have.
+  uint32_t bits = 0;   ///< The size of the operands' type, 0 for any.
 };
 
 constexpr Signature kSignatures[] = {
@@ -36,7 +43,7 @@ constexpr Signature kSignatures[] = {
     {"FDiv", "ff"},
     {"FRem", "ff"},
     {"FMod", "ff"},
-    {"Dot", "ff"},
+    {"Dot", "ff", '=', kVector, 1},
     {"SNegate", "i"},
     {"IAdd", "ii"},
     {"ISub", "ii"},
@@ -53,12 +60,25 @@ constexpr Signature kSignatures[] = {
     {"BitwiseXor", "ii"},
     {"BitwiseAnd", "ii"},
     {"Not", "i"},
+    {"BitFieldInsert", "iinn", '=', 0, 0, 32},
+    {"BitFieldSExtract", "inn", '=', 0, 0, 32},
+    {"BitFieldUExtract", "inn", '=', 0, 0, 32},
+    {"BitReverse", "i", '=', 0, 0, 32},
+    {"BitCount", "i", '=', 0, 0, 32},
+    {"IAddCarry", "uu", '2'},
+    {"ISubBorrow", "uu", '2'},
+    {"UMulExtended", "uu", '2'},
+    {"SMulExtended", "ii", '2'},
+    {"SDot", "ii", '=', 1, 1, 32},
+    {"UDot", "uu", '=', 1, 1, 32},
+    {"Any", "b", '=', kVector, 1},
+    {"All", "b", '=', kVector, 1},
     {"LogicalEqual", "bb"},
     {"LogicalNotEqual", "bb"},
     {"LogicalOr", "bb"},
     {"LogicalAnd", "bb"},
     {"LogicalNot", "b"},
-    {"Select", "b**"},
+    {"Select", "caa"},
     {"IsNan", "f", 'b'},
     {"IsInf", "f", 'b'},
     {"IEqual", "ii", 'b'},
@@ -87,7 +107,22 @@ constexpr Signature kSignatures[] = {
     {"ConvertFToS", "f", 'i'},
     {"ConvertSToF", "i", 'f'},
     {"ConvertUToF", "i", 'f'},
+    {"UConvert", "i", 'u'},
+    {"SConvert", "i", 'i'},
+    {"FConvert", "f", 'f'},
+    {"QuantizeToF16", "f", '=', 0, 0, 32},
     {"Bitcast", "*", '*'},
+    {"VectorExtractDynamic", "an", '=', kVector, 1},
+    {"VectorInsertDynamic", "asn", '=', kVector},
+    {"DPdx", "f", '=', 0, 0, 32},
+    {"DPdy", "f", '=', 0, 0, 32},
+    {"Fwidth", "f", '=', 0, 0, 32},
+    {"DPdxFine", "f", '=', 0, 0, 32},
+    {"DPdyFine", "f", '=', 0, 0, 32},
+    {"FwidthFine", "f", '=', 0, 0, 32},
+    {"DPdxCoarse", "f", '=', 0, 0, 32},
+    {"DPdyCoarse", "f", '=', 0, 0, 32},
+    {"FwidthCoarse", "f", '=', 0, 0, 32},
     {"GLSL.Round", "f"},
     {"GLSL.RoundEven", "f"},
     {"GLSL.Trunc", "f"},
@@ -109,6 +144,9 @@ constexpr Signature kSignatures[] = {
     {"GLSL.Sinh", "f"},
     {"GLSL.Cosh", "f"},
     {"GLSL.Tanh", "f"},
+    {"GLSL.Asinh", "f"},
+    {"GLSL.Acosh", "f"},
+    {"GLSL.Atanh", "f"},
     {"GLSL.Atan2", "ff"},
     {"GLSL.Pow", "ff"},
     {"GLSL.Exp", "f"},
@@ -117,6 +155,7 @@ constexpr Signature kSignatures[] = {
     {"GLSL.Log2", "f"},
     {"GLSL.Sqrt", "f"},
     {"GLSL.InverseSqrt", "f"},
+    {"GLSL.ModfStruct", "f", '2'},
     {"GLSL.FMin", "ff"},
     {"GLSL.UMin", "ii"},
     {"GLSL.SMin", "ii"},
@@ -130,6 +169,30 @@ constexpr Signature kSignatures[] = {
     {"GLSL.Step", "ff"},
     {"GLSL.SmoothStep", "fff"},
     {"GLSL.Fma", "fff"},
+    {"GLSL.FrexpStruct", "f", '2'},
+    {"GLSL.Ldexp", "fe"},
+    {"GLSL.PackSnorm4x8", "f", 'U', 4, 1, 32},
+    {"GLSL.PackUnorm4x8", "f", 'U', 4, 1, 32},
+    {"GLSL.PackSnorm2x16", "f", 'U', 2, 1, 32},
+    {"GLSL.PackUnorm2x16", "f", 'U', 2, 1, 32},
+    {"GLSL.PackHalf2x16", "f", 'U', 2, 1, 32},
+    {"GLSL.PackDouble2x32", "i", 'D', 2, 1, 32},
+    {"GLSL.UnpackSnorm2x16", "i", 'F', 1, 2, 32},
+    {"GLSL.UnpackUnorm2x16", "i", 'F', 1, 2, 32},
+    {"GLSL.UnpackHalf2x16", "i", 'F', 1, 2, 32},
+    {"GLSL.UnpackSnorm4x8", "i", 'F', 1, 4, 32},
+    {"GLSL.UnpackUnorm4x8", "i", 'F', 1, 4, 32},
+    {"GLSL.UnpackDouble2x32", "f", 'U', 1, 2, 64},
+    {"GLSL.Length", "f", '=', 0, 1},
+    {"GLSL.Distance", "ff", '=', 0, 1},
+    {"GLSL.Cross", "ff", '=', 3},
+    {"GLSL.Normalize", "f"},
+    {"GLSL.FaceForward", "fff"},
+    {"GLSL.Reflect", "ff"},
+    {"GLSL.Refract", "ffs"},
+    {"GLSL.FindILsb", "i", '=', 0, 0, 32},
+    {"GLSL.FindSMsb", "i", '=', 0, 0, 32},
+    {"GLSL.FindUMsb", "i", '=', 0, 0, 32},
     {"GLSL.NMin", "ff"},
     {"GLSL.NMax", "ff"},
     {"GLSL.NClamp", "fff"},
@@ -185,23 +248,32 @@ bool IsOfKind(ComponentType type, char kind) {
     case ComponentType::F16:
     case ComponentType::F32:
     case ComponentType::F64:
-      return kind == 'f' || kind == '*';
+      return kind == 'f' || kind == '*' || kind == 'a' || kind == 's';
     case ComponentType::U8:
     case ComponentType::U16:
     case ComponentType::U32:
     case ComponentType::U64:
-      return kind == 'u' || kind == 'i' || kind == '*';
+      return kind != 'f' && kind != 'b' && kind != 'c';
     case ComponentType::I8:
     case ComponentType::I16:
     case ComponentType::I32:
     case ComponentType::I64:
-      return kind == 'i' || kind == '*';
+      return kind != 'u' && kind != 'f' && kind != 'b' && kind != 'c';
     case ComponentType::I1:
-      return kind == 'b';
+      return kind == 'b' || kind == 'c' || kind == 'a' || kind == 's';
     default:
       return false;
   }
 }
+
+/// @brief An operand that doesn't have the type of the others.
+bool HasOwnType(char kind) { return kind == 'c' || kind == 'e' || kind == 'n'; }
+
+/// @brief An operand with one component, whatever the others have.
+bool IsScalar(char kind) { return kind == 'n' || kind == 's'; }
+
+/// @brief A result that isn't of the operands' type, and that the instruction doesn't know.
+bool NeedsType(char result) { return result == 'f' || result == 'i' || result == 'u' || result == '*'; }
 
 uint32_t BitsOf(ComponentType type) {
   switch (type) {
@@ -252,8 +324,11 @@ EmittedValue MakeConstant(ShaderProgram& program, const std::vector<double>& num
   return value;
 }
 
-EmitValue MakeOp(std::string op, std::vector<EmitValue> operands) {
+bool IsDerivative(uint32_t opcode) { return opcode >= SpvOpDPdx && opcode <= SpvOpFwidthCoarse; }
+
+EmitValue MakeOp(std::string op, std::vector<EmitValue> operands, std::optional<ComponentType> type = std::nullopt) {
   EmitValue value;
+  value.type = type;
   value.op = std::move(op);
   value.operands = std::move(operands);
   return value;
@@ -263,6 +338,50 @@ EmitValue MakeNumber(double number) {
   EmitValue value;
   value.constant = number;
   return value;
+}
+
+EmitValue MakeCapture(std::string name) {
+  EmitValue value;
+  value.capture = std::move(name);
+  return value;
+}
+
+/// @brief An instruction of D3D with a result for every number, where SPIR-V's is undefined for some.
+struct Group {
+  std::string_view name;
+  ComponentType type = ComponentType::Invalid;  ///< Of the operands.
+  size_t operands = 0;
+  EmitValue (*make)() = nullptr;  ///< Of the operands, as the captures `a` and `b`.
+};
+
+/// @brief Both results of D3D's udiv are ~0 for a divisor of 0.
+template <SpvOp Opcode>
+EmitValue MakeDivision() {
+  const EmitValue is_zero = MakeOp("IEqual", {MakeCapture("b"), MakeNumber(0.0)});
+  const EmitValue divisor = MakeOp("Select", {is_zero, MakeNumber(1.0), MakeCapture("b")});
+  return MakeOp("Select", {is_zero, MakeNumber(4294967295.0), MakeOp(Opcode == SpvOpUDiv ? "UDiv" : "UMod", {MakeCapture("a"), divisor})});
+}
+
+constexpr Group kGroups[] = {
+    // Clamped to the last floats in range, as the integers' own limits aren't floats. NaN becomes 0.
+    {"ftoi", ComponentType::F32, 1, [] {
+       const EmitValue inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(-2147483648.0), MakeNumber(2147483520.0)});
+       const EmitValue above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(2147483648.0)});
+       const EmitValue number = MakeOp("Select", {above, MakeNumber(2147483647.0), MakeOp("ConvertFToS", {inside}, ComponentType::I32)});
+       return MakeOp("Select", {MakeOp("IsNan", {MakeCapture("a")}), MakeNumber(0.0), number});
+     }},
+    {"ftou", ComponentType::F32, 1, [] {
+       const EmitValue inside = MakeOp("GLSL.NClamp", {MakeCapture("a"), MakeNumber(0.0), MakeNumber(4294967040.0)});
+       const EmitValue above = MakeOp("FOrdGreaterThanEqual", {MakeCapture("a"), MakeNumber(4294967296.0)});
+       return MakeOp("Select", {above, MakeNumber(4294967295.0), MakeOp("ConvertFToU", {inside}, ComponentType::U32)});
+     }},
+    {"udiv", ComponentType::U32, 2, MakeDivision<SpvOpUDiv>},
+    {"umod", ComponentType::U32, 2, MakeDivision<SpvOpUMod>},
+};
+
+const Group* FindGroup(std::string_view name) {
+  const auto* found = std::ranges::find(kGroups, name, &Group::name);
+  return found != std::end(kGroups) ? found : nullptr;
 }
 
 /// @brief A constant that gets the type of what it is used with.
@@ -419,11 +538,43 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitValue& value, co
   return IsEmpty(function.result) ? EmittedValue{} : emit(function.result);
 }
 
+std::expected<EmittedValue, std::string> EmitGroup(const EmitValue& value, const Group& group, const EmitContext& ctx) {
+  constexpr std::array kNames = {"a", "b"};
+  std::map<std::string, EmittedValue> values;
+  for (size_t i = 0; i < value.operands.size(); ++i) {
+    EmitValue operand = value.operands[i];
+    if (IsUntyped(operand)) operand.type = group.type;
+    auto emitted = Emit(operand, ctx);
+    if (!emitted) return emitted;
+    if (ctx.program.ScalarType(emitted->scalar) != group.type) return std::unexpected(std::format("can't emit '{}': operand {} has the wrong type", value.op, i));
+    values.emplace(kNames[i], std::move(*emitted));
+  }
+  EmitContext body = ctx;
+  body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
+  return Emit(group.make(), body);
+}
+
+/// @brief The two members of what the instruction makes from numbers, as a value of two components.
+std::expected<EmittedValue, std::string> EmitPair(uint32_t opcode, std::vector<uint32_t> operands, uint32_t scalar, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  const bool is_frexp = opcode == (kGlsl | GLSLstd450FrexpStruct);
+  const uint32_t second = is_frexp ? program.AddType(SpvOpTypeInt, {32, 1}) : scalar;
+  const uint32_t id = program.Insert(ctx.before, opcode, program.AddType(SpvOpTypeStruct, {scalar, second}), std::move(operands), ctx.owner);
+  EmittedValue pair{.components = {{id, {0}}, {id, {1}}}, .scalar = scalar};
+  // Components have the same type, so the exponent is a float, as HLSL's.
+  if (is_frexp) {
+    const uint32_t exponent = program.Compose(ctx.before, std::span(pair.components).last(1), second, ctx.owner);
+    pair.components[1] = {program.Insert(ctx.before, SpvOpConvertSToF, scalar, {exponent}, ctx.owner)};
+  }
+  return pair;
+}
+
 std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const EmitContext& ctx) {
   // As D3D's: NaN becomes 0.
   if (value.op == "saturate") return EmitOp(MakeOp("GLSL.NClamp", {value.operands[0], MakeNumber(0.0), MakeNumber(1.0)}), ctx);
   if (value.op == "mad") return EmitOp(MakeOp("FAdd", {MakeOp("FMul", {value.operands[0], value.operands[1]}), value.operands[2]}), ctx);
 
+  if (const Group* group = FindGroup(value.op)) return EmitGroup(value, *group, ctx);
   if (value.op == kConstruct) return EmitConstruct(value, ctx);
   if (const ImageRead* read = FindImageRead(value.op)) return EmitImageRead(value, *read, ctx);
   if (const Effect* effect = FindEffect(value.op)) return effect->make(value, ctx);
@@ -434,47 +585,64 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.op, reason)); };
 
   // The type comes from the operands that have one, constants get it.
-  const size_t typed = opcode == SpvOpSelect ? 1 : 0;
   std::vector<std::optional<EmittedValue>> operands(value.operands.size());
   uint32_t scalar = 0;
   for (size_t i = 0; i < operands.size(); ++i) {
     if (IsUntyped(value.operands[i])) continue;
     auto operand = Emit(value.operands[i], ctx);
     if (!operand) return operand;
-    if (i >= typed) {
+    const char kind = signature.operands[i];
+    if (!HasOwnType(kind)) {
       if (scalar == 0) scalar = operand->scalar;
       if (operand->scalar != scalar) return fail("its operands have different types");
     }
-    if (!IsOfKind(program.ScalarType(operand->scalar), signature.operands[i]) && (opcode != SpvOpSelect || i == 0)) {
-      return fail(std::format("operand {} has the wrong type", i));
-    }
+    if (!IsOfKind(program.ScalarType(operand->scalar), kind)) return fail(std::format("operand {} has the wrong type", i));
     operands[i] = std::move(*operand);
   }
   if (scalar == 0) return fail("all of its operands are constants, give one a type");
+  const ComponentType type = program.ScalarType(scalar);
   for (size_t i = 0; i < operands.size(); ++i) {
     if (operands[i]) continue;
-    if (i < typed) return fail("its condition is a constant");
-    auto operand = EmitAs(value.operands[i], scalar, ctx);
+    const char kind = signature.operands[i];
+    if (kind == 'c') return fail("its condition is a constant");
+    if (!HasOwnType(kind) && !IsOfKind(type, kind)) return fail(std::format("operand {} has the wrong type", i));
+    auto operand = EmitAs(value.operands[i], HasOwnType(kind) ? program.AddType(SpvOpTypeInt, {32, 1}) : scalar, ctx);
     if (!operand) return fail(operand.error());
     operands[i] = std::move(*operand);
   }
-  const ComponentType type = program.ScalarType(scalar);
   if (type == ComponentType::F64 && HasNoDoubles(opcode)) return fail("it doesn't work with 64 bit numbers");
+  if (signature.bits != 0 && BitsOf(type) != signature.bits) return fail(std::format("it only works with {} bit numbers", signature.bits));
 
   uint32_t width = 1;
-  for (const auto& operand : operands) width = std::max(width, static_cast<uint32_t>(operand->components.size()));
+  for (size_t i = 0; i < operands.size(); ++i) {
+    const auto count = static_cast<uint32_t>(operands[i]->components.size());
+    if (!IsScalar(signature.operands[i]))
+      width = std::max(width, count);
+    else if (count != 1)
+      return fail(std::format("operand {} has {} components, not one", i, count));
+  }
   if (width > 4) return fail("a value has more than 4 components");
   for (const auto& operand : operands) {
     const size_t count = operand->components.size();
     if (count != width && count != 1) return fail(std::format("its operands have {} and {} components", count, width));
   }
-  if (opcode == SpvOpDot && width == 1) return fail("its operands have one component, not a vector's");
+  if (signature.takes == kVector && width == 1) return fail("its operands have one component, not a vector's");
+  if (signature.takes != 0 && signature.takes != kVector && signature.takes != width) return fail(std::format("its operands have {} components, not {}", width, signature.takes));
+  if (signature.result == '2' && width != 1) return fail("it has two results, so its operands have one component");
+  if (IsDerivative(opcode) && !program.IsPixelShader()) return fail("only a pixel shader has derivatives");
 
   uint32_t result = scalar;
-  if (signature.result != '=') {
-    const ComponentType wanted = signature.result == 'b' ? ComponentType::I1 : *value.type;
-    if (!IsOfKind(wanted, signature.result)) return fail("its type doesn't fit");
+  if (signature.result != '=' && signature.result != '2') {
+    ComponentType wanted = ComponentType::I1;
+    if (signature.result == 'U') wanted = ComponentType::U32;
+    if (signature.result == 'F') wanted = ComponentType::F32;
+    if (signature.result == 'D') wanted = ComponentType::F64;
+    if (NeedsType(signature.result)) {
+      wanted = *value.type;
+      if (!IsOfKind(wanted, signature.result)) return fail("its type doesn't fit");
+    }
     if (opcode == SpvOpBitcast && BitsOf(wanted) != BitsOf(type)) return fail("its type has another size");
+    if ((opcode == SpvOpUConvert || opcode == SpvOpSConvert || opcode == SpvOpFConvert) && BitsOf(wanted) == BitsOf(type)) return fail("its type has the same size");
     const auto added = FindOrAddType(program, wanted);
     if (!added) return fail(added.error());
     result = *added;
@@ -482,9 +650,16 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitValue& value, const Em
   }
 
   std::vector<uint32_t> ids;
-  for (const auto& operand : operands) ids.push_back(ComposeValue(*operand, width, ctx));
-  if (opcode == SpvOpDot) width = 1;
-  const uint32_t id = program.Insert(ctx.before, opcode, program.AddVectorType(result, width), std::move(ids), ctx.owner);
+  for (size_t i = 0; i < operands.size(); ++i) ids.push_back(ComposeValue(*operands[i], IsScalar(signature.operands[i]) ? 1 : width, ctx));
+  if (signature.result == '2') return EmitPair(opcode, std::move(ids), scalar, ctx);
+  if (opcode >= SpvOpDPdxFine && opcode <= SpvOpFwidthCoarse) program.AddCapability(SpvCapabilityDerivativeControl);
+  if (opcode == SpvOpSDot || opcode == SpvOpUDot) {
+    ids.push_back(SpvPackedVectorFormatPackedVectorFormat4x8Bit);
+    program.AddCapability(SpvCapabilityDotProduct);
+    program.AddCapability(SpvCapabilityDotProductInput4x8BitPacked);
+    if (program.MajorVersion() == 1 && program.MinorVersion() < 6) program.AddExtension("SPV_KHR_integer_dot_product");
+  }
+  const uint32_t id = program.Insert(ctx.before, opcode, program.AddVectorType(result, signature.gives != 0 ? signature.gives : width), std::move(ids), ctx.owner);
   return EmittedValue{.components = program.ComponentsOf(id), .scalar = result};
 }
 
@@ -555,6 +730,8 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
     wanted = 1;
   } else if (op == "mad") {
     wanted = 3;
+  } else if (const Group* group = FindGroup(op)) {
+    wanted = group->operands;
   } else if (op == kConstruct) {
     if (operands < 2 || operands > 4) return std::unexpected(std::format("'{}' has 2 to 4 operands, not {}", op, operands));
     wanted = operands;
@@ -565,7 +742,7 @@ std::expected<void, std::string> ValidateEmitOp(std::string_view op, size_t oper
     has_value = effect->has_value;
   } else if (const Signature* signature = FindSignature(op)) {
     wanted = signature->operands.size();
-    needs_type = signature->result != '=' && signature->result != 'b';
+    needs_type = NeedsType(signature->result);
   } else {
     return std::unexpected(std::format("'{}' can't be emitted", op));
   }
