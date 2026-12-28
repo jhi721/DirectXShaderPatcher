@@ -218,7 +218,7 @@ match:
 
 | D3D semantic | `built_in` |
 |---|---|
-| `SV_Position` | `Position`, as a pixel shader's input `FragCoord` |
+| `SV_Position` | `Position`, as a pixel shader's input `FragCoord`. Its `w` is 1 / w of the vertex shader's position, D3D's is w |
 | `SV_VertexID`, `SV_InstanceID` | `VertexIndex`, `InstanceIndex`. They include the first vertex and instance of the draw, D3D's don't: a compiler may subtract `BaseVertex` and `BaseInstance` |
 | `SV_IsFrontFace` | `FrontFacing` |
 | `SV_SampleIndex` | `SampleId` |
@@ -625,6 +625,27 @@ numbers and vectors. It can call functions that are declared before it.
 
 A function can have instructions with an effect in its `emit`, without a `name`. Then
 `return` is optional, and a function without it is called like such an instruction.
+
+## Not carried over
+
+What SM5 or SM6 recipes have and SPIR-V recipes don't, and what to use instead:
+
+| SM5, SM6 | instead |
+|---|---|
+| `rewrite_mode: replace_range` and its offsets, a `match` that lists several instructions, and the blobs of SM5 (`match_blob`, `emit_blob`, `scope`) | One pattern with the calculation behind it. Compilers put other instructions in between, so neighbors mean nothing. Replace the last value: what nothing uses anymore is removed |
+| `temps` (SM5) | The `name` of an `emit` |
+| `declare_template`, `template` (SM5) | [`declare_function`](#declare_function) |
+| `repeat` (SM5) | Write the entries out. YAML's anchors and aliases keep them short. SM6 has none either |
+| `export_as` | `capture`, see [exports](#exports) |
+| `upgrade_to_sm51`, `update_metadata` (SM5) | Nothing: a `set` always works, and DXP keeps the shader's interface up to date |
+| `has_counter` (SM5) | A buffer of your own and [`AtomicIAdd`](spirv_resources.md#counters) |
+| One recipe for all | One file for each of SM5, SM6 and SPIR-V. Bindings, names and instructions differ |
+
+Instructions without a counterpart, with the reasons: [calculations](spirv_arithmetic.md#without-a-recipe), and the
+rows with a `-` in the third column of [resource instructions](spirv_resources.md#textures).
+
+`spirv_parity_test` has the rest: the same change as an SM5, an SM6 and a SPIR-V recipe for each ability, and the
+numbers that all of them have to give.
 
 ## C++
 

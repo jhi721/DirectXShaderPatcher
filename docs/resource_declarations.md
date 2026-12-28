@@ -51,10 +51,12 @@ and a field never straddles a row.
 - Explicit offsets must be multiples of 4, ascending, and must not straddle a row.
 - The size defaults to the packed size rounded up to 16 bytes.
 - An explicit SM6 `size`, or SM5 `elements` (16-byte rows), must be large enough
-  for the fields. With fields, SM5 derives `elements` when it's omitted.
+  for the fields. With fields, SM5 derives `elements` when it's omitted. SPIR-V has
+  `size` as SM6, and always needs `fields`.
 
 Shader bytecode has no field concept: SM5 reads `cb#[row].component` and SM6
-reads `CBufferLoadLegacy(row)` followed by `extractvalue(component)`. Fields are
+reads `CBufferLoadLegacy(row)` followed by `extractvalue(component)`. In SPIR-V a
+field is a member of the uniform buffer, at the same offset. In SM5 and SM6 fields are
 a recipe-side layout, used to resolve field references and to report the layout
 to hosts.
 
@@ -134,12 +136,12 @@ uavs:
 ### Recipe-level `meta`
 
 A recipe may carry a `meta:` key at its top level, next to `version`, `env` and
-`steps`, in both SM5 and SM6 recipes. It follows the same rules as declaration
+`steps`, in SM5, SM6 and SPIR-V recipes. It follows the same rules as declaration
 `meta`: any YAML subtree, optional, parsed into a `dxp::MetaValue` (object keys
 keep their YAML order, numbers are doubles) and never interpreted by DXP.
 Read it with `Recipe::GetMeta()` (`const std::optional<dxp::MetaValue>&`, empty
 when the recipe has no `meta:`), after `ParseFromFile` or `ParseFromText`. The
-value is kept when a recipe is copied or moved, and `dxp sm5|sm6 inspect` prints it.
+value is kept when a recipe is copied or moved, and `dxp sm5|sm6|spirv inspect` prints it.
 
 The keys below are defined by a host application, not by DXP, and are only an
 example of what a host might use to present a recipe to its users:

@@ -58,7 +58,8 @@ Run `dxp --help` for the full usage reference.
 
 - [SM5 recipe schema](docs/sm5_recipe_schema.md)
 - [SM6 recipe schema](docs/sm6_recipe_schema.md)
-- [SPIR-V recipe schema](docs/spirv_recipe_schema.md)
+- [SPIR-V recipe schema](docs/spirv_recipe_schema.md), and what it emits for the [arithmetic](docs/spirv_arithmetic.md)
+  and the [resource instructions](docs/spirv_resources.md) of SM5 and DXIL
 - [Resource declarations, cbuffer fields and `meta`](docs/resource_declarations.md)
 - [SM5.1 output and register spaces](docs/sm51_upgrade.md)
 
