@@ -24,7 +24,7 @@ using dxp::ComponentType;
 namespace {
 
 /// @brief Changes any shader without an effect, as a recipe that only declares something leaves the module as it is.
-std::string Touch(const std::string& instruction) { return "  - kind: apply_rule\n    name: touch\n    rule:\n      match: {op: " + instruction + "}\n      emit: [{op: Nop}]\n"; }
+std::string Touch(const std::string& instruction) { return "  - kind: apply_rule\n    name: touch\n    rewrite_mode: after\n    rule:\n      match: {op: " + instruction + "}\n      emit: [{op: Nop}]\n"; }
 
 /// @brief Only the step that adds.
 std::string Adds(const std::string& added, const std::string& env = "luma_set: 7") {
