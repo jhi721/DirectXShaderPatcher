@@ -358,6 +358,9 @@
                                  }
                               },
                               "additionalProperties": false
+                           },
+                           "name": {
+                              "type": "string"
                            }
                         },
                         "additionalProperties": false

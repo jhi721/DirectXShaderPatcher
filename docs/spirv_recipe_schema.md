@@ -58,6 +58,7 @@ steps:
 |---|---|
 | `match_mode` | `first` (default), `last` or `match_all`, in the order of the module |
 | `rewrite_mode` | `none`, `replace` (default), `before` or `after`, see [places](#places) |
+| `rule.name` | optional. Later conditions can ask by it whether the rule matched, like by the step's name: `condition: {is: gamma}` |
 | `rule.match` | one instruction, with patterns for its operands. `feeds` and `entry_point` say which ones count |
 | `rule.emit` | optional list of values to make; at least one needs `replace_captured` or an effect |
 

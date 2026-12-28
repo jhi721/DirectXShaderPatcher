@@ -129,6 +129,7 @@ struct EmitPattern : EmitOperand {
 
 /// @brief A rule without `emit` only finds and captures.
 struct Rule {
+  std::string name;  ///< Optional. Tells later conditions whether the rule matched, as the step's does.
   InstructionPattern match;
   std::vector<EmitPattern> emit;
 };

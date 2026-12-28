@@ -500,6 +500,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
 
   dxp::ApplyRuleResults results{.match_count = static_cast<uint32_t>(matches->size())};
   ctx.state[step.name] = !matches->empty();
+  if (!step.rule.name.empty()) ctx.state[step.rule.name] = !matches->empty();
   PublishCaptures(*matches, ctx);
   if (matches->empty() || step.rule.emit.empty() || step.rewrite_mode == RewriteKind::None) return results;
   if (step.rule.match.opcode == "Return" && !step.rule.match.entry_point && !std::ranges::all_of(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root); })) {

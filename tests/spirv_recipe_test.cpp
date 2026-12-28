@@ -540,6 +540,17 @@ steps:
     Check(newer && newer->steps.size() == 3, "another version is a false condition");
   }
   {
+    // A condition can name the rule instead of its step.
+    const auto run = [&](const std::string& match) {
+      const std::string first = Replaced(Rule("      name: gamma\n      match: " + match + "\n"), "    rule:\n", "    required: false\n    rule:\n");
+      return Run(first + "  - {kind: apply_rule, name: then, condition: {is: gamma}, rule: {match: {opcode: FMul}}}\n  - {kind: apply_rule, name: else, condition: {is: gamma, not: true}, rule: {match: {opcode: FMul}}}\n", module);
+    };
+    const auto matched = run("{opcode: FMul}");
+    Check(matched && matched->steps.size() == 2 && matched->steps[1].name == "then", "the name of a rule that matches is true" + (matched ? "" : ": " + matched.error()));
+    const auto missed = run("{opcode: FDiv}");
+    Check(missed && missed->steps.size() == 2 && missed->steps[1].name == "else", "the name of a rule without a match is false" + (missed ? "" : ": " + missed.error()));
+  }
+  {
     // Every rule of a recipe has to work on what the ones before it made.
     const Bytes clamps = Assemble(kWhole);
     const RecipeReport report = Apply(kUnclamp + "  - kind: apply_rule\n    name: again\n    rule:\n      match: {opcode: FAdd, capture: sum, operands: [{capture: a}]}\n      emit: [{opcode: FMul, operands: [{capture: sum}, {constant: 2}], replace_captured: sum}]\n", clamps, "two rules");
