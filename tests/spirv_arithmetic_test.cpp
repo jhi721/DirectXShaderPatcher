@@ -311,6 +311,8 @@ void TestCases() {
     const std::string made = test.made.empty() ? test.op : test.made;
     const std::string entry = Op(test.op, Join(test.operands), test.type);
     const bool constructs = test.op == "CompositeConstruct";  // It isn't an instruction until something uses the vector.
+    const bool pair = test.op.ends_with("Extended") || test.op.ends_with("Struct") || test.op == "IAddCarry" || test.op == "ISubBorrow";
+    Check(FindInstructionInfo(made)->Is(pair ? InstructionInfo::kPair : InstructionInfo::kPure), test.op + " can go when nothing uses it");
     for (const spv_target_env version : kVersions) {
       const RecipeReport report = Apply(Uses(Named(entry), test.result), Wide(version), test.op);
       if (!report.modified || constructs) continue;
