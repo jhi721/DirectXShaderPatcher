@@ -51,10 +51,10 @@ void CollectCaptures(const EmitOperand& value, std::vector<std::string>& names) 
 /// @brief Whether it matters where a value is made: it has an effect, is read from memory that changes, or is
 /// calculated from the invocations that run it at the same time, which are others in a branch than after it. Also looks into the
 /// functions whose steps ran.
-bool DependsOnPlace(const EmitOperand& value, const ExecutionContext& ctx) {
-  const auto depends = [&](const EmitOperand& other) { return DependsOnPlace(other, ctx); };
+bool DependsOnPlace(const EmitOperand& value, const MatchResult& match, const ExecutionContext& ctx) {
+  const auto depends = [&](const EmitOperand& other) { return DependsOnPlace(other, match, ctx); };
   const InstructionInfo* info = FindInstructionInfo(value.opcode);
-  if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || EmitReadsWritable(value, ctx) || std::ranges::any_of(value.operands, depends)) return true;
+  if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || EmitReadsWritable(value, match.captures, ctx) || std::ranges::any_of(value.operands, depends)) return true;
   const auto function = ctx.functions.find(value.function_name);
   return function != ctx.functions.end() && (depends(function->second->return_value) || std::ranges::any_of(function->second->emits, depends));
 }
@@ -95,9 +95,10 @@ class Rewrite {
       : ctx_(ctx), program_(ctx.program), rule_(step.rule), rewrite_mode_(step.rewrite_mode), matches_(matches), match_(matches[0]), flow_(flow), exact_(exact), owner_(owner) {}
 
   /// @brief Whether the emit goes next to the matched instruction and nowhere else. The place of a value that only replaces
-  /// another one mostly doesn't matter, so that one goes where everything it needs is known.
-  static bool IsExact(const ApplyRuleStep& step, const ExecutionContext& ctx) {
-    return step.rewrite_mode != RewriteKind::Replace || std::ranges::any_of(step.rule.emit, [&](const EmitPattern& pattern) { return DependsOnPlace(pattern, ctx); });
+  /// another one mostly doesn't matter, so that one goes where everything it needs is known. That can differ
+  /// between matches: one captures a buffer that the shader writes, another one that it only reads.
+  static bool IsExact(const ApplyRuleStep& step, const MatchResult& match, const ExecutionContext& ctx) {
+    return step.rewrite_mode != RewriteKind::Replace || std::ranges::any_of(step.rule.emit, [&](const EmitPattern& pattern) { return DependsOnPlace(pattern, match, ctx); });
   }
 
   /// @brief `redirected` gets what an output has to get instead, for a rule with `feeds`.
@@ -599,13 +600,14 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
     return fail("a matched Return is of a function that the shader calls, so it isn't the end of the shader: match needs entry_point, true for the end of the shader, false for such functions");
   }
 
-  const bool exact = Rewrite::IsExact(step, ctx);
   std::map<Component, Component> redirected;
   uint32_t owner = 0;
   for (std::span<const MatchResult> rest = *matches; !rest.empty();) {
-    // The matches of an instruction in several calls follow each other.
-    const auto next = std::ranges::find_if(rest, [&](const MatchResult& match) { return !exact || match.root != rest[0].root; });
-    const size_t count = std::max<size_t>(next - rest.begin(), 1);
+    // The matches of an instruction in several calls follow each other. What goes next to it is there for all of them.
+    const auto next = std::ranges::find_if(rest, [&](const MatchResult& match) { return match.root != rest[0].root; });
+    size_t count = next - rest.begin();
+    const bool exact = std::ranges::any_of(rest.first(count), [&](const MatchResult& match) { return Rewrite::IsExact(step, match, ctx); });
+    if (!exact) count = 1;
     if (auto applied = Rewrite(ctx, step, rest.first(count), flow, exact, ++owner).Apply(redirected); !applied) return fail(applied.error());
     rest = rest.subspan(count);
   }

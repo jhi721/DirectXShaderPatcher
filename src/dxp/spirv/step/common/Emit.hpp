@@ -11,6 +11,7 @@
 #include "dxp/ExportTypes.hpp"
 #include "dxp/spirv/ExecutionContext.hpp"
 #include "dxp/spirv/ShaderProgram.hpp"
+#include "dxp/spirv/step/common/Match.hpp"
 #include "dxp/spirv/step/common/Rule.hpp"
 #include "dxp/ValidationContext.hpp"
 
@@ -50,7 +51,8 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
 /// orders or ends invocations. A rule with one doesn't have to replace anything.
 bool EmitHasEffect(const EmitOperand& value, const dxp::ValidationContext& context);
 /// @brief Whether a value itself is read from memory that a shader can write, so it depends on when that happens.
-bool EmitReadsWritable(const EmitOperand& value, const ExecutionContext& ctx);
+/// `captures`: those of the match, which are used before the ones of earlier steps.
+bool EmitReadsWritable(const EmitOperand& value, const Captures& captures, const ExecutionContext& ctx);
 /// @brief False for an instruction or a function without a result.
 bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& context);
 

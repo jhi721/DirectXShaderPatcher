@@ -217,6 +217,20 @@ void TestCases() {
   }
 }
 
+/// @brief A function says what its parameter does with the image, also when a constant without a type is passed.
+void TestPassed() {
+  const Bytes module = Assemble(Module(Color("OpStore %out %color\n")));
+  // The cases by name, and the constant of each that the call passes instead.
+  const std::pair<std::string, std::string> passed[] = {{"sample bias", "constant: -1.5"}, {"sample offset", "constant: [1, -2]"}, {"sample all", "constant: 0.5"}, {"sample level by its name", "constant: 2"}, {"sample grad", "constant: [0.5, 2]"}};
+  for (const auto& [name, constant] : passed) {
+    const std::vector<Case> cases = Cases();
+    Case test = *std::ranges::find(cases, name, &Case::name);
+    const std::string function = "  - kind: declare_function\n    name: read\n    params: [sum, number]\n    return: {" + Replaced(test.emit, constant, "capture: number") + "}\n";
+    test.emit = "function: read, operands: [{capture: sum}, {" + constant + "}]";
+    CheckDoes(Additions(Image(test.kind, false), kSum + Uses(test), function), module, Wanted(test), name + " in a function that gets the number");
+  }
+}
+
 // ── The shader's own images ─────────────────────────────────────────────────
 
 const std::string kOwn = "{capture: tex}, {capture: tex}, ";
@@ -473,6 +487,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   TestCases();
+  TestPassed();
   CheckOwn(OwnCases(), argv[1]);
   TestErrors(argv[1]);
   TestOrder();

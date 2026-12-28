@@ -572,8 +572,9 @@ name of an `env` variable.
   set layout, can: a set that the game doesn't have is the safe place. A high binding
   can cost memory, as a layout may have room for all below it.
 - Vulkan has one set of numbers for all kinds. A binding that is another kind of
-  resource in the module is an error. Two variables of the same kind can share one, but
-  not one that DXP has chosen.
+  resource in the module is an error. Two variables of the same kind can share one when
+  both are only read, but not one that DXP has chosen. For a resource that the shader or
+  the recipe can write, capture the shader's own, or use the handle that it has already.
 - The host adds the bindings to the pipeline layout. `RecipeReport::new_bindings` has
   them: `register_index` is the binding, `space` the set.
 

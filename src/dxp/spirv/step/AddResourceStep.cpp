@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "dxp/spirv/step/AddResourceStep_impl.hpp"
+#include "dxp/spirv/step/common/Match.hpp"
 #include "dxp/StepConcept.hpp"
 
 namespace dxp::spirv::step {
@@ -273,6 +274,12 @@ DescriptorKind KindOf(const ShaderProgram& program, const Instruction& variable)
   return kind;
 }
 
+/// @brief Whether a shader can write through one of its variables.
+bool CanWrite(const ShaderProgram& program, const Instruction& variable) {
+  const auto info = common::DescribeResource(program, variable);
+  return !info || info->resource_class == dxp::sm6::ResourceClass::UAV;
+}
+
 /// @brief A number or a vector that is an input or an output: a variable or a part of one.
 struct InterfaceValue {
   AddedResource resource;
@@ -362,10 +369,18 @@ class Addition {
 
   using Place = std::pair<uint32_t, uint32_t>;  ///< A set and a binding.
 
+  /// @brief The first resource that this step has added to a place.
+  struct Holder {
+    DescriptorKind kind;
+    bool writes = false;
+    std::string handle;
+  };
+
   // ── Descriptors ───────────────────────────────────────────────────────────
 
-  /// @brief Variables can share a binding, when it can be the same descriptor. One without a binding gets a free one.
-  std::expected<Place, std::string> FindPlace(const AddResourceStep::Descriptor& descriptor, const DescriptorKind& kind) {
+  /// @brief Variables can share a binding, when it can be the same descriptor and all of them only read it: a compiler may
+  /// take for granted that nothing else changes what a variable reads. One without a binding gets a free one.
+  std::expected<Place, std::string> FindPlace(const AddResourceStep::Descriptor& descriptor, const DescriptorKind& kind, bool writes = false) {
     const auto set = ResolveIndex(descriptor.set, ctx_);
     if (!set) return std::unexpected(set.error());
     if (!descriptor.binding) return ChooseBinding(descriptor, *set);
@@ -373,14 +388,23 @@ class Addition {
     if (!binding) return std::unexpected(binding.error());
     const Place place(*set, *binding);
     if (ctx_.chosen_bindings.contains(place)) return std::unexpected(std::format("DXP has chosen set {} binding {} for another resource already", *set, *binding));
-    const auto fail = [&] { return std::unexpected(std::format("set {} binding {} is another kind of resource already", *set, *binding)); };
+    // `handle`: of an added one, empty for one of the shader.
+    const auto share = [&](const DescriptorKind& other, bool other_writes, const std::string& handle) -> std::expected<void, std::string> {
+      if (other != kind) return std::unexpected(std::format("set {} binding {} is another kind of resource already", *set, *binding));
+      if (!writes && !other_writes) return {};
+      return std::unexpected(std::format("set {} binding {} is {} already, and a resource that can be written can't be declared twice: {}", *set, *binding,
+                                         handle.empty() ? "a resource of the shader" : "'" + handle + "'", handle.empty() ? "capture the shader's own resource instead" : "use that handle instead"));
+    };
     for (const Instruction& instruction : program_.Instructions()) {
       if (instruction.opcode == SpvOpFunction) break;
       if (instruction.opcode != SpvOpVariable || program_.FindDecoration(instruction.id, SpvDecorationDescriptorSet) != *set || program_.FindDecoration(instruction.id, SpvDecorationBinding) != *binding) continue;
-      if (KindOf(program_, instruction) != kind) return fail();
+      const auto added = std::ranges::find(ctx_.resources, instruction.id, [](const auto& resource) { return resource.second.variable; });
+      if (auto shared = share(KindOf(program_, instruction), CanWrite(program_, instruction), added != ctx_.resources.end() ? added->first : ""); !shared) return std::unexpected(std::move(shared.error()));
     }
-    const auto [it, added] = places_.try_emplace(place, kind);
-    if (!added && it->second != kind) return fail();
+    const auto [it, added] = places_.try_emplace(place, Holder{kind, writes, descriptor.handle});
+    if (!added) {
+      if (auto shared = share(it->second.kind, it->second.writes, it->second.handle); !shared) return std::unexpected(std::move(shared.error()));
+    }
     return place;
   }
 
@@ -415,7 +439,7 @@ class Addition {
                            .stride = texture.stride};
     if (IsStorageBuffer(texture.kind)) return AddBuffer(texture, std::move(resource), std::move(type));
 
-    const auto place = FindPlace(texture, {.storage = resource.storage, .type = SpvOpTypeImage, .texel_buffer = dimension.dim == SpvDimBuffer, .writable = resource.writable});
+    const auto place = FindPlace(texture, {.storage = resource.storage, .type = SpvOpTypeImage, .texel_buffer = dimension.dim == SpvDimBuffer, .writable = resource.writable}, resource.writable);
     if (!place) return std::unexpected(place.error());
     if (uav != nullptr) {
       const Format& format = *FindFormat(uav->format);
@@ -444,7 +468,7 @@ class Addition {
   std::expected<void, std::string> AddBuffer(const AddResourceStep::TextureDecl& buffer, AddedResource resource, dxp::ResourceTypeInfo type) {
     const bool modern = !buffer_block_ && (storage_buffer_ || IsVersion(1, 3) || program_.HasExtension("SPV_KHR_storage_buffer_storage_class"));
     resource.storage = modern ? SpvStorageClassStorageBuffer : SpvStorageClassUniform;
-    const auto place = FindPlace(buffer, {.storage = resource.storage, .type = SpvOpTypeStruct, .writable = true});
+    const auto place = FindPlace(buffer, {.storage = resource.storage, .type = SpvOpTypeStruct, .writable = true}, resource.writable);
     if (!place) return std::unexpected(place.error());
     const bool structured = buffer.kind == ResourceKind::StructuredBuffer;
     resource.binding_class = structured ? BindingClass::StructuredResource : BindingClass::RawResource;
@@ -742,9 +766,9 @@ class Addition {
   ShaderProgram& program_;
   std::vector<Name> names_;
   std::vector<Decoration> decorations_;
-  std::vector<InterfaceValue> interface_;   ///< The module's, and what this step has added.
-  std::map<Place, DescriptorKind> places_;  ///< What this step has added to the bindings of the recipe.
-  std::set<Place> taken_;                   ///< By the module and by this step.
+  std::vector<InterfaceValue> interface_;  ///< The module's, and what this step has added.
+  std::map<Place, Holder> places_;         ///< What this step has added to the bindings of the recipe.
+  std::set<Place> taken_;                  ///< By the module and by this step.
   uint32_t values_seen_ = 0;
   bool vulkan_memory_model_ = false;
   bool buffer_block_ = false;

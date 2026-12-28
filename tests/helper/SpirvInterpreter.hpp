@@ -278,6 +278,20 @@ class Interpreter {
     return value;
   }
 
+  /// @brief Also a structure or a matrix: part by part.
+  Value LoadBuffer(const Value& pointer) {
+    const Word word = FindWord(pointer);
+    const Instruction& type = TypeOf(word.type);
+    if (type.opcode != SpvOpTypeStruct && type.opcode != SpvOpTypeMatrix) return LoadWords(word);
+    Value value;
+    for (uint32_t i = 0; i < (type.opcode == SpvOpTypeMatrix ? type.operands[1] : type.operands.size()); ++i) {
+      Value part = pointer;
+      part.path.push_back(i);
+      value.parts.push_back(LoadBuffer(part));
+    }
+    return value;
+  }
+
   void StoreWords(const Word& word, const Value& value) {
     for (uint32_t i = 0; i < value.parts.size(); ++i) StoreWords({word.buffer, word.offset + (i * word.step), TypeOf(word.type).operands[0]}, value.parts[i]);
     if (!value.parts.empty()) return;
@@ -415,7 +429,7 @@ class Interpreter {
   Value Load(const Instruction& it) {
     const Value& pointer = values_.at(it.operands[0]);
     if (memory_.contains(pointer.variable)) return At(pointer);
-    if (IsStorage(pointer.variable) || (world_ != nullptr && TypeOf(pointer.variable).operands[0] == SpvStorageClassUniform)) return LoadWords(FindWord(pointer));
+    if (IsStorage(pointer.variable) || (world_ != nullptr && TypeOf(pointer.variable).operands[0] == SpvStorageClassUniform)) return LoadBuffer(pointer);
     uint32_t hash = HashOf(pointer.variable);
     for (const uint32_t index : pointer.path) hash = (hash * 131) + index + 1;
     const uint32_t opcode = TypeOf(it.type).opcode;
