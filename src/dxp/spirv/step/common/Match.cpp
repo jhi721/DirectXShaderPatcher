@@ -67,6 +67,11 @@ constexpr Group kGroups[] = {
                MakeNode({kFMin, kNMin}, {MakeNode({kFMax, kNMax}, {value, zero}), one}),
                MakeNode({kFMax, kNMax}, {MakeNode({kFMin, kNMin}, {value, one}), zero})};
      }},
+    // Of D3D's meaning only the instruction: compilers guard it in many ways, or don't.
+    {"ftoi", 1, [](const std::vector<Node>& operands) -> std::vector<Node> { return {MakeNode({SpvOpConvertFToS}, operands)}; }},
+    {"ftou", 1, [](const std::vector<Node>& operands) -> std::vector<Node> { return {MakeNode({SpvOpConvertFToU}, operands)}; }},
+    {"udiv", 2, [](const std::vector<Node>& operands) -> std::vector<Node> { return {MakeNode({SpvOpUDiv}, operands)}; }},
+    {"umod", 2, [](const std::vector<Node>& operands) -> std::vector<Node> { return {MakeNode({SpvOpUMod}, operands)}; }},
     {"mad", 3, [](const std::vector<Node>& operands) -> std::vector<Node> {
        const Node a = OperandOr(operands, 0);
        const Node b = OperandOr(operands, 1);
@@ -219,7 +224,7 @@ class Matcher {
       const Instruction& instruction = ctx_.program.Instructions()[definition];
       const InstructionInfo* info = FindInstructionInfo(instruction.opcode);
       if (info == nullptr || !std::ranges::contains(node.opcodes, instruction.opcode)) return false;
-      if (value.path.size() > 1 || node.operands.size() > instruction.operands.size()) return false;
+      if (value.path.size() > (info->Is(InstructionInfo::kPair) ? 2U : 1U) || node.operands.size() > instruction.operands.size()) return false;
       std::vector<Goal> operands = MakeOperandGoals(node, goal, instruction, *info, false);
       const bool swaps = instruction.opcode == SpvOpVectorTimesScalar || info->Is(InstructionInfo::kSwaps);
       if (swaps && !node.operands.empty()) {

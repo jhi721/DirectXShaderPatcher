@@ -15,6 +15,7 @@ struct InstructionInfo {
     kPure = 1,          ///< Only makes its result, so it can go when nothing uses that.
     kEach = 2 | kPure,  ///< Component i of the result is made of component i of the operands, or of scalars.
     kSwaps = 4,         ///< The first two operands can change places.
+    kPair = 8 | kPure,  ///< The result is a structure of two results, each with as many components as the operands.
   };
 
   uint32_t opcode = 0;

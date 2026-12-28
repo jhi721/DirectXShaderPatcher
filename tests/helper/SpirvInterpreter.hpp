@@ -8,8 +8,10 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <DirectXPackedVector.h>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.h>
 
@@ -54,6 +56,9 @@ class Interpreter {
     }
     return outputs;
   }
+
+  /// @brief The last value that the instruction got in Run().
+  const Value& ValueOf(uint32_t id) const { return values_.at(id); }
 
  private:
   using Instruction = dxp::spirv::Instruction;
@@ -126,71 +131,329 @@ class Interpreter {
     return Make(it.type, true, hash);
   }
 
+  // ── Arithmetic ──────────────────────────────────────────────────────────────
+  // Where the specification leaves a result undefined, it fails: a recipe must not depend on one.
+
+  using Type = dxp::ComponentType;
+
+  static uint32_t BitsOf(Type type) {
+    switch (type) {
+      case Type::I8:
+      case Type::U8:
+        return 8;
+      case Type::I16:
+      case Type::U16:
+      case Type::F16:
+        return 16;
+      case Type::I64:
+      case Type::U64:
+      case Type::F64:
+        return 64;
+      default:
+        return 32;
+    }
+  }
+
+  static bool IsSigned(Type type) { return type == Type::I8 || type == Type::I16 || type == Type::I32 || type == Type::I64; }
+  static uint64_t Cut(uint64_t bits, uint32_t count) { return count >= 64 ? bits : bits & ((uint64_t{1} << count) - 1); }
+
+  static int64_t Extend(uint64_t bits, uint32_t count) {
+    const uint64_t sign = uint64_t{1} << (count - 1);
+    return static_cast<int64_t>((Cut(bits, count) ^ sign) - sign);
+  }
+
+  /// @brief The bits of a number in the module.
+  static uint64_t Pack(Type type, double number) {
+    switch (type) {
+      case Type::F16:
+        return DirectX::PackedVector::XMConvertFloatToHalf(static_cast<float>(number));
+      case Type::F32:
+        return std::bit_cast<uint32_t>(static_cast<float>(number));
+      case Type::F64:
+        return std::bit_cast<uint64_t>(number);
+      default:
+        return Cut(number < 0.0 ? static_cast<uint64_t>(static_cast<int64_t>(number)) : static_cast<uint64_t>(number), BitsOf(type));
+    }
+  }
+
+  static double Unpack(Type type, uint64_t bits) {
+    switch (type) {
+      case Type::F16:
+        return DirectX::PackedVector::XMConvertHalfToFloat(static_cast<uint16_t>(bits));
+      case Type::F32:
+        return std::bit_cast<float>(static_cast<uint32_t>(bits));
+      case Type::F64:
+        return std::bit_cast<double>(bits);
+      default:
+        return IsSigned(type) ? static_cast<double>(Extend(bits, BitsOf(type))) : static_cast<double>(Cut(bits, BitsOf(type)));
+    }
+  }
+
+  Type ScalarOf(uint32_t type) const {
+    const auto shape = program_.ShapeOf(type);
+    return shape ? program_.ScalarType(shape->scalar) : Type::Invalid;
+  }
+
+  double CalculateInteger(const Instruction& it, std::span<const double> x, Type type, Type result) const {
+    using dxp::spirv::kGlsl;
+    const uint32_t bits = BitsOf(type);
+    const auto u = [&](size_t i) { return Pack(type, x[i]); };
+    const auto s = [&](size_t i) { return Extend(Pack(type, x[i]), bits); };
+    const auto made = [&](uint64_t value) { return Unpack(result, value); };
+    // Those that only say how many bits have a type of their own.
+    const auto count = [&](size_t i, uint32_t most) {
+      if (x[i] < 0.0 || x[i] > most) Fail("a number of bits is out of range");
+      return static_cast<uint32_t>(x[i]);
+    };
+    const auto divisor = [&] {
+      if (x[1] == 0.0) Fail("a division by zero");
+      return s(1);
+    };
+    const auto highest = [&](uint64_t value) { return value == 0 ? ~uint64_t{0} : static_cast<uint64_t>(std::bit_width(value) - 1); };
+    switch (it.opcode) {
+      case SpvOpIAdd:
+        return made(u(0) + u(1));
+      case SpvOpISub:
+        return made(u(0) - u(1));
+      case SpvOpIMul:
+        return made(u(0) * u(1));
+      case SpvOpSNegate:
+        return made(0 - u(0));
+      case SpvOpUDiv:
+        divisor();
+        return made(u(0) / u(1));
+      case SpvOpUMod:
+        divisor();
+        return made(u(0) % u(1));
+      case SpvOpSDiv:
+        return made(static_cast<uint64_t>(s(0) / divisor()));
+      case SpvOpSRem:
+        return made(static_cast<uint64_t>(s(0) % divisor()));
+      case SpvOpSMod:
+        return made(static_cast<uint64_t>(((s(0) % divisor()) + s(1)) % s(1)));
+      case SpvOpShiftLeftLogical:
+        return made(u(0) << count(1, bits - 1));
+      case SpvOpShiftRightLogical:
+        return made(u(0) >> count(1, bits - 1));
+      case SpvOpShiftRightArithmetic:
+        return made(static_cast<uint64_t>(s(0) >> count(1, bits - 1)));
+      case SpvOpBitwiseOr:
+        return made(u(0) | u(1));
+      case SpvOpBitwiseXor:
+        return made(u(0) ^ u(1));
+      case SpvOpBitwiseAnd:
+        return made(u(0) & u(1));
+      case SpvOpNot:
+        return made(~u(0));
+      case SpvOpBitFieldUExtract: {
+        const uint32_t offset = count(1, bits);
+        return made(Cut(u(0) >> offset, count(2, bits - offset)));
+      }
+      case SpvOpBitFieldSExtract: {
+        const uint32_t offset = count(1, bits);
+        const uint32_t width = count(2, bits - offset);
+        return made(width == 0 ? 0 : static_cast<uint64_t>(Extend(u(0) >> offset, width)));
+      }
+      case SpvOpBitFieldInsert: {
+        const uint32_t offset = count(2, bits);
+        const uint64_t mask = Cut(~uint64_t{0}, count(3, bits - offset)) << offset;
+        return made((u(0) & ~mask) | ((u(1) << offset) & mask));
+      }
+      case SpvOpBitReverse: {
+        uint64_t reversed = 0;
+        for (uint32_t i = 0; i < bits; ++i) reversed |= ((u(0) >> i) & 1U) << (bits - 1 - i);
+        return made(reversed);
+      }
+      case SpvOpBitCount:
+        return std::popcount(u(0));
+      case SpvOpIEqual:
+        return u(0) == u(1);
+      case SpvOpINotEqual:
+        return u(0) != u(1);
+      case SpvOpUGreaterThan:
+        return u(0) > u(1);
+      case SpvOpSGreaterThan:
+        return s(0) > s(1);
+      case SpvOpUGreaterThanEqual:
+        return u(0) >= u(1);
+      case SpvOpSGreaterThanEqual:
+        return s(0) >= s(1);
+      case SpvOpULessThan:
+        return u(0) < u(1);
+      case SpvOpSLessThan:
+        return s(0) < s(1);
+      case SpvOpULessThanEqual:
+        return u(0) <= u(1);
+      case SpvOpSLessThanEqual:
+        return s(0) <= s(1);
+      case SpvOpConvertUToF:
+        return static_cast<double>(u(0));
+      case SpvOpConvertSToF:
+        return static_cast<double>(s(0));
+      case SpvOpUConvert:
+        return made(u(0));
+      case SpvOpSConvert:
+        return made(static_cast<uint64_t>(s(0)));
+      case kGlsl | GLSLstd450SAbs:
+        return made(static_cast<uint64_t>(s(0) < 0 ? -s(0) : s(0)));
+      case kGlsl | GLSLstd450SSign:
+        return (s(0) > 0) - (s(0) < 0);
+      case kGlsl | GLSLstd450UMin:
+        return made(std::min(u(0), u(1)));
+      case kGlsl | GLSLstd450UMax:
+        return made(std::max(u(0), u(1)));
+      case kGlsl | GLSLstd450SMin:
+        return made(static_cast<uint64_t>(std::min(s(0), s(1))));
+      case kGlsl | GLSLstd450SMax:
+        return made(static_cast<uint64_t>(std::max(s(0), s(1))));
+      case kGlsl | GLSLstd450UClamp:
+        return made(std::min(std::max(u(0), u(1)), u(2)));
+      case kGlsl | GLSLstd450SClamp:
+        return made(static_cast<uint64_t>(std::min(std::max(s(0), s(1)), s(2))));
+      case kGlsl | GLSLstd450FindILsb:
+        return made(u(0) == 0 ? ~uint64_t{0} : static_cast<uint64_t>(std::countr_zero(u(0))));
+      case kGlsl | GLSLstd450FindUMsb:
+        return made(highest(u(0)));
+      case kGlsl | GLSLstd450FindSMsb:
+        return made(highest(s(0) < 0 ? Cut(~u(0), bits) : u(0)));
+      default:
+        Fail("instruction " + std::to_string(it.opcode));
+    }
+  }
+
   double Calculate(const Instruction& it, std::span<const double> x) const {
     using dxp::spirv::kGlsl;
+    constexpr double kPi = 3.14159265358979323846;
+    const Type type = ScalarOf(program_.TypeOf(it.operands[0]));
+    const Type result = ScalarOf(it.type);
+    if (it.opcode == SpvOpBitcast) return Unpack(result, Pack(type, x[0]));
+    if (it.opcode == SpvOpSelect) return x[0] != 0.0 ? x[1] : x[2];
+    if (IsSigned(type) || type == Type::U8 || type == Type::U16 || type == Type::U32 || type == Type::U64) return CalculateInteger(it, x, type, result);
+    const bool unordered = std::isnan(x[0]) || (x.size() > 1 && std::isnan(x[1]));
+    const auto defined = [&](bool is_defined) {
+      if (!is_defined) Fail("an operand of instruction " + std::to_string(it.opcode) + " is out of range");
+    };
     switch (it.opcode) {
       case SpvOpFAdd:
-      case SpvOpIAdd:
         return x[0] + x[1];
       case SpvOpFSub:
-      case SpvOpISub:
         return x[0] - x[1];
       case SpvOpFMul:
-      case SpvOpIMul:
       case SpvOpVectorTimesScalar:
         return x[0] * x[1];
       case SpvOpFDiv:
         return x[0] / x[1];
+      case SpvOpFRem:
+        defined(x[1] != 0.0);
+        return std::fmod(x[0], x[1]);
+      case SpvOpFMod:
+        defined(x[1] != 0.0);
+        return x[0] - (x[1] * std::floor(x[0] / x[1]));
       case SpvOpFNegate:
         return -x[0];
+      case SpvOpIsNan:
+        return std::isnan(x[0]);
+      case SpvOpIsInf:
+        return std::isinf(x[0]);
       case SpvOpFOrdGreaterThan:
         return x[0] > x[1];
+      case SpvOpFUnordGreaterThan:
+        return unordered || x[0] > x[1];
       case SpvOpFOrdLessThan:
-      case SpvOpSLessThan:
         return x[0] < x[1];
+      case SpvOpFUnordLessThan:
+        return unordered || x[0] < x[1];
       case SpvOpFOrdLessThanEqual:
         return x[0] <= x[1];
+      case SpvOpFUnordLessThanEqual:
+        return unordered || x[0] <= x[1];
       case SpvOpFOrdGreaterThanEqual:
         return x[0] >= x[1];
-      case SpvOpULessThanEqual:
-        return x[0] <= x[1];
+      case SpvOpFUnordGreaterThanEqual:
+        return unordered || x[0] >= x[1];
       case SpvOpFOrdEqual:
+      case SpvOpLogicalEqual:
         return x[0] == x[1];
+      case SpvOpFUnordEqual:
+        return unordered || x[0] == x[1];
+      case SpvOpFOrdNotEqual:
+        return !unordered && x[0] != x[1];
       case SpvOpFUnordNotEqual:
-      case SpvOpINotEqual:
+      case SpvOpLogicalNotEqual:
         return x[0] != x[1];
-      case SpvOpIEqual:
-        return x[0] == x[1];
+      case SpvOpLogicalOr:
+        return x[0] != 0.0 || x[1] != 0.0;
+      case SpvOpLogicalAnd:
+        return x[0] != 0.0 && x[1] != 0.0;
       case SpvOpLogicalNot:
         return x[0] == 0.0;
-      case SpvOpSelect:
-        return x[0] != 0.0 ? x[1] : x[2];
       case SpvOpConvertFToU:
-      case SpvOpConvertFToS:
+        defined(std::trunc(x[0]) >= 0.0 && std::trunc(x[0]) < std::exp2(BitsOf(result)));
         return std::trunc(x[0]);
-      case SpvOpConvertUToF:
-      case SpvOpConvertSToF:
-      case SpvOpUConvert:
+      case SpvOpConvertFToS:
+        defined(std::trunc(x[0]) >= -std::exp2(BitsOf(result) - 1) && std::trunc(x[0]) < std::exp2(BitsOf(result) - 1));
+        return std::trunc(x[0]);
       case SpvOpFConvert:
         return x[0];
-      case SpvOpBitcast:
-        return static_cast<double>(std::bit_cast<uint32_t>(static_cast<float>(x[0])));
-      case SpvOpShiftLeftLogical:
-        return static_cast<uint32_t>(x[0]) << (static_cast<uint32_t>(x[1]) & 31U);
-      case SpvOpShiftRightLogical:
-        return static_cast<uint32_t>(x[0]) >> (static_cast<uint32_t>(x[1]) & 31U);
-      case SpvOpBitwiseOr:
-        return static_cast<uint32_t>(x[0]) | static_cast<uint32_t>(x[1]);
-      case SpvOpBitFieldUExtract:
-        return (static_cast<uint32_t>(x[0]) >> static_cast<uint32_t>(x[1])) & ((1U << static_cast<uint32_t>(x[2])) - 1U);
+      case SpvOpQuantizeToF16:
+        return Unpack(Type::F16, Pack(Type::F16, x[0]));
+      case kGlsl | GLSLstd450Round:
       case kGlsl | GLSLstd450RoundEven:
         return std::nearbyint(x[0]);
+      case kGlsl | GLSLstd450Trunc:
+        return std::trunc(x[0]);
+      case kGlsl | GLSLstd450Floor:
+        return std::floor(x[0]);
+      case kGlsl | GLSLstd450Ceil:
+        return std::ceil(x[0]);
+      case kGlsl | GLSLstd450Fract:
+        return x[0] - std::floor(x[0]);
+      case kGlsl | GLSLstd450FSign:
+        return (x[0] > 0.0) - (x[0] < 0.0);
+      case kGlsl | GLSLstd450Radians:
+        return x[0] * kPi / 180.0;
+      case kGlsl | GLSLstd450Degrees:
+        return x[0] * 180.0 / kPi;
+      case kGlsl | GLSLstd450Sin:
+        return std::sin(x[0]);
+      case kGlsl | GLSLstd450Cos:
+        return std::cos(x[0]);
+      case kGlsl | GLSLstd450Tan:
+        return std::tan(x[0]);
+      case kGlsl | GLSLstd450Asin:
+        return std::asin(x[0]);
+      case kGlsl | GLSLstd450Acos:
+        return std::acos(x[0]);
+      case kGlsl | GLSLstd450Atan:
+        return std::atan(x[0]);
+      case kGlsl | GLSLstd450Sinh:
+        return std::sinh(x[0]);
+      case kGlsl | GLSLstd450Cosh:
+        return std::cosh(x[0]);
+      case kGlsl | GLSLstd450Tanh:
+        return std::tanh(x[0]);
+      case kGlsl | GLSLstd450Asinh:
+        return std::asinh(x[0]);
+      case kGlsl | GLSLstd450Acosh:
+        return std::acosh(x[0]);
+      case kGlsl | GLSLstd450Atanh:
+        return std::atanh(x[0]);
+      case kGlsl | GLSLstd450Atan2:
+        return std::atan2(x[0], x[1]);
       case kGlsl | GLSLstd450Pow:
         return std::pow(x[0], x[1]);
+      case kGlsl | GLSLstd450Exp:
+        return std::exp(x[0]);
+      case kGlsl | GLSLstd450Log:
+        return std::log(x[0]);
       case kGlsl | GLSLstd450Exp2:
         return std::exp2(x[0]);
       case kGlsl | GLSLstd450Log2:
         return std::log2(x[0]);
+      case kGlsl | GLSLstd450Sqrt:
+        return std::sqrt(x[0]);
+      case kGlsl | GLSLstd450InverseSqrt:
+        return 1.0 / std::sqrt(x[0]);
       case kGlsl | GLSLstd450FAbs:
         return std::abs(x[0]);
       case kGlsl | GLSLstd450Fma:
@@ -206,14 +469,27 @@ class Interpreter {
         return !clamps_ && x[1] == 0.0 && x[2] == 1.0 ? x[0] : std::fmin(std::fmax(x[0], x[1]), x[2]);
       case kGlsl | GLSLstd450FMix:
         return x[0] + ((x[1] - x[0]) * x[2]);
+      case kGlsl | GLSLstd450Step:
+        return x[1] < x[0] ? 0.0 : 1.0;
+      case kGlsl | GLSLstd450SmoothStep: {
+        const double t = std::clamp((x[2] - x[0]) / (x[1] - x[0]), 0.0, 1.0);
+        return t * t * (3.0 - (2.0 * t));
+      }
+      case kGlsl | GLSLstd450Ldexp:
+        return std::ldexp(x[0], static_cast<int>(x[1]));
       default:
         Fail("instruction " + std::to_string(it.opcode));
     }
   }
 
+  static double Fit(Type type, double number) {
+    if (type == Type::F16) return Unpack(type, Pack(type, number));
+    return type == Type::F32 ? static_cast<double>(static_cast<float>(number)) : number;
+  }
+
   Value Each(const Instruction& it) {
     const auto shape = program_.ShapeOf(it.type);
-    const bool is_float = TypeOf(shape->scalar).opcode == SpvOpTypeFloat;
+    const Type type = program_.ScalarType(shape->scalar);
     Value result;
     for (uint32_t i = 0; i < shape->count; ++i) {
       std::vector<double> x;
@@ -221,12 +497,160 @@ class Interpreter {
         const Value& operand = values_.at(id);
         x.push_back(operand.parts.empty() ? operand.number : operand.parts.at(i).number);
       }
-      const double number = Calculate(it, x);
-      Value part{.number = is_float ? static_cast<double>(static_cast<float>(number)) : number};
+      Value part{.number = Fit(type, Calculate(it, x))};
       if (shape->count == 1) return part;
       result.parts.push_back(std::move(part));
     }
     return result;
+  }
+
+  /// @brief Instructions that take vectors as a whole, or make several numbers of one.
+  Value Whole(const Instruction& it) const {
+    using dxp::spirv::kGlsl;
+    using Numbers = std::vector<double>;
+    const auto numbers = [&](size_t operand) {
+      const Value& value = values_.at(it.operands[operand]);
+      Numbers found;
+      for (const Value& part : value.parts) found.push_back(part.number);
+      return value.parts.empty() ? Numbers{value.number} : found;
+    };
+    const Numbers x = numbers(0);
+    const Numbers y = it.operands.size() > 1 ? numbers(1) : Numbers{};
+    const Type type = ScalarOf(program_.TypeOf(it.operands[0]));
+    const auto dot = [](const Numbers& a, const Numbers& b) {
+      double sum = 0.0;
+      for (size_t i = 0; i < a.size(); ++i) sum += a[i] * b[i];
+      return sum;
+    };
+    const auto make = [&](const Numbers& made) {
+      const Type wanted = ScalarOf(it.type);
+      if (made.size() == 1) return Value{.number = Fit(wanted, made[0])};
+      Value value;
+      for (const double number : made) value.parts.push_back({.number = Fit(wanted, number)});
+      return value;
+    };
+    const auto each = [&](const auto& calculate) {
+      Numbers made;
+      for (size_t i = 0; i < x.size(); ++i) made.push_back(calculate(i));
+      return made;
+    };
+    // The two members of a structure.
+    const auto pair = [&](const auto& calculate) {
+      Value members{.parts = {{}, {}}};
+      for (size_t i = 0; i < x.size(); ++i) {
+        const auto [first, second] = calculate(i);
+        if (x.size() == 1) return Value{.parts = {{.number = first}, {.number = second}}};
+        members.parts[0].parts.push_back({.number = first});
+        members.parts[1].parts.push_back({.number = second});
+      }
+      return members;
+    };
+    const auto pack = [&](uint32_t bits, const auto& convert) {
+      uint64_t packed = 0;
+      for (size_t i = 0; i < x.size(); ++i) packed |= Cut(convert(x[i]), bits) << (i * bits);
+      return Value{.number = Unpack(ScalarOf(it.type), packed)};
+    };
+    const auto unpack = [&](uint32_t bits, const auto& convert) {
+      Numbers made;
+      for (uint32_t i = 0; i * bits < BitsOf(type); ++i) made.push_back(convert(Cut(Pack(type, x[0]) >> (i * bits), bits)));
+      return make(made);
+    };
+    const auto snorm = [](double most) { return [most](double number) { return static_cast<uint64_t>(static_cast<int64_t>(std::nearbyint(std::clamp(number, -1.0, 1.0) * most))); }; };
+    const auto unorm = [](double most) { return [most](double number) { return static_cast<uint64_t>(std::nearbyint(std::clamp(number, 0.0, 1.0) * most)); }; };
+    const auto from_snorm = [](uint32_t bits, double most) { return [bits, most](uint64_t number) { return std::max(static_cast<double>(Extend(number, bits)) / most, -1.0); }; };
+    const auto from_unorm = [](double most) { return [most](uint64_t number) { return static_cast<double>(number) / most; }; };
+    const auto index = [&](double number) {
+      if (number < 0.0 || number >= static_cast<double>(x.size())) Fail("an index is out of range");
+      return static_cast<size_t>(number);
+    };
+    const uint32_t bits = BitsOf(type);
+    switch (it.opcode) {
+      case SpvOpAny:
+        return {.number = std::ranges::any_of(x, [](double number) { return number != 0.0; }) ? 1.0 : 0.0};
+      case SpvOpAll:
+        return {.number = std::ranges::all_of(x, [](double number) { return number != 0.0; }) ? 1.0 : 0.0};
+      case SpvOpVectorExtractDynamic:
+        return {.number = x[index(y[0])]};
+      case SpvOpVectorInsertDynamic: {
+        Numbers made = x;
+        made[index(numbers(2)[0])] = y[0];
+        return make(made);
+      }
+      case SpvOpIAddCarry:
+        return pair([&](size_t i) { return std::pair(Unpack(type, Pack(type, x[i]) + Pack(type, y[i])), x[i] + y[i] >= std::exp2(bits) ? 1.0 : 0.0); });
+      case SpvOpISubBorrow:
+        return pair([&](size_t i) { return std::pair(Unpack(type, Pack(type, x[i]) - Pack(type, y[i])), x[i] < y[i] ? 1.0 : 0.0); });
+      case SpvOpUMulExtended:
+        return pair([&](size_t i) { return std::pair(Unpack(type, Pack(type, x[i]) * Pack(type, y[i])), Unpack(type, (Pack(type, x[i]) * Pack(type, y[i])) >> bits)); });
+      case SpvOpSMulExtended:
+        return pair([&](size_t i) {
+          const int64_t product = Extend(Pack(type, x[i]), bits) * Extend(Pack(type, y[i]), bits);
+          return std::pair(Unpack(type, static_cast<uint64_t>(product)), Unpack(type, static_cast<uint64_t>(product >> bits)));
+        });
+      case SpvOpSDot:
+      case SpvOpUDot: {
+        const auto part = [&](double number, uint32_t i) {
+          const uint64_t byte = Pack(type, number) >> (i * 8);
+          return it.opcode == SpvOpSDot ? Extend(byte, 8) : static_cast<int64_t>(Cut(byte, 8));
+        };
+        int64_t sum = 0;
+        for (uint32_t i = 0; i < 4; ++i) sum += part(x[0], i) * part(y[0], i);
+        return {.number = Unpack(ScalarOf(it.type), static_cast<uint64_t>(sum))};
+      }
+      case kGlsl | GLSLstd450ModfStruct:
+        return pair([&](size_t i) { return std::pair(Fit(type, x[i] - std::trunc(x[i])), std::trunc(x[i])); });
+      case kGlsl | GLSLstd450FrexpStruct:
+        return pair([&](size_t i) {
+          int exponent = 0;
+          const double significand = std::frexp(x[i], &exponent);
+          return std::pair(significand, static_cast<double>(exponent));
+        });
+      case kGlsl | GLSLstd450PackSnorm4x8:
+        return pack(8, snorm(127.0));
+      case kGlsl | GLSLstd450PackUnorm4x8:
+        return pack(8, unorm(255.0));
+      case kGlsl | GLSLstd450PackSnorm2x16:
+        return pack(16, snorm(32767.0));
+      case kGlsl | GLSLstd450PackUnorm2x16:
+        return pack(16, unorm(65535.0));
+      case kGlsl | GLSLstd450PackHalf2x16:
+        return pack(16, [](double number) { return Pack(Type::F16, number); });
+      case kGlsl | GLSLstd450PackDouble2x32:
+        return pack(32, [&](double number) { return Pack(type, number); });
+      case kGlsl | GLSLstd450UnpackSnorm4x8:
+        return unpack(8, from_snorm(8, 127.0));
+      case kGlsl | GLSLstd450UnpackUnorm4x8:
+        return unpack(8, from_unorm(255.0));
+      case kGlsl | GLSLstd450UnpackSnorm2x16:
+        return unpack(16, from_snorm(16, 32767.0));
+      case kGlsl | GLSLstd450UnpackUnorm2x16:
+        return unpack(16, from_unorm(65535.0));
+      case kGlsl | GLSLstd450UnpackHalf2x16:
+        return unpack(16, [](uint64_t half) { return Unpack(Type::F16, half); });
+      case kGlsl | GLSLstd450UnpackDouble2x32:
+        return unpack(32, [](uint64_t word) { return static_cast<double>(word); });
+      case kGlsl | GLSLstd450Length:
+        return make({std::sqrt(dot(x, x))});
+      case kGlsl | GLSLstd450Distance: {
+        const Numbers way = each([&](size_t i) { return x[i] - y[i]; });
+        return make({std::sqrt(dot(way, way))});
+      }
+      case kGlsl | GLSLstd450Cross:
+        return make(each([&](size_t i) { return (x[(i + 1) % 3] * y[(i + 2) % 3]) - (y[(i + 1) % 3] * x[(i + 2) % 3]); }));
+      case kGlsl | GLSLstd450Normalize:
+        return make(each([&](size_t i) { return x[i] / std::sqrt(dot(x, x)); }));
+      case kGlsl | GLSLstd450FaceForward:
+        return make(each([&](size_t i) { return dot(numbers(2), y) < 0.0 ? x[i] : -x[i]; }));
+      case kGlsl | GLSLstd450Reflect:
+        return make(each([&](size_t i) { return x[i] - (2.0 * dot(y, x) * y[i]); }));
+      case kGlsl | GLSLstd450Refract: {
+        const double eta = numbers(2)[0];
+        const double k = 1.0 - (eta * eta * (1.0 - (dot(y, x) * dot(y, x))));
+        return make(each([&](size_t i) { return k < 0.0 ? 0.0 : (eta * x[i]) - (((eta * dot(y, x)) + std::sqrt(k)) * y[i]); }));
+      }
+      default:
+        Fail("instruction " + std::to_string(it.opcode));
+    }
   }
 
   Value Evaluate(const Instruction& it) {
@@ -302,7 +726,7 @@ class Interpreter {
         return Make(it.type, true, hash);
       }
       default:
-        Fail("instruction " + std::to_string(it.opcode));
+        return Whole(it);
     }
   }
 
