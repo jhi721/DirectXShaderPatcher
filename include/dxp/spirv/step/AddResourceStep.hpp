@@ -9,19 +9,12 @@
 
 #include "dxp/Condition.hpp"
 #include "dxp/ExportTypes.hpp"
+#include "dxp/sm6/ResourceTypes.hpp"
 #include "dxp/StepResults.hpp"
 
 namespace dxp::spirv::step {
 
-/// @brief The textures a recipe can add: those that need no capability the module may not have.
-enum class TextureKind : std::uint8_t {
-  Texture2D,
-  Texture2DArray,
-  Texture3D,
-  TextureCube,
-};
-
-/// @brief Step that declares descriptors and built-in inputs. Emits of later rules use them by their handle.
+/// @brief Step that declares descriptors, inputs and outputs. Emits of later rules use them by their handle.
 struct AddResourceStep {
   static constexpr std::string_view kind = "add_resource";
   using Results = dxp::AddResourceResults;
@@ -33,14 +26,23 @@ struct AddResourceStep {
   struct Descriptor {
     std::string handle;
     Index set = 0U;
-    std::optional<Index> binding;
+    std::optional<Index> binding;        ///< Unset: the lowest free one of the set.
+    bool reverse_bind = false;           ///< Without a binding: the highest free one below `binding_limit`.
+    std::optional<Index> binding_limit;  ///< Default 128, as in SM5, where t127 is the last texture.
     std::optional<MetaValue> meta;
   };
 
-  /// @brief A sampled image without a sampler, like HLSL's.
+  /// @brief A sampled image without a sampler, like HLSL's, or a buffer that is only read.
   struct Texture : Descriptor {
-    TextureKind kind = TextureKind::Texture2D;
-    dxp::ComponentType element_type = dxp::ComponentType::F32;  ///< F32, U32 or I32.
+    dxp::sm6::ResourceKind kind = dxp::sm6::ResourceKind::Texture2D;  ///< A texture or a buffer. A UAV can't be a cube.
+    dxp::ComponentType element_type = dxp::ComponentType::F32;        ///< F32, U32 or I32.
+    uint32_t stride = 0;                                              ///< Of a StructuredBuffer's elements, in bytes.
+  };
+
+  /// @brief A storage image or a storage buffer.
+  struct Uav : Texture {
+    std::string format;  ///< Of a storage image: the specification's name, like Rgba16f, or Unknown.
+    bool globally_coherent = false;
   };
 
   /// @brief A uniform buffer.
@@ -48,9 +50,25 @@ struct AddResourceStep {
     dxp::CBufferLayout layout;
   };
 
+  /// @brief A built-in or a location. The shader's own one is used when it has it.
   struct Input {
     std::string handle;
     std::string built_in;  ///< The specification's name, like FragCoord.
+    std::optional<uint32_t> location;
+    std::optional<uint32_t> component;             ///< The first one of the location, default 0.
+    std::optional<dxp::ComponentType> comp_type;   ///< F32, U32 or I32. Default: the shader's own, else F32.
+    std::optional<uint32_t> vector_size;           ///< 1..4 components. Default: the shader's own, else 4.
+    std::optional<InterpolationMode> interp_mode;  ///< Pixel shaders. Default: the shader's own, else linear, constant for integers.
+  };
+
+  /// @brief The same for an output.
+  struct Output {
+    std::string handle;
+    std::string built_in;
+    std::optional<uint32_t> location;
+    std::optional<uint32_t> component;
+    std::optional<dxp::ComponentType> comp_type;
+    std::optional<uint32_t> vector_size;
   };
 
   std::string name;
@@ -58,9 +76,11 @@ struct AddResourceStep {
   std::optional<ConditionNode> condition;
 
   std::vector<Texture> textures;
+  std::vector<Uav> uavs;
   std::vector<CBuffer> cbuffers;
   std::vector<Descriptor> samplers;
   std::vector<Input> inputs;
+  std::vector<Output> outputs;
 };
 
 }  // namespace dxp::spirv::step

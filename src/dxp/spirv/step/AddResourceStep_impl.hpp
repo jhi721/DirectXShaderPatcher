@@ -10,6 +10,8 @@
 #include <glaze/glaze.hpp>
 #include "dxp/CBufferLayout_impl.hpp"
 #include "dxp/Condition_impl.hpp"
+#include "dxp/ExportTypes_impl.hpp"
+#include "dxp/sm6/ResourceTypes_impl.hpp"
 #include "dxp/spirv/ExecutionContext.hpp"
 #include "dxp/StepResults.hpp"
 #include "dxp/ValidationContext.hpp"
@@ -20,7 +22,11 @@ std::expected<dxp::AddResourceResults, std::string> Execute(const AddResourceSte
 std::expected<void, std::string> Validate(const AddResourceStep& step, ValidationContext& ctx);
 std::string DescribeOutcome(const AddResourceStep& step, const dxp::AddResourceResults& results, const ExecutionContext& ctx);
 
-/// @brief The step's descriptors, without its inputs.
+/// @brief Shader-facing type of a declaration, as reported in bindings and declarations.
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Texture& texture);
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::Uav& uav);
+dxp::ResourceTypeInfo TypeInfoOf(const AddResourceStep::CBuffer& cbuffer);
+/// @brief The step's descriptors, without its inputs and outputs.
 std::vector<dxp::ResourceDeclaration> Declarations(const AddResourceStep& step);
 /// @brief Registers this step's cbuffer layouts for the fields that later steps read.
 std::expected<void, std::string> ResolveCBufferReferences(const AddResourceStep& step, dxp::detail::CBufferLayouts& layouts);
@@ -31,14 +37,32 @@ struct AddResourceData {
     std::string handle;
     AddResourceStep::Index set = 0U;
     std::optional<AddResourceStep::Index> binding;
-    TextureKind kind = TextureKind::Texture2D;
+    bool reverse_bind = false;
+    std::optional<AddResourceStep::Index> binding_limit;
+    dxp::sm6::ResourceKind kind = dxp::sm6::ResourceKind::Texture2D;
     dxp::ComponentType element_type = dxp::ComponentType::F32;
+    uint32_t stride = 0;
     glz::generic meta;  ///< Null when absent, see CBufferFieldData.
+  };
+  struct Uav {
+    std::string handle;
+    AddResourceStep::Index set = 0U;
+    std::optional<AddResourceStep::Index> binding;
+    bool reverse_bind = false;
+    std::optional<AddResourceStep::Index> binding_limit;
+    dxp::sm6::ResourceKind kind = dxp::sm6::ResourceKind::Texture2D;
+    dxp::ComponentType element_type = dxp::ComponentType::F32;
+    uint32_t stride = 0;
+    std::string format;
+    bool globally_coherent = false;
+    glz::generic meta;
   };
   struct CBuffer {
     std::string handle;
     AddResourceStep::Index set = 0U;
     std::optional<AddResourceStep::Index> binding;
+    bool reverse_bind = false;
+    std::optional<AddResourceStep::Index> binding_limit;
     uint32_t size = 0;
     std::string type;
     std::vector<dxp::detail::CBufferFieldData> fields;
@@ -48,6 +72,8 @@ struct AddResourceData {
     std::string handle;
     AddResourceStep::Index set = 0U;
     std::optional<AddResourceStep::Index> binding;
+    bool reverse_bind = false;
+    std::optional<AddResourceStep::Index> binding_limit;
     glz::generic meta;
   };
 
@@ -55,22 +81,13 @@ struct AddResourceData {
   dxp::ConditionData condition;
   bool required = true;
   std::vector<Texture> textures;
+  std::vector<Uav> uavs;
   std::vector<CBuffer> cbuffers;
   std::vector<Sampler> samplers;
   std::vector<AddResourceStep::Input> inputs;
+  std::vector<AddResourceStep::Output> outputs;
 
   [[nodiscard]] auto Compile() const -> std::expected<AddResourceStep, std::string>;
 };
 
 }  // namespace dxp::spirv::step
-
-namespace glz {
-
-template <>
-struct meta<dxp::spirv::step::TextureKind> {
-  using T = dxp::spirv::step::TextureKind;
-  static constexpr auto value = enumerate("Texture2D", T::Texture2D, "Texture2DArray", T::Texture2DArray,
-                                          "Texture3D", T::Texture3D, "TextureCube", T::TextureCube);
-};
-
-}  // namespace glz

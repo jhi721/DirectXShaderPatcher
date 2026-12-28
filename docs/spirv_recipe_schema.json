@@ -26,6 +26,9 @@
                               "binding": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
                               },
+                              "binding_limit": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
                               "fields": {
                                  "type": "array",
                                  "items": {
@@ -67,6 +70,9 @@
                               "meta": {
                                  "description": "Opaque metadata for hosts: any YAML value, reported verbatim and never interpreted by DXP."
                               },
+                              "reverse_bind": {
+                                 "type": "boolean"
+                              },
                               "set": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
                               },
@@ -91,8 +97,61 @@
                               "built_in": {
                                  "type": "string"
                               },
+                              "comp_type": {
+                                 "$ref": "#/$defs/dxp::ComponentType"
+                              },
+                              "component": {
+                                 "$ref": "#/$defs/uint32_t"
+                              },
                               "handle": {
                                  "type": "string"
+                              },
+                              "interp_mode": {
+                                 "type": "string",
+                                 "oneOf": [
+                                    {
+                                       "title": "undefined",
+                                       "const": "undefined"
+                                    },
+                                    {
+                                       "title": "constant",
+                                       "const": "constant"
+                                    },
+                                    {
+                                       "title": "linear",
+                                       "const": "linear"
+                                    },
+                                    {
+                                       "title": "linear_centroid",
+                                       "const": "linear_centroid"
+                                    },
+                                    {
+                                       "title": "linear_noperspective",
+                                       "const": "linear_noperspective"
+                                    },
+                                    {
+                                       "title": "linear_noperspective_centroid",
+                                       "const": "linear_noperspective_centroid"
+                                    },
+                                    {
+                                       "title": "linear_sample",
+                                       "const": "linear_sample"
+                                    },
+                                    {
+                                       "title": "linear_noperspective_sample",
+                                       "const": "linear_noperspective_sample"
+                                    },
+                                    {
+                                       "title": "invalid",
+                                       "const": "invalid"
+                                    }
+                                 ]
+                              },
+                              "location": {
+                                 "$ref": "#/$defs/uint32_t"
+                              },
+                              "vector_size": {
+                                 "$ref": "#/$defs/uint32_t"
                               }
                            },
                            "additionalProperties": false
@@ -103,6 +162,33 @@
                      },
                      "name": {
                         "type": "string"
+                     },
+                     "outputs": {
+                        "type": "array",
+                        "items": {
+                           "type": "object",
+                           "properties": {
+                              "built_in": {
+                                 "type": "string"
+                              },
+                              "comp_type": {
+                                 "$ref": "#/$defs/dxp::ComponentType"
+                              },
+                              "component": {
+                                 "$ref": "#/$defs/uint32_t"
+                              },
+                              "handle": {
+                                 "type": "string"
+                              },
+                              "location": {
+                                 "$ref": "#/$defs/uint32_t"
+                              },
+                              "vector_size": {
+                                 "$ref": "#/$defs/uint32_t"
+                              }
+                           },
+                           "additionalProperties": false
+                        }
                      },
                      "required": {
                         "type": "boolean"
@@ -115,11 +201,17 @@
                               "binding": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
                               },
+                              "binding_limit": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
                               "handle": {
                                  "type": "string"
                               },
                               "meta": {
                                  "description": "Opaque metadata for hosts: any YAML value, reported verbatim and never interpreted by DXP."
+                              },
+                              "reverse_bind": {
+                                 "type": "boolean"
                               },
                               "set": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
@@ -136,6 +228,9 @@
                               "binding": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
                               },
+                              "binding_limit": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
                               "element_type": {
                                  "$ref": "#/$defs/dxp::ComponentType"
                               },
@@ -143,31 +238,61 @@
                                  "type": "string"
                               },
                               "kind": {
-                                 "type": "string",
-                                 "oneOf": [
-                                    {
-                                       "title": "Texture2D",
-                                       "const": "Texture2D"
-                                    },
-                                    {
-                                       "title": "Texture2DArray",
-                                       "const": "Texture2DArray"
-                                    },
-                                    {
-                                       "title": "Texture3D",
-                                       "const": "Texture3D"
-                                    },
-                                    {
-                                       "title": "TextureCube",
-                                       "const": "TextureCube"
-                                    }
-                                 ]
+                                 "$ref": "#/$defs/dxp::sm6::ResourceKind"
                               },
                               "meta": {
                                  "description": "Opaque metadata for hosts: any YAML value, reported verbatim and never interpreted by DXP."
                               },
+                              "reverse_bind": {
+                                 "type": "boolean"
+                              },
                               "set": {
                                  "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
+                              "stride": {
+                                 "$ref": "#/$defs/uint32_t"
+                              }
+                           },
+                           "additionalProperties": false
+                        }
+                     },
+                     "uavs": {
+                        "type": "array",
+                        "items": {
+                           "type": "object",
+                           "properties": {
+                              "binding": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
+                              "binding_limit": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
+                              "element_type": {
+                                 "$ref": "#/$defs/dxp::ComponentType"
+                              },
+                              "format": {
+                                 "type": "string"
+                              },
+                              "globally_coherent": {
+                                 "type": "boolean"
+                              },
+                              "handle": {
+                                 "type": "string"
+                              },
+                              "kind": {
+                                 "$ref": "#/$defs/dxp::sm6::ResourceKind"
+                              },
+                              "meta": {
+                                 "description": "Opaque metadata for hosts: any YAML value, reported verbatim and never interpreted by DXP."
+                              },
+                              "reverse_bind": {
+                                 "type": "boolean"
+                              },
+                              "set": {
+                                 "$ref": "#/$defs/std::variant<std::string,uint32_t>"
+                              },
+                              "stride": {
+                                 "$ref": "#/$defs/uint32_t"
                               }
                            },
                            "additionalProperties": false
@@ -514,6 +639,91 @@
             }
          },
          "additionalProperties": false
+      },
+      "dxp::sm6::ResourceKind": {
+         "type": "string",
+         "oneOf": [
+            {
+               "title": "Invalid",
+               "const": "Invalid"
+            },
+            {
+               "title": "Texture1D",
+               "const": "Texture1D"
+            },
+            {
+               "title": "Texture2D",
+               "const": "Texture2D"
+            },
+            {
+               "title": "Texture2DMS",
+               "const": "Texture2DMS"
+            },
+            {
+               "title": "Texture3D",
+               "const": "Texture3D"
+            },
+            {
+               "title": "TextureCube",
+               "const": "TextureCube"
+            },
+            {
+               "title": "Texture1DArray",
+               "const": "Texture1DArray"
+            },
+            {
+               "title": "Texture2DArray",
+               "const": "Texture2DArray"
+            },
+            {
+               "title": "Texture2DMSArray",
+               "const": "Texture2DMSArray"
+            },
+            {
+               "title": "TextureCubeArray",
+               "const": "TextureCubeArray"
+            },
+            {
+               "title": "TypedBuffer",
+               "const": "TypedBuffer"
+            },
+            {
+               "title": "RawBuffer",
+               "const": "RawBuffer"
+            },
+            {
+               "title": "StructuredBuffer",
+               "const": "StructuredBuffer"
+            },
+            {
+               "title": "CBuffer",
+               "const": "CBuffer"
+            },
+            {
+               "title": "Sampler",
+               "const": "Sampler"
+            },
+            {
+               "title": "TBuffer",
+               "const": "TBuffer"
+            },
+            {
+               "title": "RTAccelerationStructure",
+               "const": "RTAccelerationStructure"
+            },
+            {
+               "title": "FeedbackTexture2D",
+               "const": "FeedbackTexture2D"
+            },
+            {
+               "title": "FeedbackTexture2DArray",
+               "const": "FeedbackTexture2DArray"
+            },
+            {
+               "title": "NumEntries",
+               "const": "NumEntries"
+            }
+         ]
       },
       "dxp::spirv::step::EmitValue": {
          "type": "object",
