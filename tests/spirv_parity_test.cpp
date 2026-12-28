@@ -337,7 +337,10 @@ void AddTextures(std::vector<Row>& rows) {
             Rule("before", kRet6, Op("TextureLoad", "F32", "read", {Res(1, "added"), Int(2, "3"), Int(3, "1"), Int(4, "2"), is_array ? Int(5, "2") : None(5), None(6), None(7), None(8)}) + ShowRead6("read"))),
         Recipe(Add(kShown + "    textures: [{handle: added, kind: " + texture.kind + "}]\n") +
             Rule("before", kReturn, Show("{opcode: ImageFetch, operands: [{handle: added}, {constant: [1, 2" + std::string(is_array ? ", 2" : "") + "]}, {image_operand: Sample, constant: 3}]}"))),
-        [=](const Pixel& pixel) { return Written{pixel.color * kTint, Sampled(texture, {1, 2, 2}, SpvOpImageFetch)}; }, {{"added", texture}}});
+        [=](const Pixel& pixel) {
+          const uint32_t texel = ((is_array ? 2 : 0) * kSamples) + 3;
+          return Written{pixel.color * kTint, Four{texture.Number(texel, 0), texture.Number(texel, 1), texture.Number(texel, 2), texture.Number(texel, 3)}};
+        }, {{"added", texture}}});
   }
 
   // Other ways to read and ask a texture.

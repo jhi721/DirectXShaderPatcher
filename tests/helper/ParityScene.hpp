@@ -43,7 +43,7 @@ inline constexpr double kEmpty = -1.0;  ///< What the targets are cleared to.
 struct Resource {
   std::string kind = "Texture2D";            ///< As in recipes, also `CBuffer`, `Sampler` and `ComparisonSampler`.
   std::array<uint32_t, 3> size = {1, 1, 1};  ///< Of a texture, with the layers last, 6 for a cube. Of a typed buffer the first.
-  std::vector<uint32_t> words = {};          ///< Texels by row and layer. One with samples has one texel for each layer.
+  std::vector<uint32_t> words = {};          ///< Texels by row and layer. One with samples has one texel for each layer, with other numbers in each sample.
   uint32_t components = 4;                   ///< Of a texel: 4 or 1.
   bool is_float = true;
   bool is_uav = false;
@@ -70,7 +70,7 @@ inline uint32_t Bits(double number) { return std::bit_cast<uint32_t>(static_cast
 /// @brief A texture whose texels are all different.
 inline Resource Texture(const std::string& kind, uint32_t width, uint32_t height = 1, uint32_t depth = 1, uint32_t components = 4) {
   Resource texture{.kind = kind, .size = {width, height, depth}, .components = components};
-  const uint32_t texels = texture.Is("MS") ? texture.Layers() : width * height * depth;
+  const uint32_t texels = texture.Is("MS") ? texture.Layers() * kSamples : width * height * depth;
   for (uint32_t i = 0; i < texels * components; ++i) texture.words.push_back(Bits(((i * 37) % 101) * 0.03125));
   return texture;
 }
@@ -165,6 +165,7 @@ inline std::vector<double> ReadTexture(const Resource& texture, uint32_t opcode,
   const bool gathers = opcode == SpvOpImageGather || opcode == SpvOpImageDrefGather;
   const double extra = compares || gathers ? access[next++] : 0.0;
   std::array<double, 3> offset = {};
+  uint32_t sample = 0;
   while (next < access.size()) {
     const auto operand = static_cast<uint32_t>(access[next++]);
     const bool is_offset = operand == SpvImageOperandsConstOffsetMask || operand == SpvImageOperandsOffsetMask;
@@ -172,7 +173,8 @@ inline std::vector<double> ReadTexture(const Resource& texture, uint32_t opcode,
                                                                                                     : 1;
     if (is_offset) std::copy_n(access.begin() + next, count, offset.begin());
     if (operand == SpvImageOperandsLodMask && opcode == SpvOpImageFetch && access[next] != 0.0) fail("a texture has one level");
-    if (operand == SpvImageOperandsSampleMask && access[next] >= kSamples) fail("no such sample");
+    if (operand == SpvImageOperandsSampleMask) sample = static_cast<uint32_t>(access[next]);
+    if (sample >= kSamples) fail("no such sample");
     next += count;
   }
   double layer = texture.Is("Array") ? std::round(at.back()) : 0.0;
@@ -186,7 +188,7 @@ inline std::vector<double> ReadTexture(const Resource& texture, uint32_t opcode,
     at = {((places[largest][0] / std::abs(at[largest])) + 1.0) * 0.5, ((places[largest][1] / std::abs(at[largest])) + 1.0) * 0.5};
   }
   const auto texel = [&](double x, double y, double z) -> std::optional<uint32_t> {
-    if (texture.Is("MS")) return static_cast<uint32_t>(layer);
+    if (texture.Is("MS")) return (static_cast<uint32_t>(layer) * kSamples) + sample;
     const std::array<double, 3> place = {x, y, texture.Is("3D") ? z : layer};
     for (size_t i = 0; i < 3; ++i) {
       if (place[i] < 0.0 || place[i] >= texture.size[i]) return std::nullopt;
@@ -600,11 +602,52 @@ class Warp {
     return texture;
   }
 
-  /// @brief A texture with samples can't be copied from a buffer, so its layers are cleared.
+  /// @brief Draws the numbers of its four root constants into each sample of a target.
+  void PrepareFill(DXGI_FORMAT format) {
+    const std::string_view source =
+        "cbuffer Numbers : register(b0) { float4 numbers[4]; }"
+        "float4 vertex(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1); }"
+        "float4 pixel(uint index : SV_SampleIndex) : SV_Target { return numbers[index]; }";
+    const auto compile = [&](const char* entry, const char* target) {
+      ComPtr<ID3DBlob> code;
+      CheckResult(D3DCompile(source.data(), source.size(), nullptr, nullptr, nullptr, entry, target, 0, 0, &code, nullptr), "a shader that fills samples");
+      return code;
+    };
+    const ComPtr<ID3DBlob> vertex = compile("vertex", "vs_5_0");
+    const ComPtr<ID3DBlob> pixel = compile("pixel", "ps_5_0");
+    D3D12_ROOT_PARAMETER numbers{.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL};
+    numbers.Constants = {0, 0, kSamples * 4};
+    const D3D12_ROOT_SIGNATURE_DESC root_desc{1, &numbers, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob;
+    CheckResult(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "a serialized root signature");
+    CheckResult(device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&fill_root_)), "a root signature");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = fill_root_.Get();
+    desc.VS = {vertex->GetBufferPointer(), vertex->GetBufferSize()};
+    desc.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+    desc.RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE};
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.SampleMask = ~0U;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1;
+    desc.RTVFormats[0] = format;
+    desc.SampleDesc.Count = kSamples;
+    CheckResult(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&fill_)), "a pipeline that fills samples");
+  }
+
+  /// @brief A texture with samples can't be copied from a buffer, so its layers are drawn. Needs four components.
   ComPtr<ID3D12Resource> Fill(const Resource& resource) {
     D3D12_RESOURCE_DESC desc = TextureDesc(FormatOf(resource), resource.size[0], resource.size[1], D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     desc.DepthOrArraySize = static_cast<uint16_t>(resource.size[2]);
     desc.SampleDesc.Count = kSamples;
+    if (!fill_) PrepareFill(desc.Format);
+    list_->SetGraphicsRootSignature(fill_root_.Get());
+    list_->SetPipelineState(fill_.Get());
+    list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(resource.size[0]), static_cast<float>(resource.size[1]), 0, 1};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(resource.size[0]), static_cast<LONG>(resource.size[1])};
+    list_->RSSetViewports(1, &viewport);
+    list_->RSSetScissorRects(1, &scissor);
     const D3D12_CLEAR_VALUE clear{.Format = desc.Format};
     const ComPtr<ID3D12Resource> texture = Create(desc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
     for (uint32_t layer = 0; layer < resource.Layers(); ++layer) {
@@ -612,9 +655,9 @@ class Warp {
       D3D12_RENDER_TARGET_VIEW_DESC target{.Format = desc.Format, .ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY};
       target.Texture2DMSArray = {layer, 1};
       device_->CreateRenderTargetView(texture.Get(), &target, view);
-      std::array<float, 4> color{};
-      for (uint32_t i = 0; i < 4; ++i) color[i] = static_cast<float>(resource.Number(layer, i));
-      list_->ClearRenderTargetView(view, color.data(), 0, nullptr);
+      list_->OMSetRenderTargets(1, &view, TRUE, nullptr);
+      list_->SetGraphicsRoot32BitConstants(0, kSamples * 4, resource.words.data() + (static_cast<size_t>(layer) * kSamples * 4), 0);
+      list_->DrawInstanced(3, 1, 0, 0);
     }
     Change(texture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     return texture;
@@ -707,6 +750,8 @@ class Warp {
   ComPtr<ID3D12Fence> fence_;
   ComPtr<ID3D12CommandAllocator> allocator_;
   ComPtr<ID3D12GraphicsCommandList> list_;
+  ComPtr<ID3D12RootSignature> fill_root_;
+  ComPtr<ID3D12PipelineState> fill_;
   std::vector<ComPtr<IUnknown>> keep_;  ///< Until the next draw.
   uint64_t done_ = 0;
 };
