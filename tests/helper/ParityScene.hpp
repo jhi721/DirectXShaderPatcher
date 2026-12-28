@@ -115,30 +115,33 @@ struct Fragment {
   }
 };
 
+/// @brief A triangle at a point of the target, in pixels.
+inline Fragment FragmentAt(std::span<const Four> positions, uint32_t primitive, double x, double y) {
+  const std::span<const Four, 3> vertices(positions.data() + (primitive * 3), 3);
+  std::array<std::array<double, 2>, 3> corners;
+  for (size_t i = 0; i < 3; ++i) corners[i] = {vertices[i][0] / vertices[i][3], vertices[i][1] / vertices[i][3]};
+  const auto area = [](const std::array<double, 2>& a, const std::array<double, 2>& b, const std::array<double, 2>& c) { return ((b[0] - a[0]) * (c[1] - a[1])) - ((b[1] - a[1]) * (c[0] - a[0])); };
+  const double all = area(corners[0], corners[1], corners[2]);
+  Fragment fragment{.x = static_cast<uint32_t>(x), .y = static_cast<uint32_t>(y), .primitive = primitive, .is_front = all < 0.0};
+  const std::array<double, 2> point = {(x / kSize * 2.0) - 1.0, 1.0 - (y / kSize * 2.0)};
+  double inverse = 0.0;
+  for (size_t i = 0; i < 3; ++i) {
+    fragment.screen[i] = area(point, corners[(i + 1) % 3], corners[(i + 2) % 3]) / all;
+    inverse += fragment.screen[i] / vertices[i][3];
+    fragment.depth += fragment.screen[i] * vertices[i][2] / vertices[i][3];
+  }
+  fragment.w = 1.0 / inverse;
+  for (size_t i = 0; i < 3; ++i) fragment.perspective[i] = fragment.screen[i] / vertices[i][3] * fragment.w;
+  return fragment;
+}
+
 /// @brief The pixels of the triangles, by D3D's rules: y points up, and a triangle that turns clockwise is a front.
 inline std::vector<Fragment> Rasterize(std::span<const Four> positions) {
   std::vector<Fragment> fragments;
-  for (uint32_t first = 0; first + 2 < positions.size(); first += 3) {
-    std::array<std::array<double, 2>, 3> corners;
-    for (size_t i = 0; i < 3; ++i) corners[i] = {positions[first + i][0] / positions[first + i][3], positions[first + i][1] / positions[first + i][3]};
-    const auto area = [](const std::array<double, 2>& a, const std::array<double, 2>& b, const std::array<double, 2>& c) { return ((b[0] - a[0]) * (c[1] - a[1])) - ((b[1] - a[1]) * (c[0] - a[0])); };
-    const double all = area(corners[0], corners[1], corners[2]);
+  for (uint32_t primitive = 0; primitive < positions.size() / 3; ++primitive) {
     for (uint32_t pixel = 0; pixel < kPixels; ++pixel) {
-      Fragment fragment{.x = pixel % kSize, .y = pixel / kSize, .primitive = first / 3, .is_front = all < 0.0};
-      const std::array<double, 2> center = {((fragment.x + 0.5) / kSize * 2.0) - 1.0, 1.0 - ((fragment.y + 0.5) / kSize * 2.0)};
-      double inverse = 0.0;
-      bool inside = true;
-      for (size_t i = 0; i < 3; ++i) {
-        const Four& position = positions[first + i];
-        fragment.screen[i] = area(center, corners[(i + 1) % 3], corners[(i + 2) % 3]) / all;
-        inside &= fragment.screen[i] > 0.0;
-        inverse += fragment.screen[i] / position[3];
-        fragment.depth += fragment.screen[i] * position[2] / position[3];
-      }
-      if (!inside) continue;
-      fragment.w = 1.0 / inverse;
-      for (size_t i = 0; i < 3; ++i) fragment.perspective[i] = fragment.screen[i] / positions[first + i][3] * fragment.w;
-      fragments.push_back(fragment);
+      const Fragment fragment = FragmentAt(positions, primitive, (pixel % kSize) + 0.5, (pixel / kSize) + 0.5);
+      if (std::ranges::all_of(fragment.screen, [](double weight) { return weight > 0.0; })) fragments.push_back(fragment);
     }
   }
   return fragments;
@@ -305,7 +308,8 @@ inline Drawn DrawSpirv(const Bytes& vertex, const Bytes& pixel, const Bindings& 
       if (!location || !varyings.contains(*location)) throw std::runtime_error("scene: the vertex shader doesn't write an input");
       const std::span<const Four, 3> vertices(varyings[*location].data() + (fragment.primitive * 3), 3);
       Four numbers = vertices[0];
-      if (!decoration(program, variable, SpvDecorationFlat)) numbers = fragment.Mix(vertices, decoration(program, variable, SpvDecorationNoPerspective) ? fragment.screen : fragment.perspective);
+      const Fragment moved = FragmentAt(positions, fragment.primitive, fragment.x + 0.5 + world.offset[0], fragment.y + 0.5 + world.offset[1]);
+      if (!decoration(program, variable, SpvDecorationFlat)) numbers = fragment.Mix(vertices, decoration(program, variable, SpvDecorationNoPerspective) ? moved.screen : moved.perspective);
       return {numbers.begin() + decoration(program, variable, SpvDecorationComponent).value_or(0), numbers.end()};
     };
     const uint32_t at = (fragment.y * kSize) + fragment.x;

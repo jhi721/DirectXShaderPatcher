@@ -243,6 +243,88 @@ void CheckReads() {
   CheckError(in_function, Assemble(Module(Color("%done = OpFunctionCall %void %calculate\nOpStore %out %color\n%again = OpFunctionCall %void %calculate\n"), "", "%vec4", functions)), "the output 'color' is read where it isn't written on every way");
 }
 
+// ── Inputs at another place in the pixel ────────────────────────────────────
+
+void CheckInterpolation() {
+  const std::string interpolates = "OpCapability InterpolationFunction\n%glsl =";
+  const auto by_hand = [&](const std::string& body, const std::string& globals = "", const std::string& decorations = "", const std::string& interface = "") { return Replaced(Added(body, globals, decorations, interface), "%glsl =", interpolates); };
+  const auto on_sum = [](const std::string& value) { return At("opcode: FAdd, capture: sum, operands: [{capture: color}]", "        - {opcode: FMul, operands: [{capture: sum}, " + value + "], replace_captured: sum}\n"); };
+  const std::string uv = "    inputs: [{handle: uv, location: 2, vector_size: 2}]\n";
+  const std::string uv_globals = "%in_vec2 = OpTypePointer Input %vec2\n%uv = OpVariable %in_vec2 Input\n%offset = OpConstantComposite %vec2 %half %tenth\n";
+  const auto of_uv = [&](const std::string& what, const std::string& components) {
+    return by_hand("%there = OpExtInst %vec2 %glsl " + what + "\n%wide = OpVectorShuffle %vec4 %there %there " + components + "\n%product = OpFMul %vec4 %color %wide\nOpStore %out %product\n", uv_globals, "OpDecorate %uv Location 2\n", " %uv");
+  };
+  CheckBoth(Recipes(uv, on_sum("{opcode: GLSL.InterpolateAtCentroid, operands: [{handle: uv}], components: xyxy}")), kColor, of_uv("InterpolateAtCentroid %uv", "0 1 0 1"), "an added input at the centroid");
+  CheckBoth(Recipes(uv, on_sum("{opcode: GLSL.InterpolateAtSample, operands: [{handle: uv, components: yxxy}, {constant: lane}]}")), kColor, of_uv("InterpolateAtSample %uv %n2", "1 0 0 1"), "an added input at a sample");
+  CheckBoth(Recipes(uv, on_sum("{opcode: GLSL.InterpolateAtOffset, operands: [{handle: uv}, {constant: [0.5, 0.1]}], components: xyxy}")), kColor, of_uv("InterpolateAtOffset %uv %offset", "0 1 0 1"), "an added input at an offset");
+
+  // The shader's own: what is captured is a value that it has loaded.
+  const auto of_color = [&](const std::string& instruction) { return by_hand("%there = OpExtInst %vec4 %glsl " + instruction + "\n%product = OpFMul %vec4 %color %there\nOpStore %out %product\n", "%offset = OpConstantComposite %vec2 %half %half\n"); };
+  CheckBoth(Recipes("", on_sum("{opcode: GLSL.InterpolateAtSample, operands: [{capture: color}, {constant: 1}]}")), kColor, of_color("InterpolateAtSample %in %n1"), "an input that a pattern has found", 0);
+  CheckBoth(Recipes("", on_sum("{opcode: GLSL.InterpolateAtOffset, operands: [{capture: color}, {constant: 0.5}]}")), kColor, of_color("InterpolateAtOffset %in %offset"), "one number is an offset in both directions", 0);
+  CheckBoth(Recipes("", on_sum("{opcode: GLSL.InterpolateAtOffset, operands: [{capture: color}, {opcode: FMul, operands: [{capture: color, components: xy}, {constant: 0.1}]}]}")), kColor,
+            by_hand("%xy = OpVectorShuffle %vec2 %input %input 0 1\n%at = OpVectorTimesScalar %vec2 %xy %tenth\n%there = OpExtInst %vec4 %glsl InterpolateAtOffset %in %at\n%product = OpFMul %vec4 %color %there\nOpStore %out %product\n"), "an offset that is calculated", 0);
+  // Only some components, through pointers and structures. The whole vector is interpolated.
+  const std::string globals = "%block_type = OpTypeStruct %float %vec3\n%to_block = OpTypePointer Input %block_type\n%to_vec3 = OpTypePointer Input %vec3\n%to_float = OpTypePointer Input %float\n%block = OpVariable %to_block Input\n%index_type = OpTypePointer Input %int\n%index = OpVariable %index_type Input\n%list_type = OpTypeArray %vec4 %n2\n%to_list = OpTypePointer Input %list_type\n%list = OpVariable %to_list Input\n";
+  const std::string decorations = "OpDecorate %block_type Block\nOpDecorate %block Location 5\nOpDecorate %index Location 1\nOpDecorate %index Flat\nOpDecorate %list Location 8\n";
+  const std::string body = "%place = OpAccessChain %to_vec3 %block %n1\n%read = OpLoad %vec3 %place\n%zx = OpVectorShuffle %vec2 %read %read 2 0\n%half_zx = OpVectorTimesScalar %vec2 %zx %half\n%shown = OpVectorShuffle %vec4 %half_zx %half_zx 0 1 0 1\nOpStore %out %shown\n";
+  const std::string wanted = "%place = OpAccessChain %to_vec3 %block %n1\n%there = OpExtInst %vec3 %glsl InterpolateAtCentroid %place\n%shown = OpVectorShuffle %vec4 %there %there 2 0 2 0\nOpStore %out %shown\n";
+  const auto module = [&](const std::string& text) { return Added(text, globals, decorations, " %block %index %list"); };
+  const auto replaces = [](const std::string& operand, const std::string& components = "") { return At("opcode: FMul, capture: product, operands: [{capture: found}, {constant: 0.5}]", "        - {opcode: GLSL.InterpolateAtCentroid, operands: [{" + operand + "}]" + components + ", replace_captured: product}\n"); };
+  CheckBoth(Recipes("", replaces("capture: found")), module(body), by_hand(wanted, globals, decorations, " %block %index %list"), "components of a member of a block", 0);
+  const std::string find = "  - kind: apply_rule\n    name: find\n    rule: {match: {opcode: Load, operands: [{input: {location: 6}, capture: pointer}]}}\n";
+  CheckBoth(Recipes("", find + replaces("capture: pointer, components: zx")), module(body), by_hand(wanted, globals, decorations, " %block %index %list"), "a pointer to an input", 1);
+  const std::string one = "%place = OpAccessChain %to_float %block %n1 %n2\n%read = OpLoad %float %place\n%half_read = OpFMul %float %read %half\n%shown = OpCompositeConstruct %vec4 %half_read %half_read %half_read %half_read\nOpStore %out %shown\n";
+  const std::string wanted_one = "%place = OpAccessChain %to_vec3 %block %n1\n%there = OpExtInst %vec3 %glsl InterpolateAtCentroid %place\n%shown = OpVectorShuffle %vec4 %there %there 2 2 2 2\nOpStore %out %shown\n";
+  CheckBoth(Recipes("", replaces("capture: found")), module(one), by_hand(wanted_one, globals, decorations, " %block %index %list"), "a component that is loaded alone", 0);
+  CheckBoth(Recipes("", Replaced(find, "location: 6", "location: 6, components: z") + replaces("capture: pointer")), module(one), by_hand(wanted_one, globals, decorations, " %block %index %list"), "a pointer to a component", 1);
+  const std::string lone = "%place = OpAccessChain %to_float %block %n0\n%read = OpLoad %float %place\n%half_read = OpFMul %float %read %half\n%shown = OpCompositeConstruct %vec4 %half_read %half_read %half_read %half_read\nOpStore %out %shown\n";
+  CheckBoth(Recipes("", replaces("capture: found")), module(lone),
+            by_hand("%place = OpAccessChain %to_float %block %n0\n%there = OpExtInst %float %glsl InterpolateAtCentroid %place\n%shown = OpCompositeConstruct %vec4 %there %there %there %there\nOpStore %out %shown\n", globals, decorations, " %block %index %list"), "an input that is one number", 0);
+
+  const RecipeReport report = Patch(Recipes("", on_sum("{opcode: GLSL.InterpolateAtCentroid, operands: [{capture: color}]}")), Assemble(kColor), "the capability");
+  Check(std::ranges::contains(report.added_capabilities, "InterpolationFunction"), "the capability is reported");
+  // In a function, which gets values.
+  const std::string function = "  - kind: declare_function\n    name: there\n    params: [value]\n    return: {opcode: GLSL.InterpolateAtSample, operands: [{capture: value}, {constant: 1}]}\n";
+  CheckBoth(Recipes("", function + on_sum("{function: there, operands: [{capture: color}]}")), kColor, of_color("InterpolateAtSample %in %n1"), "in a function", 1);
+
+  // Like a calculation it has no effect of its own.
+  CheckError(Recipes("", At(kSumMatch, "        - {name: there, opcode: GLSL.InterpolateAtCentroid, operands: [{capture: color}]}\n")), Assemble(kColor), "emit replaces nothing: one needs replace_captured");
+
+  // What can't be interpolated.
+  const std::string nop = "        - {opcode: Nop}\n";
+  const auto fails = [&](const std::string& operand, const std::string& message, const std::string& text = kColor, const std::string& match = "opcode: FAdd, capture: sum") {
+    CheckError(Recipes("    textures: [{handle: lut}]\n    inputs: [{handle: position, built_in: FragCoord}, {handle: number, location: 3, comp_type: U32}, {handle: uv, location: 2, vector_size: 2}]\n", At(match, "        - {name: there, opcode: GLSL.InterpolateAtCentroid, operands: [" + operand + "]}\n" + nop)), Assemble(text), "can't emit 'GLSL.InterpolateAtCentroid': " + message);
+  };
+  fails("{handle: position}", "'position' is a built-in, only an input with a location can be interpolated at another place");
+  fails("{handle: number}", "'number' isn't a 32 bit float or a vector of them");
+  fails("{handle: lut}", "'lut' isn't an input");
+  fails("{handle: uv, components: xz}", "'uv' has 2 components and no 'z'");
+  fails("{constant: 1}", "operand 0 isn't an input");
+  fails("{capture: sum}", "'sum' isn't read from an input");
+  fails("{capture: target}", "'target' isn't read from an input", kColor, "opcode: Store, operands: [{output: {}, capture: target}]");
+  const std::string dynamic = "%i = OpLoad %int %index\n%to_vec4 = OpAccessChain %in_pointer %list %i\n%read = OpLoad %vec4 %to_vec4\n%product = OpFMul %vec4 %read %color\nOpStore %out %product\n";
+  fails("{capture: found}", "'found' is read with an index that isn't constant", module(dynamic), "opcode: FMul, operands: [{input: {}, capture: found}]");
+  const std::string mixed = "%place = OpAccessChain %to_float %block %n0\n%one = OpLoad %float %place\n%x = OpCompositeExtract %float %input 0\n%pair = OpCompositeConstruct %vec2 %one %x\n%product = OpVectorTimesScalar %vec2 %pair %half\n%shown = OpVectorShuffle %vec4 %product %product 0 1 0 1\nOpStore %out %shown\n";
+  fails("{capture: found}", "'found' is read from several inputs", module(mixed), "opcode: FMul, operands: [{capture: found}, {constant: 0.5}]");
+  fails("{capture: found}", "'found' is read from several inputs", module(Replaced(mixed, "%x = OpCompositeExtract %float %input 0\n", "%z = OpAccessChain %to_float %block %n1 %n2\n%x = OpLoad %float %z\n")), "opcode: FMul, operands: [{capture: found}, {constant: 0.5}]");
+  CheckError(Recipes("    required: false\n    inputs: [{handle: uv, location: 0, comp_type: U32}]\n", At(kSumMatch, "        - {name: there, opcode: GLSL.InterpolateAtCentroid, operands: [{handle: uv}]}\n" + nop)), Assemble(kColor), "can't emit 'GLSL.InterpolateAtCentroid': 'uv' wasn't added, its step didn't run");
+  const auto at = [&](const std::string& name, const std::string& where, const std::string& message) {
+    CheckError(Recipes("", At(kSumMatch, "        - {name: there, opcode: GLSL.InterpolateAt" + name + ", operands: [{capture: color}" + where + "]}\n" + nop)), Assemble(kColor), message);
+  };
+  const std::string own = "opcode: FAdd, capture: sum, operands: [{capture: color}]";
+  const auto at_input = [&](const std::string& name, const std::string& where, const std::string& message) {
+    CheckError(Recipes("", At(own, "        - {name: there, opcode: GLSL.InterpolateAt" + name + ", operands: [{capture: color}, " + where + "]}\n" + nop)), Assemble(kColor), "can't emit 'GLSL.InterpolateAt" + name + "': " + message);
+  };
+  at_input("Sample", "{capture: color, components: x}", "operand 1 has the wrong type");
+  at_input("Sample", "{constant: [1, 2]}", "operand 1 has 2 components, not 1");
+  at_input("Offset", "{constant: [1, 2], component_type: I32}", "operand 1 has the wrong type");
+  at_input("Offset", "{capture: color}", "operand 1 has 4 components, not 2");
+  at("Centroid", ", {constant: 1}", "'GLSL.InterpolateAtCentroid' has 1 operands, not 2");
+  at("Offset", "", "'GLSL.InterpolateAtOffset' has 2 operands, not 1");
+  CheckError(Recipes("", At("opcode: Label", "        - {name: there, opcode: GLSL.InterpolateAtCentroid, operands: [{constant: 1}]}\n" + nop)), Assemble(Stage("Vertex")), "can't emit 'GLSL.InterpolateAtCentroid': only a pixel shader has interpolated inputs");
+}
+
 // ── Discarding ──────────────────────────────────────────────────────────────
 
 void CheckKill() {
@@ -551,6 +633,7 @@ int main(int argc, char** argv) {
   CheckStores();
   CheckCaptured();
   CheckReads();
+  CheckInterpolation();
   CheckKill();
   CheckWays();
   CheckDepth();

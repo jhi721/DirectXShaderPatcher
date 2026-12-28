@@ -202,6 +202,7 @@ the instruction is made where the replaced value was. `ImageSampleExplicitLod` w
 | `MinLod` | `shaderResourceMinLod` | `MinLod` |
 | a UAV with the format `Unknown` | `shaderStorageImageReadWithoutFormat`, `shaderStorageImageWriteWithoutFormat` | `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
 | a UAV with samples | `shaderStorageImageMultisample` | `StorageImageMultisample` |
+| `GLSL.InterpolateAtCentroid`, `GLSL.InterpolateAtSample`, `GLSL.InterpolateAtOffset` | `sampleRateShading` | `InterpolationFunction` |
 | `AtomicExchange` on `R32f` | `shaderImageFloat32Atomics` | - |
 | `AtomicExchange` on floats in a buffer of the shader, or in its shared memory | `shaderBufferFloat32Atomics`, `shaderSharedFloat32Atomics` | - |
 | atomics on a `TypedBuffer` | the format feature `STORAGE_TEXEL_BUFFER_ATOMIC` | - |

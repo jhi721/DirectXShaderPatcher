@@ -481,6 +481,48 @@ void AddInterface(std::vector<Row>& rows) {
           if (backend == Backend::Sm5) Check(Disassemble(report.output_bytes).contains("dcl_input_ps linear centroid"), "7: the SM5 input is a centroid");
         }, "vertex_wide"});
   }
+  // Where in the pixel an input is asked for, here half a pixel to the left and 7 / 16 down. With one sample the others are the center.
+  // WARP takes the w of the center for all of them, so these inputs have no perspective or a w of 1.
+  const auto moved = [](const Pixel& pixel) {
+    const std::vector<Four> all = AllOf(ExtraOf);
+    return pixel.fragment.Mix(std::span<const Four, 3>(all.data() + (pixel.fragment.primitive * 3), 3), FragmentAt(AllOf(Corner), pixel.fragment.primitive, pixel.fragment.x, pixel.fragment.y + 0.9375).screen);
+  };
+  const auto eval6 = [](const std::string& opcode, const std::string& input, const std::vector<std::string>& more, const std::vector<std::string>& shown = {"e0", "e1", "e2", "e3"}) {
+    std::string text;
+    for (int i = 0; i < 4; ++i) {
+      std::vector<std::string> operands = {Int(1, input), Int(2, "0"), Int(3, std::to_string(i))};
+      operands.insert(operands.end(), more.begin(), more.end());
+      text += Op(opcode, "F32", std::format("e{}", i), operands);
+    }
+    return text + Show6(shown);
+  };
+  const std::string extra5 = "    inputs: [{handle: extra, semantic_name: TEXCOORD, semantic_index: 5, interpolation: linear_noperspective}]\n";
+  const std::string extra6 = "    inputs: [{handle: extra, semantic_name: TEXCOORD, semantic_index: 5, interp_mode: linear_noperspective}]\n";
+  const std::string extra = "    inputs: [{handle: extra, location: 5, interp_mode: linear_noperspective}]\n";
+  rows.push_back({"7 an added input, off the center", "plain",
+      Recipe(Add(kShown5 + extra5) + Rule(kLastReturn, "", I("eval_snapped", {Out("shown"), Input("extra"), "{type: immediate32, immediates_i32: [-8, 7, 0, 0]}"}))),
+      Recipe(Add(kShown6 + extra6) + Rule("before", kRet6, eval6("EvalSnapped", "extra", {Int(4, "-8"), Int(5, "7")}))),
+      Recipe(Add(kShown + extra) + Rule("before", kReturn, Show("{opcode: GLSL.InterpolateAtOffset, operands: [{handle: extra}, {constant: [-0.5, 0.4375]}]}"))),
+      [=](const Pixel& pixel) { return Written{pixel.color * kTint, moved(pixel)}; }, {}, {}, {}, "vertex_wide"});
+  rows.push_back({"7 the shader's input, off the center", "dithered",
+      Recipe(Add(kShown5) + Rule("replace", "[{opcode: mul, capture: itself, operands: [{any: true}, {type: input, capture: color}]}]", I("eval_snapped", {Out("shown"), Capture("color"), "{type: immediate32, immediates_i32: [-8, 7, 0, 0]}"}) + kItself)),
+      Recipe(Add(kShown6) + Rule("before", kRet6, eval6("EvalSnapped", "0", {Int(4, "-8"), Int(5, "7")}, {"e0", "e1", "e0", "e0"}))),
+      Recipe(Add(kShown) + Rule("after", "{opcode: FMul, operands: [{input: {location: 0}, capture: color}]}", Show("{opcode: GLSL.InterpolateAtOffset, operands: [{capture: color}, {constant: [-0.5, 0.4375]}], components: xyxx}"))),
+      [](const Pixel& pixel) {
+        const double x = static_cast<double>(pixel.fragment.x) / kSize;
+        const auto drawn = Original("dithered", pixel).target0;
+        return Written{drawn, drawn ? std::optional(Four{x, (pixel.fragment.y + 0.9375) / kSize, x, x}) : std::nullopt};
+      }, {}, {}, {}, "vertex_dither"});
+  for (const bool centroid : {true, false}) {
+    rows.push_back({centroid ? "7 an added input, at the centroid" : "7 an added input, at a sample", "plain",
+        Recipe(Add(kShown5 + extra5) + Rule(kLastReturn, "", centroid ? I("eval_centroid", {Out("shown"), Input("extra")}) : I("eval_sample_index", {Out("shown"), Input("extra"), "{type: immediate32, immediates_i32: [0]}"}))),
+        Recipe(Add(kShown6 + extra6) + Rule("before", kRet6, centroid ? eval6("EvalCentroid", "extra", {}) : eval6("EvalSampleIndex", "extra", {Int(4, "0")}))),
+        Recipe(Add(kShown + extra) + Rule("before", kReturn, Show(centroid ? "{opcode: GLSL.InterpolateAtCentroid, operands: [{handle: extra}]}" : "{opcode: GLSL.InterpolateAtSample, operands: [{handle: extra}, {constant: 0}]}"))),
+        [](const Pixel& pixel) {
+          const std::vector<Four> all = AllOf(ExtraOf);
+          return Written{pixel.color * kTint, pixel.fragment.Mix(std::span<const Four, 3>(all.data() + (pixel.fragment.primitive * 3), 3), pixel.fragment.screen)};
+        }, {}, {}, {}, "vertex_wide"});
+  }
   rows.push_back({"7 inputs with a system value", "plain",
       Recipe(Add(kShown5 + "    temps: [front]\n    inputs: [{handle: primitive, semantic_name: SV_PrimitiveID}, {handle: is_front, semantic_name: SV_IsFrontFace}, {handle: sample, semantic_name: SV_SampleIndex}]\n") + Rule(kLastReturn, "",
           I("utof", {Out("shown", "x"), Input("primitive", "xxxx")}) + I("and", {Out("shown", "y"), Input("is_front", "xxxx"), U("1065353216")}) + I("utof", {Out("shown", "z"), Input("sample", "xxxx")}) + I("mov", {Out("shown", "w"), F("1")}))),
@@ -499,15 +541,15 @@ void AddInterface(std::vector<Row>& rows) {
       [](const Pixel& pixel) { return Written{pixel.color * kTint, Four{pixel.fragment.x + 0.5, pixel.fragment.y + 0.5, pixel.fragment.depth, pixel.fragment.w}}; }, {}, {}, {}, "vertex_last"});
 
   // The vertex shader has a recipe of its own, for an output that the pixel shader gets.
-  const std::string extra = "[{handle: extra, semantic_name: TEXCOORD, semantic_index: 5}]\n";
+  const std::string passes = "[{handle: extra, semantic_name: TEXCOORD, semantic_index: 5}]\n";
   Row passed{"8 a vertex shader's output", "plain",
-      Recipe(Add(kShown5 + "    inputs: " + extra) + Rule(kLastReturn, "", I("mov", {Out("shown"), Input("extra")}))),
-      Recipe(Add(kShown6 + "    inputs: " + extra) + Rule("before", kRet6, Load6("a", "extra", 0) + Load6("b", "extra", 1) + Load6("c", "extra", 2) + Load6("d", "extra", 3) + Show6({"a", "b", "c", "d"}))),
+      Recipe(Add(kShown5 + "    inputs: " + passes) + Rule(kLastReturn, "", I("mov", {Out("shown"), Input("extra")}))),
+      Recipe(Add(kShown6 + "    inputs: " + passes) + Rule("before", kRet6, Load6("a", "extra", 0) + Load6("b", "extra", 1) + Load6("c", "extra", 2) + Load6("d", "extra", 3) + Show6({"a", "b", "c", "d"}))),
       Recipe(Add(kShown + "    inputs: [{handle: extra, location: 5}]\n") + Rule("before", kReturn, Show("{handle: extra}"))),
       [](const Pixel& pixel) { return Written{pixel.color * kTint, All(pixel.extra[0])}; }};
   passed.vertex_recipes = {
-      Recipe(Add("    update_metadata: true\n    outputs: " + extra) + Rule(kLastReturn, "", I("utof", {Out("extra"), Operand("input", "immediates_u32: [0]", "swizzle", "xxxx")}))),
-      Recipe(Add("    outputs: " + extra) + Rule("before", kRet6, Load6("id", "0", 0, "I32") + Op("uitofp", "F32", "number", {Of(0, "id")}) + Store6("extra", 0, Of(4, "number")) + Store6("extra", 1, Of(4, "number")) + Store6("extra", 2, Of(4, "number")) + Store6("extra", 3, Of(4, "number")))),
+      Recipe(Add("    update_metadata: true\n    outputs: " + passes) + Rule(kLastReturn, "", I("utof", {Out("extra"), Operand("input", "immediates_u32: [0]", "swizzle", "xxxx")}))),
+      Recipe(Add("    outputs: " + passes) + Rule("before", kRet6, Load6("id", "0", 0, "I32") + Op("uitofp", "F32", "number", {Of(0, "id")}) + Store6("extra", 0, Of(4, "number")) + Store6("extra", 1, Of(4, "number")) + Store6("extra", 2, Of(4, "number")) + Store6("extra", 3, Of(4, "number")))),
       Recipe(Add("    inputs: [{handle: id, built_in: VertexIndex}]\n    outputs: [{handle: extra, location: 5}]\n") + Rule("before", kReturn, E("name: number, opcode: ConvertUToF, result_component_type: F32, operands: [{opcode: Bitcast, result_component_type: U32, operands: [{handle: id}]}]") + E("opcode: StoreOutput, operands: [{handle: extra}, {capture: number}]")))};
   rows.push_back(std::move(passed));
 

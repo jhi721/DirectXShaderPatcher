@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,7 @@ struct Value {
 struct World {
   /// @brief The numbers of an input variable, as many as its type has.
   std::function<std::vector<double>(const dxp::spirv::ShaderProgram& program, uint32_t variable)> input;
+  std::array<double, 2> offset = {};  ///< In pixels from the center: where `input` is asked for them.
   /// @brief What an instruction that only reads or asks an image gets: `access` has the numbers of its operands after the
   /// image, see AccessOf(). The image and the sampler are PlaceOf() theirs.
   std::function<std::vector<double>(uint32_t opcode, uint32_t image, uint32_t sampler, const std::vector<double>& access)> image;
@@ -169,6 +171,33 @@ class Interpreter {
     std::vector<double> access = AccessOf(it, mask);
     access.erase(access.begin());
     return Given(world_->image(it.opcode, image.path.empty() ? number : image.path[0], image.path.empty() ? number : image.path[1], access), it.type);
+  }
+
+  /// @brief An input at another place. The world's pixels have one sample, their center. Without a world each place has other
+  /// made up numbers.
+  Value Interpolate(const Instruction& it) {
+    const Value& pointer = values_.at(it.operands[0]);
+    const uint32_t type = TypeOf(TypeOf(pointer.variable).type).operands[1];
+    if (TypeOf(pointer.variable).operands[0] != SpvStorageClassInput) Fail("only an input is interpolated");
+    std::vector<double> at;
+    if (it.operands.size() > 1) {
+      const Value& operand = values_.at(it.operands[1]);
+      if (operand.parts.empty()) at.push_back(operand.number);
+      for (const Value& part : operand.parts) at.push_back(part.number);
+    }
+    Value whole;
+    if (world_ != nullptr) {
+      if (it.opcode == (dxp::spirv::kGlsl | GLSLstd450InterpolateAtOffset)) world_->offset = {at.at(0), at.at(1)};
+      whole = Given(world_->input(program_, pointer.variable), type);
+      world_->offset = {};
+    } else {
+      uint32_t hash = (it.opcode * 31) + program_.FindDecoration(pointer.variable, SpvDecorationLocation).value_or(0);
+      for (const double number : at) hash = (hash * 31) + static_cast<uint32_t>(static_cast<int32_t>(number * 16.0));
+      whole = Make(type, true, hash);
+    }
+    const Value* part = &whole;
+    for (const uint32_t index : pointer.path) part = &part->parts.at(index);
+    return *part;
   }
 
   Value& At(const Value& pointer) {
@@ -996,6 +1025,10 @@ class Interpreter {
     switch (it.opcode) {
       case SpvOpLoad:
         return Load(it);
+      case dxp::spirv::kGlsl | GLSLstd450InterpolateAtCentroid:
+      case dxp::spirv::kGlsl | GLSLstd450InterpolateAtSample:
+      case dxp::spirv::kGlsl | GLSLstd450InterpolateAtOffset:
+        return Interpolate(it);
       case SpvOpCopyObject:
         return value(0);
       case SpvOpAccessChain:

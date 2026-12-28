@@ -464,6 +464,33 @@ emit: [{ opcode: StoreOutput, operands: [{ capture: position, components: w }, {
   that changes the shader's own value with `replace_captured` leaves the promise in: use `StoreOutput` when the new
   depth can break it. With `EarlyFragmentTests` a written depth does nothing, so that is an error.
 
+#### An input at another place in the pixel
+
+```yaml
+- kind: add_resource
+  name: add
+  inputs: [{ handle: uv, location: 1, vector_size: 2 }]
+- kind: apply_rule
+  name: at_the_sample
+  rule:
+    match: { opcode: FMul, capture: product, operands: [{ input: { location: 0 }, capture: color }] }
+    emit:
+      - { name: there, opcode: GLSL.InterpolateAtOffset, operands: [{ handle: uv }, { constant: [0.25, -0.25] }] }
+      - { name: color_there, opcode: GLSL.InterpolateAtCentroid, operands: [{ capture: color }] }
+      - { opcode: FMul, operands: [{ capture: color_there }, { capture: there, components: x }], replace_captured: product }
+```
+
+`GLSL.InterpolateAtCentroid`, `GLSL.InterpolateAtSample` and `GLSL.InterpolateAtOffset` are HLSL's `EvaluateAttributeCentroid`,
+`EvaluateAttributeAtSample` and `EvaluateAttributeSnapped`, for pixel shaders.
+
+- The input is the `handle` of an added one, or the `capture` of a value that is read from one, or of a pointer to one. It has a
+  location and 32 bit floats: a built-in as `FragCoord` can't be used. `components` picks some of its components.
+- The sample is an integer. The offset is two floats, in pixels from the center, y down. An integer of D3D's is
+  1/16 of a pixel, so divide it by 16. Vulkan's devices only have to take offsets from -0.5 to 0.4375, D3D's
+  range: `minInterpolationOffset` and `maxInterpolationOffset` are the limits.
+- They add the capability `InterpolationFunction`, for which the device needs the feature `sampleRateShading`. The
+  shader still runs once per pixel.
+
 #### Discarding a pixel
 
 ```yaml

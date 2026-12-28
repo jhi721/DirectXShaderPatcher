@@ -372,6 +372,8 @@ bool CanEmit(const std::string& op) {
 void TestCoverage(const std::filesystem::path& docs) {
   std::set<std::string> tested;
   for (const Case& test : Cases()) tested.insert(test.op);
+  // They read an input: spirv_interface_test has these.
+  tested.insert({"GLSL.InterpolateAtCentroid", "GLSL.InterpolateAtSample", "GLSL.InterpolateAtOffset"});
   for (const InstructionInfo& info : dxp::spirv::GetInstructionInfos()) {
     const std::string name(info.name);
     // Reads of a resource aren't arithmetic, and have tests of their own.

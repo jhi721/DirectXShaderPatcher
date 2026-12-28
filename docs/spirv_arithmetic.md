@@ -67,6 +67,9 @@ aren't the same.
 | `deriv_rtx_coarse`, `deriv_rty_coarse` | `DerivCoarseX`, `DerivCoarseY` | `DPdxCoarse(a)`, `DPdyCoarse(a)` | Pixel shaders only, as all of these. Adds the capability `DerivativeControl` |
 | `deriv_rtx_fine`, `deriv_rty_fine` | `DerivFineX`, `DerivFineY` | `DPdxFine(a)`, `DPdyFine(a)` | The same |
 | `deriv_rtx`, `deriv_rty` | - | `DPdx(a)`, `DPdy(a)` | The driver chooses coarse or fine. HLSL's `ddx` is coarse in SM5 and DXIL |
+| `eval_centroid` | `EvalCentroid` | `GLSL.InterpolateAtCentroid(input)` | Pixel shaders only. All three read an [input](spirv_recipe_schema.md#an-input-at-another-place-in-the-pixel), not a value |
+| `eval_sample_index` | `EvalSampleIndex` | `GLSL.InterpolateAtSample(input, sample)` | |
+| `eval_snapped` | `EvalSnapped` | `GLSL.InterpolateAtOffset(input, offset)` | The offset has floats in pixels, D3D's has integers in 1/16 of a pixel |
 | - | `Dot2AddHalf` | `FAdd(FConvert(Dot(a, b)), c)` | The module needs the 16 bit float |
 
 ## Integers
@@ -234,6 +237,5 @@ They are one instruction in SPIR-V, so shaders have them and recipes can make th
 | SM5 | DXIL | SPIR-V recipe | Why |
 |---|---|---|---|
 | - | `WaveMatch`, `WaveMultiPrefixOp` | - | Only an extension has them, `SPV_NV_shader_subgroup_partitioned` or `SPV_EXT_shader_subgroup_partitioned`. Which one depends on what the game's device was created with, and a recipe can't know that |
-| `eval_*` | `EvalCentroid`, `EvalSnapped`, `EvalSampleIndex` | - | Reads of an input, not of a value |
 | - | matrices, linear algebra | - | Values of a recipe are numbers and vectors. Take the columns of a matrix one by one |
 | - | `alloca`, `load`, `store`, `getelementptr`, `phi`, `extractvalue` | - | A named emit is the variable, and patterns are followed through these |

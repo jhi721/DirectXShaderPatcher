@@ -268,7 +268,7 @@ size_t CountPlainOperands(const EmitOperand& value) {
   return static_cast<size_t>(std::ranges::count_if(value.operands, [](const EmitOperand& operand) { return !operand.image_operand; }));
 }
 
-/// @brief Instructions that do something besides making a value, or whose value depends on when they run. Those without one can
+/// @brief Instructions that do something besides making a value, that take a pointer, or whose value depends on when they run. Those without one can
 /// only be an entry of `emit`. Images are in kImageInstructions too, which has their operands.
 struct Effect {
   std::string_view op;
@@ -282,6 +282,7 @@ struct Effect {
 std::expected<EmittedValue, std::string> EmitLoadOutput(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitStoreOutput(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitKill(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitInterpolate(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitImage(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitLoad(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitStore(const EmitOperand& value, const EmitContext& ctx);
@@ -297,6 +298,9 @@ constexpr Effect kEffects[] = {
     {.op = "Kill", .operands = 1, .make = EmitKill},
     {.op = "LoadOutput", .operands = 1, .has_value = true, .make = EmitLoadOutput},
     {.op = "StoreOutput", .operands = 2, .make = EmitStoreOutput},
+    {.op = "GLSL.InterpolateAtCentroid", .operands = 1, .has_value = true, .only_reads = true, .make = EmitInterpolate},
+    {.op = "GLSL.InterpolateAtSample", .operands = 2, .has_value = true, .only_reads = true, .make = EmitInterpolate},
+    {.op = "GLSL.InterpolateAtOffset", .operands = 2, .has_value = true, .only_reads = true, .make = EmitInterpolate},
     {.op = "ImageRead", .has_value = true, .make = EmitImage},
     {.op = "ImageWrite", .make = EmitImage},
     {.op = "RawBufferLoad", .operands = 2, .optional = 1, .has_value = true, .only_reads = true, .make = EmitLoad},
@@ -1440,20 +1444,22 @@ std::expected<EmittedValue, std::string> EmitBarrier(const EmitOperand& value, c
   return EmittedValue{};
 }
 
-/// @brief What the first operand of LoadOutput and StoreOutput names: an added output, or one that a pattern has found.
-struct OutputPlace {
+/// @brief An input or output, or a part of one, that the first operand of an instruction names.
+struct InterfacePlace {
   uint32_t pointer = 0;
   std::vector<uint32_t> path;  ///< From there to the number or vector.
   uint32_t variable = 0;       ///< 0 when it isn't known, in a function that gets the pointer.
+  uint32_t storage = SpvStorageClassOutput;
   Shape shape;
   std::vector<uint32_t> components;  ///< Those that are read or written.
 };
 
-std::expected<OutputPlace, std::string> FindOutput(const EmitOperand& output, const EmitContext& ctx) {
+/// @brief An added output, or one that a pattern has found.
+std::expected<InterfacePlace, std::string> FindOutput(const EmitOperand& output, const EmitContext& ctx) {
   const ShaderProgram& program = ctx.program;
   const std::string& name = output.handle.empty() ? output.capture : output.handle;
   if (name.empty()) return std::unexpected("operand 0 isn't an output");
-  OutputPlace place;
+  InterfacePlace place;
   uint32_t type = 0;
   if (!output.handle.empty()) {
     const auto resource = FindAdded(name, ctx);
@@ -1483,17 +1489,98 @@ std::expected<OutputPlace, std::string> FindOutput(const EmitOperand& output, co
   return place;
 }
 
-/// @brief A pointer to the output, or to one component of it.
-uint32_t PointTo(const OutputPlace& output, std::optional<uint32_t> component, const EmitContext& ctx) {
+/// @brief A pointer to the place, or to one component of it.
+uint32_t PointTo(const InterfacePlace& place, std::optional<uint32_t> component, const EmitContext& ctx) {
   ShaderProgram& program = ctx.program;
-  std::vector<uint32_t> path = output.path;
+  std::vector<uint32_t> path = place.path;
   if (component) path.push_back(*component);
-  if (path.empty()) return output.pointer;
+  if (path.empty()) return place.pointer;
   const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
-  std::vector<uint32_t> operands = {output.pointer};
+  std::vector<uint32_t> operands = {place.pointer};
   for (const uint32_t index : path) operands.push_back(program.AddConstant(number, index));
-  const uint32_t type = component ? output.shape.scalar : program.AddVectorType(output.shape.scalar, output.shape.count);
-  return program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {SpvStorageClassOutput, type}), std::move(operands), ctx.owner);
+  const uint32_t type = component ? place.shape.scalar : program.AddVectorType(place.shape.scalar, place.shape.count);
+  return program.Insert(ctx.before, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {place.storage, type}), std::move(operands), ctx.owner);
+}
+
+/// @brief An added input, or the one that a captured value is read from or a captured pointer points to.
+std::expected<InterfacePlace, std::string> FindInput(const EmitOperand& input, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  const std::string& name = input.handle.empty() ? input.capture : input.handle;
+  if (name.empty()) return std::unexpected("operand 0 isn't an input");
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}' {}", name, reason)); };
+  const auto is_pointer = [&](const Component& value) {
+    const auto part = program.FindVariable(program.Trace(value));
+    return part && !part->loaded;
+  };
+  std::vector<Component> components;
+  if (!input.handle.empty()) {
+    const auto resource = FindAdded(name, ctx);
+    if (!resource) return std::unexpected(resource.error());
+    if ((*resource)->binding_class != BindingClass::Input) return fail("isn't an input");
+    components.push_back({(*resource)->variable});
+  } else if (const auto pointer = ctx.resolve_pointer(name); pointer && is_pointer(*pointer)) {
+    components.push_back(*pointer);
+  } else {
+    auto value = ctx.resolve(name);
+    if (!value) return std::unexpected(value.error());
+    components = std::move(value->components);
+  }
+  InterfacePlace place{.storage = SpvStorageClassInput};
+  uint32_t type = 0;
+  for (const Component& component : components) {
+    const Component traced = program.Trace(component);
+    const auto part = program.FindVariable(traced);
+    const auto found = FindInterface(program, traced);
+    if (!part || !found || found->output) return fail("isn't read from an input");
+    if (!found->built_in.empty()) return fail("is a built-in, only an input with a location can be interpolated at another place");
+    if (!part->exact) return fail("is read with an index that isn't constant");
+    const uint32_t whole = FindDeclaration(program, program.Instructions()[program.FindDefinition(part->variable)].type)->operands[1];
+    std::vector<uint32_t> path = part->path;
+    path.insert(path.end(), part->inside.begin(), part->inside.end());
+    // The vector is interpolated, not each of its components.
+    const auto shape = program.ShapeOf(program.TypeAt(whole, path));
+    const bool in_vector = !path.empty() && program.ShapeOf(program.TypeAt(whole, std::span(path).first(path.size() - 1)));
+    for (uint32_t i = 0; i < (shape ? shape->count : 1); ++i) place.components.push_back(in_vector ? path.back() : i);
+    if (in_vector) path.pop_back();
+    if (place.pointer != 0 && (place.pointer != part->variable || place.path != path)) return fail("is read from several inputs");
+    place.pointer = place.variable = part->variable;
+    place.path = std::move(path);
+    type = program.TypeAt(whole, place.path);
+  }
+  const auto shape = program.ShapeOf(type);
+  if (!shape || program.ScalarType(shape->scalar) != ComponentType::F32) return fail("isn't a 32 bit float or a vector of them");
+  place.shape = *shape;
+  if (input.components.empty()) return place;
+  std::vector<uint32_t> picked;
+  for (const char component : input.components) {
+    const size_t index = std::string_view("xyzw").find(component);
+    if (index >= place.components.size()) return fail(std::format("has {} components and no '{}'", place.components.size(), component));
+    picked.push_back(place.components[index]);
+  }
+  place.components = std::move(picked);
+  return place;
+}
+
+std::expected<EmittedValue, std::string> EmitInterpolate(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  if (!program.IsPixelShader()) return fail("only a pixel shader has interpolated inputs");
+  const auto input = FindInput(value.operands[0], ctx);
+  if (!input) return fail(input.error());
+  const uint32_t opcode = FindInstructionInfo(value.opcode)->opcode;
+  std::vector<uint32_t> operands;
+  if (value.operands.size() == 2) {
+    const bool is_offset = opcode == (kGlsl | GLSLstd450InterpolateAtOffset);
+    const auto at = EmitNumbers(value, 1, is_offset, is_offset ? 2 : 1, false, ctx);
+    if (!at) return std::unexpected(at.error());
+    operands.push_back(*at);
+  }
+  operands.insert(operands.begin(), PointTo(*input, std::nullopt, ctx));
+  program.AddCapability(SpvCapabilityInterpolationFunction);
+  const uint32_t id = program.Insert(ctx.before, opcode, program.AddVectorType(input->shape.scalar, input->shape.count), std::move(operands), ctx.owner);
+  EmittedValue interpolated{.scalar = input->shape.scalar};
+  for (const uint32_t component : input->components) interpolated.components.push_back(program.ComponentOf(id, component));
+  return interpolated;
 }
 
 /// @brief An execution mode can promise the depth test what a pixel shader writes to FragDepth. It's only there to make the
