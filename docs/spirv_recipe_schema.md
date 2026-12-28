@@ -290,6 +290,8 @@ The matched instruction can be one without a result: a `Store`, an `ImageWrite`,
 - The entries of `emit` stay in order, and no access to memory gets between them and the
   matched instruction. A rule with `before` or `after`, or with an effect, is never moved:
   when something it needs isn't known there, that's an error.
+- An instruction of a group (`GroupNonUniform*`) calculates from the invocations that run it at the same
+  time. So it also stays at the matched instruction, with `replace` too.
 - What is put into a function runs in all of its calls. A rule that needs what a certain
   call passes has to match in all of them, with `match_all`, and then changes the function
   once. Otherwise it is an error.

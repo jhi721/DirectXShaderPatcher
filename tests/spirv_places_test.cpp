@@ -330,6 +330,14 @@ void CheckFunctions() {
   const std::string act = Placed("replace", Match(one, "[{function: act}]"));
   CheckError(act.substr(0, act.find("  - kind")) + "  - {kind: declare_function, name: act, params: [], emit: [{op: Nop}]}\n" + act.substr(act.find("  - kind")), module, shared);
 
+  // What is calculated from a group of invocations stays where the matched value is, too.
+  const std::string group = "[{op: GroupNonUniformFAdd, group_operation: reduce, operands: [{capture: y}], replace_captured: y}]";
+  const std::string calling = Placed("replace", Match(one, "[{function: total, operands: [{capture: y}], replace_captured: y}]"));
+  const std::string total = "  - {kind: declare_function, name: total, params: [v], return: {op: GroupNonUniformFAdd, group_operation: reduce, operands: [{capture: v}]}}\n";
+  CheckError(Placed("replace", Match(one, group)), Assemble(Calls(curves), SPV_ENV_UNIVERSAL_1_6), shared);
+  CheckError(calling.substr(0, calling.find("  - kind")) + total + calling.substr(calling.find("  - kind")), Assemble(Calls(curves), SPV_ENV_UNIVERSAL_1_6), shared);
+  CheckOrder(Placed("replace", Match(sum, group)), Assemble(Calls(Replaced(curves, "OpFMul", "OpFAdd")), SPV_ENV_UNIVERSAL_1_6), "GLSL.FAbs VectorShuffle GroupNonUniformFAdd ReturnValue", "a group's value in all of the calls", 2);
+
   // Each of the calls passes another number, which the function's one instruction can't have.
   const std::string scale = "%scale_type = OpTypeFunction %vec4 %vec4 %float\n%scale = OpFunction %vec4 None %scale_type\n%scale_x = OpFunctionParameter %vec4\n%scale_s = OpFunctionParameter %float\n%scale_entry = OpLabel\n%scale_y = OpVectorTimesScalar %vec4 %scale_x %scale_s\nOpReturnValue %scale_y\nOpFunctionEnd\n";
   const Bytes scales = Assemble(Module(Color("%a = OpFunctionCall %vec4 %scale %color %f2\n%b = OpFunctionCall %vec4 %scale %color %half\nOpStore %out %a\nOpStore %out1 %b\n"), "", "%vec4", scale));
@@ -383,12 +391,26 @@ OpFunctionEnd
       });
     }
   }
+  const std::string group = "[{op: GroupNonUniformFAdd, group_operation: reduce, operands: [{capture: color}], replace_captured: clamped}]";
+  CheckOrder(Placed("replace", Match(clamp, group)), Assemble(Module(calls, "", "%vec4", functions), SPV_ENV_UNIVERSAL_1_6), "GLSL.FClamp GroupNonUniformFAdd", "a group's value that feeds the output", 2);
 }
 
 // ── Modules of compilers ────────────────────────────────────────────────────
 
+/// @brief Whether the interpreter knows all of the module: other stages and accesses to buffers it doesn't.
+bool CanDraw(const Bytes& module) {
+  const auto program = ShaderProgram::FromBytes(module);
+  try {
+    Interpreter(*program, 3).Run();
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 void CheckCompilers(const std::filesystem::path& folder) {
   size_t modules = 0;
+  size_t drawn = 0;
   for (const auto& entry : std::filesystem::directory_iterator(folder)) {
     if (entry.path().extension() != ".spvasm") continue;
     const std::string what = entry.path().filename().string();
@@ -402,7 +424,10 @@ void CheckCompilers(const std::filesystem::path& folder) {
       if (!end) continue;
       CheckValid(end->output_bytes, what);
       Check(Order(end->output_bytes).contains("Nop Return "), what + ": it is before the end");
-      Check(Draw(module, 3) == Draw(end->output_bytes, 3), what + ": the pixels stay");
+      if (CanDraw(module)) {
+        ++drawn;
+        Check(Draw(module, 3) == Draw(end->output_bytes, 3), what + ": the pixels stay");
+      }
       for (const std::string op : {"Store", "Load", "Label", "FunctionCall", "Phi"}) {
         const auto after = Run(Placed("after", Match("{op: " + op + "}")), module);
         Check(after.has_value(), what + " after " + op + ": " + (after ? "" : after.error()));
@@ -411,6 +436,7 @@ void CheckCompilers(const std::filesystem::path& folder) {
     }
   }
   Check(modules > 20, std::format("{} modules of compilers are valid", modules));
+  Check(drawn > 20, std::format("{} modules of compilers are drawn", drawn));
 }
 
 // Broken modules may be changed or not, but there is always an end, and an error has a message.

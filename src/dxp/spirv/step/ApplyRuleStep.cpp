@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "dxp/spirv/InstructionInfo.hpp"
 #include "dxp/spirv/step/ApplyRuleStep_impl.hpp"
 #include "dxp/spirv/step/common/Emit.hpp"
 #include "dxp/spirv/step/common/Match.hpp"
@@ -45,12 +46,14 @@ void CollectCaptures(const EmitValue& value, std::vector<std::string>& names) {
   for (const EmitValue& operand : value.operands) CollectCaptures(operand, names);
 }
 
-/// @brief As EmitHasEffect, for the functions whose steps ran.
-bool HasEffect(const EmitValue& value, const ExecutionContext& ctx) {
-  const auto has_effect = [&](const EmitValue& other) { return HasEffect(other, ctx); };
-  if (EmitHasEffect(value, {}) || std::ranges::any_of(value.operands, has_effect)) return true;
+/// @brief Whether it matters where a value is made: it has an effect, or is calculated from the invocations that run it at the
+/// same time, which are others in a branch than after it. Also looks into the functions whose steps ran.
+bool DependsOnPlace(const EmitValue& value, const ExecutionContext& ctx) {
+  const auto depends = [&](const EmitValue& other) { return DependsOnPlace(other, ctx); };
+  const InstructionInfo* info = FindInstructionInfo(value.op);
+  if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || std::ranges::any_of(value.operands, depends)) return true;
   const auto function = ctx.functions.find(value.function);
-  return function != ctx.functions.end() && (has_effect(function->second->result) || std::ranges::any_of(function->second->emit, has_effect));
+  return function != ctx.functions.end() && (depends(function->second->result) || std::ranges::any_of(function->second->emit, depends));
 }
 
 /// @brief Whether the instruction is in the function of an entry point, which nothing can call.
@@ -89,9 +92,9 @@ class Rewrite {
       : ctx_(ctx), program_(ctx.program), rule_(step.rule), rewrite_mode_(step.rewrite_mode), matches_(matches), match_(matches[0]), flow_(flow), exact_(exact), owner_(owner) {}
 
   /// @brief Whether the emit goes next to the matched instruction and nowhere else. The place of a value that only replaces
-  /// another one doesn't matter, so that one goes where everything it needs is known.
+  /// another one mostly doesn't matter, so that one goes where everything it needs is known.
   static bool IsExact(const ApplyRuleStep& step, const ExecutionContext& ctx) {
-    return step.rewrite_mode != RewriteKind::Replace || std::ranges::any_of(step.rule.emit, [&](const EmitPattern& pattern) { return HasEffect(pattern, ctx); });
+    return step.rewrite_mode != RewriteKind::Replace || std::ranges::any_of(step.rule.emit, [&](const EmitPattern& pattern) { return DependsOnPlace(pattern, ctx); });
   }
 
   /// @brief `redirected` gets what an output has to get instead, for a rule with `feeds`.
