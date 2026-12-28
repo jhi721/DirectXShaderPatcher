@@ -507,6 +507,19 @@ bool IsUntyped(const EmitOperand& value) { return value.constant && !value.compo
 
 std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx);
 
+/// @brief What `components` names of a value, all of it without any.
+template <typename T>
+std::expected<std::vector<T>, std::string> Pick(const std::vector<T>& value, std::string_view components) {
+  if (components.empty()) return value;
+  std::vector<T> picked;
+  for (const char component : components) {
+    const size_t index = std::string_view("xyzw").find(component);
+    if (index >= value.size()) return std::unexpected(std::format("a value of {} components has no '{}'", value.size(), component));
+    picked.push_back(value[index]);
+  }
+  return picked;
+}
+
 /// @brief The value, or a constant of this type.
 std::expected<EmittedValue, std::string> EmitAs(const EmitOperand& value, uint32_t scalar, const EmitContext& ctx) {
   if (!IsUntyped(value)) return Emit(value, ctx);
@@ -1585,11 +1598,25 @@ std::expected<EmittedValue, std::string> EmitConstruct(const EmitOperand& value,
   return vector;
 }
 
-/// @brief Puts constants that a call passes without a type where the function uses them, as they get their type there.
-void PassConstants(EmitOperand& value, const std::map<std::string, const EmitOperand*>& constants) {
-  for (EmitOperand& operand : value.operands) PassConstants(operand, constants);
+/// @brief Puts constants that a call passes without a type where the function uses them, as they get their type there. What
+/// the function says about the parameter stays: the components it picks, and what an image does with it.
+std::expected<void, std::string> PassConstants(EmitOperand& value, const std::map<std::string, const EmitOperand*>& constants) {
+  for (EmitOperand& operand : value.operands) {
+    if (auto passed = PassConstants(operand, constants); !passed) return passed;
+  }
   const auto constant = value.capture.empty() ? constants.end() : constants.find(value.capture);
-  if (constant != constants.end()) value = *constant->second;
+  if (constant == constants.end()) return {};
+  EmitOperand passed = *constant->second;
+  passed.image_operand = value.image_operand;
+  if (!value.components.empty()) {
+    const auto* listed = std::get_if<std::vector<Number>>(&*passed.constant);
+    const auto* name = std::get_if<std::string>(&*passed.constant);
+    const auto numbers = Pick(listed != nullptr ? *listed : std::vector<Number>{name != nullptr ? Number(*name) : Number(std::get<double>(*passed.constant))}, value.components);
+    if (!numbers) return std::unexpected(numbers.error());
+    passed.constant = *numbers;
+  }
+  value = std::move(passed);
+  return {};
 }
 
 std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, const EmitContext& ctx) {
@@ -1612,8 +1639,8 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, 
   body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
   body.resolve_pointer = [](const std::string& name) -> std::expected<Component, std::string> { return std::unexpected(std::format("'{}' is a value, not an output or a resource", name)); };
   const auto emit = [&](EmitOperand inner) -> std::expected<EmittedValue, std::string> {
-    PassConstants(inner, constants);
-    auto emitted = Emit(inner, body);
+    const auto passed = PassConstants(inner, constants);
+    auto emitted = passed ? Emit(inner, body) : std::unexpected(passed.error());
     if (!emitted) return std::unexpected(std::format("in '{}': {}", function.name, emitted.error()));
     return emitted;
   };
@@ -1781,14 +1808,10 @@ std::expected<EmittedValue, std::string> EmitWhole(const EmitOperand& value, con
 
 std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx) {
   auto emitted = EmitWhole(value, ctx);
-  if (!emitted || value.components.empty()) return emitted;
-  std::vector<Component> picked;
-  for (const char component : value.components) {
-    const size_t index = std::string_view("xyzw").find(component);
-    if (index >= emitted->components.size()) return std::unexpected(std::format("a value of {} components has no '{}'", emitted->components.size(), component));
-    picked.push_back(emitted->components[index]);
-  }
-  emitted->components = std::move(picked);
+  if (!emitted) return emitted;
+  auto picked = Pick(emitted->components, value.components);
+  if (!picked) return std::unexpected(std::move(picked.error()));
+  emitted->components = std::move(*picked);
   return emitted;
 }
 
