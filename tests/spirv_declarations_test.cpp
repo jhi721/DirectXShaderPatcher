@@ -377,6 +377,43 @@ OpMemberDecorate %block 0 Offset 0
   // Also with what is in the module already, here from a step before.
   clash("    uavs: [{handle: a, " + at + ", format: Rgba16f}]\n", later + "    textures: [{handle: b, " + at + "}]\n");
   clash("    textures: [{handle: a, " + at + ", kind: TypedBuffer}]\n", later + "    textures: [{handle: b, " + at + "}]\n");
+  // What one of them can write isn't shared: neither with the shader's, nor with one of a step before or of the same one.
+  const auto refuses = [&](const std::string& added, const Bytes& shader, const std::string& handle, const std::string& owner, const std::string& advice, int binding = 40) {
+    CheckError(Adds(added), shader, std::format("'{}': set 7 binding {} is {} already, and a resource that can be written can't be declared twice: {}", handle, binding, owner, advice));
+  };
+  const std::string image = "    uavs: [{handle: a, " + at + ", format: Rgba16f}]\n";
+  const std::string buffer = "    textures: [{handle: b, " + at + ", kind: RawBuffer}]\n";
+  refuses(image + later + Replaced(image, "handle: a", "handle: b"), module, "b", "'a'", "use that handle instead");
+  refuses("    uavs: [{handle: a, " + at + ", format: Rgba16f}, {handle: b, " + at + ", format: Rgba16f}]\n", module, "b", "'a'", "use that handle instead");
+  refuses("    uavs: [{handle: a, " + at + ", kind: RawBuffer}]\n" + later + buffer, module, "b", "'a'", "use that handle instead");
+  refuses(buffer + "    uavs: [{handle: a, " + at + ", kind: RawBuffer}]\n", module, "a", "'b'", "use that handle instead");
+  refuses(buffer + later + "    uavs: [{handle: a, " + at + ", kind: RawBuffer}]\n", module, "a", "'b'", "use that handle instead");
+  Add(Adds(buffer + later + "    textures: [{handle: c, " + at + ", kind: StructuredBuffer, stride: 16}]\n"), module, "a buffer that is only read, shared by two steps");
+  // `decoration`: of the shader's image at 0, its buffer at 1 or a member of that.
+  const auto with_storage = [](const std::string& decoration = "") {
+    return Assemble(Added("OpStore %out %color\n", R"(%storage = OpTypeImage %float 2D 0 0 0 2 Rgba16f
+%storage_pointer = OpTypePointer UniformConstant %storage
+%words = OpTypeStruct %vec4 %vec4
+%words_pointer = OpTypePointer Uniform %words
+%target = OpVariable %storage_pointer UniformConstant
+%data = OpVariable %words_pointer Uniform
+)",
+                          "OpDecorate %target DescriptorSet 7\nOpDecorate %target Binding 0\nOpDecorate %data DescriptorSet 7\nOpDecorate %data Binding 1\nOpDecorate %words BufferBlock\nOpMemberDecorate %words 0 Offset 0\nOpMemberDecorate %words 1 Offset 16\n" + decoration));
+  };
+  const std::string own = "a resource of the shader";
+  const std::string advice = "capture the shader's own resource instead";
+  const std::string reads = "    textures: [{handle: a, set: 7, binding: 1, kind: RawBuffer}]\n";
+  const std::string writes = "    uavs: [{handle: a, set: 7, binding: 1, kind: RawBuffer}]\n";
+  const std::string draws = "    uavs: [{handle: a, set: 7, binding: 0, format: Rgba16f}]\n";
+  const std::string first_read = "OpMemberDecorate %words 0 NonWritable\n";
+  refuses(draws, with_storage(), "a", own, advice, 0);
+  refuses(draws, with_storage("OpDecorate %target NonWritable\n"), "a", own, advice, 0);
+  refuses(reads, with_storage(), "a", own, advice, 1);
+  refuses(reads, with_storage(first_read), "a", own, advice, 1);
+  for (const std::string& read_only : {std::string("OpDecorate %data NonWritable\n"), first_read + "OpMemberDecorate %words 1 NonWritable\n"}) {
+    refuses(writes, with_storage(read_only), "a", own, advice, 1);
+    Add(Adds(reads), with_storage(read_only), "a buffer that neither the shader nor the recipe writes");
+  }
   const std::string in_module = "    textures: [{handle: a, set: 7, binding: 126, kind: RawBuffer}]\n";
   CheckError(Adds(in_module), Assemble(Added("OpStore %out %color\n", globals, decorations), SPV_ENV_UNIVERSAL_1_0), "set 7 binding 126 is another kind of resource already");
   // A step that isn't required leaves nothing behind of what it can't add.

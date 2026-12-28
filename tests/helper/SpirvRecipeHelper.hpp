@@ -106,7 +106,7 @@ inline std::vector<double> Observe(const Bytes& module, uint32_t seed) {
 }
 
 inline bool IsClose(double a, double b) {
-  return (std::isnan(a) && std::isnan(b)) || std::abs(a - b) <= 1e-4 * std::max({1.0, std::abs(a), std::abs(b)});
+  return a == b || (std::isnan(a) && std::isnan(b)) || std::abs(a - b) <= 1e-4 * std::max({1.0, std::abs(a), std::abs(b)});
 }
 
 /// @brief Compares the pixels of two modules. `expected` gets the old pixel, and the one without clamps.

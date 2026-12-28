@@ -569,6 +569,65 @@ void TestExtract() {
   error("opcode: IAdd, operands: [{opcode: UMulExtended, extract: {indices: [0, 1]}}]", which);
 }
 
+/// @brief Modules that only load, store and convert numbers of 8 or 16 bits don't have the capability to calculate with them.
+void TestSmallNumbers() {
+  struct Small {
+    std::string type;
+    std::string wide;
+    std::string convert;
+    std::string to_float;
+    std::string capability;
+    std::string load;  ///< What the recipe has to convert to.
+    std::string multiply = "IMul";
+    std::string less = "ULessThan";
+  };
+  const Small smalls[] = {
+      {"OpTypeFloat 16", "%float", "FConvert", "OpCopyObject %float", "Float16", "F32", "FMul", "FOrdLessThan"},
+      {"OpTypeInt 16 0", "%uint", "UConvert", "OpConvertUToF %float", "Int16", "U32"},
+      {"OpTypeInt 16 1", "%int", "SConvert", "OpConvertSToF %float", "Int16", "I32", "IMul", "SLessThan"},
+      {"OpTypeInt 8 0", "%uint", "UConvert", "OpConvertUToF %float", "Int8", "U32"},
+      {"OpTypeInt 8 1", "%int", "SConvert", "OpConvertSToF %float", "Int8", "I32", "IMul", "SLessThan"},
+  };
+  for (const Small& small : smalls) {
+    const std::string bits = small.type.contains(" 8") ? "8" : "16";
+    const std::string storage = std::format("StorageBuffer{0}BitAccess\nOpExtension \"SPV_KHR_{0}bit_storage\"\nOpExtension \"SPV_KHR_storage_buffer_storage_class\"", bits);
+    const std::string load = "%small = OpLoad %small_type %place\n";
+    const std::string convert = std::format("%wide = Op{} {} %small\n", small.convert, small.wide);
+    // `declares`: the capability is there.
+    const auto module = [&](const std::string& body, spv_target_env version, bool declares, const std::string& constant = "") {
+      const std::string globals = "%uint = OpTypeInt 32 0\n%small_type = " + small.type + "\n%small2 = OpTypeVector %small_type 2\n%block = OpTypeStruct %small_type\n%to_block = OpTypePointer StorageBuffer %block\n%to_small = OpTypePointer StorageBuffer %small_type\n%data = OpVariable %to_block StorageBuffer\n" + constant;
+      const std::string text = Added("%place = OpAccessChain %to_small %data %n0\n" + body + "%number = " + small.to_float + " %wide\n%all = OpCompositeConstruct %vec4 %number %f1 %f1 %f1\nOpStore %out %all\n", globals, "OpDecorate %data DescriptorSet 0\nOpDecorate %data Binding 0\nOpDecorate %block Block\nOpMemberDecorate %block 0 Offset 0\n", version >= SPV_ENV_UNIVERSAL_1_4 ? " %data" : "");
+      return Assemble(WithCapability(declares ? WithCapability(text, small.capability) : text, storage), version);
+    };
+    const auto check = [&](const std::string& emit, const std::string& mode, bool calculates, const std::string& wanted, const std::string& constant = "") {
+      const std::string recipe = Steps(OwnRule("opcode: " + small.convert + ", capture: wide, operands: [{capture: small}]", emit, mode));
+      const std::string what = small.type + ": " + emit;
+      for (const spv_target_env version : kVersions) {
+        CheckDoes(recipe, module(load + convert, version, false), module(wanted, version, calculates, constant), what);
+        for (const bool declares : {false, true}) {
+          const auto report = Run(recipe, module(load + convert, version, declares));
+          Check(report && report->added_capabilities == (calculates && !declares ? std::vector{small.capability} : std::vector<std::string>{}), what + ": the capabilities");
+        }
+      }
+    };
+    const auto widened = [&](const std::string& value) { return std::format("opcode: {}, result_component_type: {}, operands: [{}], replace_captured: wide", small.convert, small.load, value); };
+    const std::string captured = "{capture: small}";
+    const std::string type = small.type == "OpTypeFloat 16" ? "F16" : (small.type.ends_with("1") ? "I" : "U") + bits;
+    const std::string twice = std::format("Op{} {} ", small.multiply == "FMul" ? "FAdd" : "IAdd", small.wide);
+    const std::string one = "%one = OpConstant " + small.wide + " 1\n";
+    // Loads, stores and conversions.
+    check("opcode: Store, operands: [{capture: small}, " + Op(small.convert, "{capture: wide}", type) + "]", "after", false, load + convert + "%narrow = Op" + small.convert + " %small_type %wide\nOpStore %place %narrow\n");
+    const std::string sum = std::format("opcode: {}, operands: [{{capture: wide}}, {}], replace_captured: wide", twice.substr(2, 4), Op(small.convert, Op("Load", captured), small.load));
+    check(sum, "replace", false, load + Replaced(convert, "%wide", "%first") + "%again = OpLoad %small_type %place\n%second = Op" + small.convert + " " + small.wide + " %again\n%wide = " + twice + "%first %second\n");
+    // A constant, a result, an operand and a vector.
+    check("opcode: Store, operands: [{capture: small}, {constant: 2}]", "after", true, load + convert + "OpStore %place %two\n", "%two = OpConstant %small_type 2\n");
+    check(widened(Op(small.multiply, captured + ", " + captured)), "replace", true, load + "%product = Op" + small.multiply + " %small_type %small %small\n" + Replaced(convert, "%small", "%product"));
+    check(std::format("opcode: Select, operands: [{}, {{capture: wide}}, {{constant: 1}}], replace_captured: wide", Op(small.less, captured + ", " + captured)), "replace", true, load + "%wide = OpCopyObject " + small.wide + " %one\n", one);
+    const std::string pair = Op("CompositeConstruct", captured + ", " + captured);
+    check(std::format("opcode: {}, operands: [{{capture: wide}}, {}], components: y, replace_captured: wide", twice.substr(2, 4), Op(small.convert, pair, small.load)), "replace", true, load + Replaced(convert, "%wide", "%first") + "%wide = " + twice + "%first %first\n");
+  }
+}
+
 void TestCapabilities() {
   const auto emit = [](const std::string& entry, char result) { return Uses(Named(entry), result); };
   const std::string color = "{capture: color}";
@@ -616,6 +675,17 @@ void TestGroups() {
   }
   Apply(Uses(Named(Op("GroupNonUniformShuffle", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_3), "a shuffle with a calculated index");
   CheckError(Uses(Named(Op("GroupNonUniformQuadSwap", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_6), "can't emit 'GroupNonUniformQuadSwap': operand 1 isn't a constant");
+  // One that is a part of the shader's own vector of zeros has no id of its own. It gets one where it has to be a constant.
+  const std::string zeros = Module(Color("%bits = OpBitcast %uvec4 %color\n%sum = OpIAdd %uvec4 %bits %zeros\n%all = OpBitcast %vec4 %sum\nOpStore %out %all\n"), "%uint = OpTypeInt 32 0\n%uvec4 = OpTypeVector %uint 4\n%zeros = OpConstantNull %uvec4\n");
+  for (const std::string op : {"GroupNonUniformQuadSwap", "GroupNonUniformBroadcast", "GroupNonUniformQuadBroadcast"}) {
+    for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) {
+      const std::string recipe = Steps(OwnRule("opcode: IAdd, capture: sum, operands: [{capture: bits}, {opcode: constant, capture: zeros}]", "opcode: " + op + ", operands: [{capture: bits}, {capture: zeros, components: y}], replace_captured: sum"));
+      const auto program = ShaderProgram::FromBytes(Apply(recipe, Assemble(zeros, version), op + " with a part of a constant").output_bytes);
+      const Instruction* made = FindLast(*program, FindInstructionInfo(op)->opcode);
+      const bool is_constant = op == "GroupNonUniformQuadSwap" || version == SPV_ENV_UNIVERSAL_1_3;
+      Check(program->ConstantValue(program->Trace({made->operands[2]})) == 0.0 && (program->FindDefinition(made->operands[2]) < program->FirstFunction()) == is_constant, op + " has the number of the constant");
+    }
+  }
 
   const auto fails = [](const std::string& entry, const std::string& message, char result = 'f') { CheckError(Uses(Named(entry), result), Wide(), message); };
   fails(Op("GroupNonUniformQuadSwap", F32("1") + ", " + Any("3")), "can't emit 'GroupNonUniformQuadSwap': operand 1 is 3, not 0 to 2");
@@ -758,6 +828,7 @@ int main(int argc, char** argv) {
   TestPixels();
   TestPairs();
   TestExtract();
+  TestSmallNumbers();
   TestCapabilities();
   TestGroups();
   TestGroupPatterns();

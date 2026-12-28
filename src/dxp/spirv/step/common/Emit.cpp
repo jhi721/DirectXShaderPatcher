@@ -507,6 +507,19 @@ bool IsUntyped(const EmitOperand& value) { return value.constant && !value.compo
 
 std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx);
 
+/// @brief What `components` names of a value, all of it without any.
+template <typename T>
+std::expected<std::vector<T>, std::string> Pick(const std::vector<T>& value, std::string_view components) {
+  if (components.empty()) return value;
+  std::vector<T> picked;
+  for (const char component : components) {
+    const size_t index = std::string_view("xyzw").find(component);
+    if (index >= value.size()) return std::unexpected(std::format("a value of {} components has no '{}'", value.size(), component));
+    picked.push_back(value[index]);
+  }
+  return picked;
+}
+
 /// @brief The value, or a constant of this type.
 std::expected<EmittedValue, std::string> EmitAs(const EmitOperand& value, uint32_t scalar, const EmitContext& ctx) {
   if (!IsUntyped(value)) return Emit(value, ctx);
@@ -1048,8 +1061,9 @@ struct MemoryPlace {
   bool is_buffer = false;
   std::vector<uint32_t> indices;  ///< Ids, from the pointer to `type`.
   uint32_t type = 0;
-  uint64_t offset = 0;  ///< In bytes.
-  uint32_t word = 0;    ///< Or an id: the index in an array of words.
+  std::vector<uint32_t> numbers;  ///< Of the vector there, for a value that isn't all of it. Empty for the whole one.
+  uint64_t offset = 0;            ///< In bytes.
+  uint32_t word = 0;              ///< Or an id: the index in an array of words.
 };
 
 /// @brief A pointer from which one of the shader's own buffers is reached: the variable, or an element of an array of them.
@@ -1069,9 +1083,26 @@ std::expected<uint32_t, std::string> PointToBlock(const std::string& name, uint3
   return InsertAccess(non_uniform, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {storage, block}), {variable, index}, ctx);
 }
 
+/// @brief Goes on from what the pointer points to, to the part of it that a loaded value is. Returns the way to that part.
+std::expected<std::vector<uint32_t>, std::string> EnterLoaded(MemoryPlace& place, const std::vector<Component>& value, ShaderProgram& program) {
+  std::vector<uint32_t> way = value[0].path;
+  if (!way.empty()) way.pop_back();
+  const bool is_vector = !value[0].path.empty() && program.ShapeOf(program.TypeAt(place.type, way)).has_value();
+  const auto is_there = [&](const Component& component) { return component.id == value[0].id && component.path.size() == way.size() + 1 && std::ranges::starts_with(component.path, way); };
+  if (value.size() > 1 && (!is_vector || !std::ranges::all_of(value, is_there))) return std::unexpected(std::format("'{}' is made of parts of other values", place.name));
+  if (is_vector) {
+    for (const Component& component : value) place.numbers.push_back(component.path.back());
+  } else {
+    way = value[0].path;
+  }
+  for (const uint32_t index : way) place.indices.push_back(AddIndex(program, index));
+  place.type = program.TypeAt(place.type, way);
+  return way;
+}
+
 /// @brief What operand 0 names, without a place in it.
 std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, bool whole, const EmitContext& ctx) {
-  const ShaderProgram& program = ctx.program;
+  ShaderProgram& program = ctx.program;
   MemoryPlace place{.name = operand.handle.empty() ? operand.capture : operand.handle};
   if (place.name.empty()) return std::unexpected("operand 0 isn't a buffer");
   if (!operand.handle.empty()) {
@@ -1089,7 +1120,9 @@ std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, b
   if (!captured) return std::unexpected(captured.error());
   place.pointer = captured->id;
   // The value of a buffer is as good as the pointer it is loaded from.
-  if (const Instruction* made = FindDeclaration(program, captured->id); made != nullptr && made->opcode == SpvOpLoad) place.pointer = made->operands[0];
+  const Instruction* made = FindDeclaration(program, captured->id);
+  const bool loaded = made != nullptr && made->opcode == SpvOpLoad;
+  if (loaded) place.pointer = made->operands[0];
   const Instruction* type = FindDeclaration(program, program.TypeOf(place.pointer));
   const auto fail = [&] { return std::unexpected(std::format("'{}' isn't {}", place.name, whole ? "a buffer" : "a pointer to a buffer or to shared memory")); };
   if (type == nullptr || type->opcode != SpvOpTypePointer) return fail();
@@ -1098,8 +1131,17 @@ std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, b
   place.non_uniform = IsNonUniform(program, place.pointer);
   const bool is_buffer = place.storage == SpvStorageClassStorageBuffer || place.storage == SpvStorageClassUniform;
   if (!is_buffer && (whole || (place.storage != SpvStorageClassWorkgroup && place.storage != SpvStorageClassImage))) return fail();
-  const auto part = program.FindVariable(program.Trace({place.pointer, {}, captured->calls}));
+  std::vector<uint32_t> inside;
+  if (!whole && loaded && program.ScalarType(program.TypeAt(made->type, captured->path)) != ComponentType::Invalid) {
+    const auto value = ctx.resolve(place.name);
+    if (!value) return std::unexpected(value.error());
+    auto entered = EnterLoaded(place, value->components, program);
+    if (!entered) return std::unexpected(entered.error());
+    inside = std::move(*entered);
+  }
+  auto part = program.FindVariable(program.Trace({place.pointer, {}, captured->calls}));
   if (part) {
+    if (part->exact) part->path.append_range(inside);
     place.variable = part->variable;
     const Instruction& variable = *FindDeclaration(program, part->variable);
     const Instruction* block = is_buffer ? program.FindDescriptorType(variable) : nullptr;
@@ -1182,6 +1224,13 @@ struct NumberPointer {
   uint32_t scalar = 0;
 };
 
+/// @brief The number of components behind a pointer, 1 for a buffer: how many are read without `components`.
+size_t WidthOf(const MemoryPlace& place, const ShaderProgram& program) {
+  if (!place.numbers.empty()) return place.numbers.size();
+  const auto shape = place.is_buffer ? std::nullopt : program.ShapeOf(place.type);
+  return shape ? shape->count : 1;
+}
+
 /// @brief A pointer to the number that is `component` after the place.
 std::expected<NumberPointer, std::string> PointToNumber(const MemoryPlace& place, uint32_t component, const EmitContext& ctx) {
   ShaderProgram& program = ctx.program;
@@ -1191,9 +1240,9 @@ std::expected<NumberPointer, std::string> PointToNumber(const MemoryPlace& place
   if (!place.is_buffer) {
     const auto shape = program.ShapeOf(place.type);
     if (!shape) return std::unexpected(std::format("'{}' isn't a number or a vector", place.name));
-    if (component >= shape->count) return std::unexpected(std::format("'{}' has {} components and no '{}'", place.name, shape->count, "xyzw"[component]));
+    if (component >= WidthOf(place, program)) return std::unexpected(std::format("'{}' has {} components and no '{}'", place.name, WidthOf(place, program), "xyzw"[component]));
     scalar = shape->scalar;
-    if (shape->count > 1) operands.push_back(AddIndex(program, component));
+    if (shape->count > 1) operands.push_back(AddIndex(program, place.numbers.empty() ? component : place.numbers[component]));
   } else if (place.word != 0) {
     const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
     operands.push_back(component == 0 ? place.word : program.Insert(ctx.before, SpvOpIAdd, number, {place.word, AddIndex(program, component)}, ctx.owner));
@@ -1247,12 +1296,6 @@ EmittedValue Reinterpret(const EmittedValue& value, uint32_t scalar, const EmitC
   return {.components = ctx.program.ComponentsOf(id), .scalar = scalar};
 }
 
-/// @brief The number of components behind a pointer, 1 for a buffer: how many are read without `components`.
-size_t WidthOf(const MemoryPlace& place, const ShaderProgram& program) {
-  const auto shape = place.is_buffer ? std::nullopt : program.ShapeOf(place.type);
-  return shape ? shape->count : 1;
-}
-
 std::expected<EmittedValue, std::string> EmitLoad(const EmitOperand& value, const EmitContext& ctx) {
   const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
   ShaderProgram& program = ctx.program;
@@ -1295,6 +1338,7 @@ std::expected<EmittedValue, std::string> EmitStore(const EmitOperand& value, con
   for (size_t i = 0; i < components->size(); ++i) {
     if (std::ranges::count(*components, (*components)[i]) != 1) return fail(std::format("'{}' has the component '{}' twice", place->name, "xyzw"[(*components)[i]]));
   }
+  if (std::ranges::any_of(place->numbers, [&](uint32_t each) { return std::ranges::count(place->numbers, each) != 1; })) return fail(std::format("'{}' has the same number twice", place->name));
   const EmittedValue numbers = Reinterpret(*stored, number->scalar, ctx);
   for (size_t i = 0; i < components->size(); ++i) {
     const auto to = i == 0 ? number : PointToNumber(*place, (*components)[i], ctx);
@@ -1585,11 +1629,25 @@ std::expected<EmittedValue, std::string> EmitConstruct(const EmitOperand& value,
   return vector;
 }
 
-/// @brief Puts constants that a call passes without a type where the function uses them, as they get their type there.
-void PassConstants(EmitOperand& value, const std::map<std::string, const EmitOperand*>& constants) {
-  for (EmitOperand& operand : value.operands) PassConstants(operand, constants);
+/// @brief Puts constants that a call passes without a type where the function uses them, as they get their type there. What
+/// the function says about the parameter stays: the components it picks, and what an image does with it.
+std::expected<void, std::string> PassConstants(EmitOperand& value, const std::map<std::string, const EmitOperand*>& constants) {
+  for (EmitOperand& operand : value.operands) {
+    if (auto passed = PassConstants(operand, constants); !passed) return passed;
+  }
   const auto constant = value.capture.empty() ? constants.end() : constants.find(value.capture);
-  if (constant != constants.end()) value = *constant->second;
+  if (constant == constants.end()) return {};
+  EmitOperand passed = *constant->second;
+  passed.image_operand = value.image_operand;
+  if (!value.components.empty()) {
+    const auto* listed = std::get_if<std::vector<Number>>(&*passed.constant);
+    const auto* name = std::get_if<std::string>(&*passed.constant);
+    const auto numbers = Pick(listed != nullptr ? *listed : std::vector<Number>{name != nullptr ? Number(*name) : Number(std::get<double>(*passed.constant))}, value.components);
+    if (!numbers) return std::unexpected(numbers.error());
+    passed.constant = *numbers;
+  }
+  value = std::move(passed);
+  return {};
 }
 
 std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, const EmitContext& ctx) {
@@ -1612,8 +1670,8 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, 
   body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
   body.resolve_pointer = [](const std::string& name) -> std::expected<Component, std::string> { return std::unexpected(std::format("'{}' is a value, not an output or a resource", name)); };
   const auto emit = [&](EmitOperand inner) -> std::expected<EmittedValue, std::string> {
-    PassConstants(inner, constants);
-    auto emitted = Emit(inner, body);
+    const auto passed = PassConstants(inner, constants);
+    auto emitted = passed ? Emit(inner, body) : std::unexpected(passed.error());
     if (!emitted) return std::unexpected(std::format("in '{}': {}", function.name, emitted.error()));
     return emitted;
   };
@@ -1724,9 +1782,12 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const 
     // The program doesn't have the recipe's own constants yet.
     const auto index = value.operands[1].constant ? ResolveConstantValues(*value.operands[1].constant, ctx.execution.variables)->at(0) : program.ConstantValue(operands[1]->components[0]);
     const bool is_swap = opcode == SpvOpGroupNonUniformQuadSwap;
-    if (!index && !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5))) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
+    const bool needs_constant = !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5));
+    if (!index && needs_constant) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
     const double most = is_swap ? 2.0 : 3.0;
     if (index && opcode != SpvOpGroupNonUniformBroadcast && (*index < 0.0 || *index > most)) return fail(std::format("operand 1 is {}, not 0 to {}", *index, most));
+    // A part of a constant vector would be taken out of it, and that isn't a constant anymore.
+    if (needs_constant) operands[1] = MakeConstant(program, {*index}, operands[1]->scalar);
   }
 
   uint32_t result = scalar;
@@ -1746,6 +1807,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const 
     result = *added;
     if (opcode == SpvOpBitcast && result == scalar) return operands[0].value();
   }
+  if (opcode != SpvOpFConvert && opcode != SpvOpSConvert && opcode != SpvOpUConvert) program.AddCapabilityOf(scalar);
 
   std::vector<uint32_t> ids;
   if (info.IsOfGroup()) {
@@ -1781,14 +1843,10 @@ std::expected<EmittedValue, std::string> EmitWhole(const EmitOperand& value, con
 
 std::expected<EmittedValue, std::string> Emit(const EmitOperand& value, const EmitContext& ctx) {
   auto emitted = EmitWhole(value, ctx);
-  if (!emitted || value.components.empty()) return emitted;
-  std::vector<Component> picked;
-  for (const char component : value.components) {
-    const size_t index = std::string_view("xyzw").find(component);
-    if (index >= emitted->components.size()) return std::unexpected(std::format("a value of {} components has no '{}'", emitted->components.size(), component));
-    picked.push_back(emitted->components[index]);
-  }
-  emitted->components = std::move(picked);
+  if (!emitted) return emitted;
+  auto picked = Pick(emitted->components, value.components);
+  if (!picked) return std::unexpected(std::move(picked.error()));
+  emitted->components = std::move(*picked);
   return emitted;
 }
 
@@ -1817,16 +1875,17 @@ bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& contex
   return effect == nullptr || effect->has_value;
 }
 
-bool EmitReadsWritable(const EmitOperand& value, const ExecutionContext& ctx) {
+bool EmitReadsWritable(const EmitOperand& value, const Captures& captures, const ExecutionContext& ctx) {
   if (value.opcode != "RawBufferLoad" && value.opcode != "Load") return false;
   const EmitOperand& buffer = value.operands[0];
   if (!buffer.handle.empty()) {
     const auto added = ctx.resources.find(buffer.handle);
     return added != ctx.resources.end() && added->second.writable;
   }
-  const auto captured = ctx.captures.find(buffer.capture);
-  if (captured == ctx.captures.end()) return false;  // An error, which emitting it finds.
-  const auto part = ctx.program.FindVariable(ctx.program.Trace(captured->second.components[0]));
+  const auto local = captures.find(buffer.capture);
+  const auto earlier = ctx.captures.find(buffer.capture);
+  if (local == captures.end() && earlier == ctx.captures.end()) return false;  // An error, which emitting it finds.
+  const auto part = ctx.program.FindVariable(ctx.program.Trace(local != captures.end() ? local->second[0] : earlier->second.components[0]));
   if (!part) return true;
   const auto info = DescribeResource(ctx.program, ctx.program.Instructions()[ctx.program.FindDefinition(part->variable)]);
   return !info || info->resource_class == dxp::sm6::ResourceClass::UAV;

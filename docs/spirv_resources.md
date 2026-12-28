@@ -151,7 +151,8 @@ A texture, a sampler or a buffer is
 - the `handle` of an [added](spirv_recipe_schema.md#add_resource) one,
 - or the `capture` of one of the shader: a pattern with `resource`, on an operand of an instruction that uses it. For a
   buffer that is a pointer into it, or a value that is loaded from it. `RawBufferLoad` starts at the beginning of the buffer
-  again, `Load` stays at the place.
+  again. `Load`, `Store` and atomics stay at the place: at all numbers of a loaded value that is captured whole, or
+  at the ones that the capture has. For `y`, captured from `v.y`, `Store(y, 9)` writes that one, and the first component of `y` is `x`.
 
 **The sampler of a texture.** GLSL and DXVK 2 have both in one, and other modules put them together before each read.
 Such a capture is both: write it twice.
@@ -200,6 +201,7 @@ the instruction is made where the replaced value was. `ImageSampleExplicitLod` w
 | writes or atomics in a vertex, tessellation or geometry shader | `vertexPipelineStoresAndAtomics` | - |
 | `Offset` | `shaderImageGatherExtended` | `ImageGatherExtended` |
 | `MinLod` | `shaderResourceMinLod` | `MinLod` |
+| calculates with 16 or 8 bit numbers in a module that only loads, stores and converts them, or has a constant of them | `shaderFloat16`, `shaderInt16`, `shaderInt8` | `Float16`, `Int16`, `Int8` |
 | a UAV with the format `Unknown` | `shaderStorageImageReadWithoutFormat`, `shaderStorageImageWriteWithoutFormat` | `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
 | a UAV with samples | `shaderStorageImageMultisample` | `StorageImageMultisample` |
 | `AtomicExchange` on `R32f` | `shaderImageFloat32Atomics` | - |

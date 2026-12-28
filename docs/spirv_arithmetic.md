@@ -25,8 +25,9 @@ aren't the same.
   result, `y` the second. So their operands have one component; write one for each component of a
   vector. A pattern matches the instruction for both of its results, or for one of them with
   [`extract`](spirv_recipe_schema.md#two-results).
-- **Sizes.** Other types than 32 bit ones and bool have to be in the module already, as they need a
-  capability. Bit fields, bit counts, `GLSL.Find*`, derivatives and `GLSL.Pack*` work with 32 bits
+- **Sizes.** Other types than 32 bit ones and bool have to be in the module already. One that only
+  loads, stores and converts numbers of 8 or 16 bits gets the capability to calculate with them,
+  `Float16`, `Int16` or `Int8`, from the first rule that does. Bit fields, bit counts, `GLSL.Find*`, derivatives and `GLSL.Pack*` work with 32 bits
   only, functions like `GLSL.Sin` and `GLSL.Pow` not with 64.
 
 ## Floats

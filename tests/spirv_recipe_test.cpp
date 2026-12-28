@@ -760,6 +760,26 @@ OpStore %out %all
               "functions", {}, 1, 3);
   }
   {
+    // A constant without a type is used as the parameter is: its components are picked as those of any other value.
+    const auto passes = [&](const std::string& constant, const std::string& components, const std::string& type = "") {
+      const std::string function = "  - kind: declare_function\n    name: scale\n    params: [value, by]\n    return: {opcode: FMul, operands: [{capture: value}, {capture: by" + (components.empty() ? "" : ", components: " + components) + "}]}\n";
+      return Additions(kSettings, kSum + "      emit: [{function: scale, operands: [{capture: sum}, {constant: " + constant + type + "}], replace_captured: sum}]\n", function);
+    };
+    const auto wanted = [](const std::string& numbers) { return Assemble(Module(Color("%scaled = OpFMul %vec4 %color %by\nOpStore %out %scaled\n"), "%f3 = OpConstant %float 3\n%by = OpConstantComposite %vec4 " + numbers + "\n")); };
+    for (const std::string type : {"", ", component_type: F32"}) {
+      CheckSame(passes("[0.5, 2, 3, 1]", "xxxx", type), module, wanted("%half %half %half %half"), "one number of a constant that is passed" + type, {}, 1, 2);
+      CheckSame(passes("[0.5, 2, 3, 1]", "wzyx", type), module, wanted("%f1 %f3 %f2 %half"), "a constant that is passed in another order" + type, {}, 1, 2);
+      CheckSame(passes("[0.5, 2, 3, 1]", "", type), module, wanted("%half %f2 %f3 %f1"), "a constant that is passed whole" + type, {}, 1, 2);
+      CheckSame(passes("3", "x", type), module, wanted("%f3 %f3 %f3 %f3"), "a number that is passed" + type, {}, 1, 2);
+      CheckSame(passes("3", "xxxx", type), module, wanted("%f3 %f3 %f3 %f3"), "a number that is passed four times" + type, {}, 1, 2);
+      CheckError(passes("[0.5, 2]", "xyzz", type), module, "apply_rule 'rule': in 'scale': a value of 2 components has no 'z'");
+      CheckError(passes("3", "y", type), module, "apply_rule 'rule': in 'scale': a value of 1 components has no 'y'");
+    }
+    // Through a second function, and a number of the env.
+    const std::string twice = Replaced(passes("[luma_set, 0.5]", "x"), "  - kind: apply_rule", "  - {kind: declare_function, name: outer, params: [v, k], return: {function: scale, operands: [{capture: v}, {capture: k, components: yx}]}}\n  - kind: apply_rule");
+    CheckSame(Replaced(twice, "{function: scale, operands: [{capture: sum}", "{function: outer, operands: [{capture: sum}"), module, wanted("%half %half %half %half"), "a constant that goes through two functions", {}, 1, 3);
+  }
+  {
     const auto material = [&](const char* name) { return Assemble(ReadText(folder / name), SPV_ENV_UNIVERSAL_1_3); };
     const std::string recipe = ReadText(folder.parent_path().parent_path() / "recipes" / "spirv_material_hdr.recipe.yml");
     CheckSame(recipe, material("material.spvasm"), material("material_hdr.spvasm"), "a material in HDR", {}, 1, 2);
