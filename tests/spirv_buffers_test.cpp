@@ -272,6 +272,40 @@ void TestOwnPlace() {
 }
 
 /// @brief A captured value can be some numbers of what the shader loads. Those are read and written, and no others.
+/// @brief One rule matches the shader's buffer that it writes and one that it only reads. Where the emit goes is right for each match.
+void TestPlaceOfEachMatch() {
+  const auto module = [](const std::string& body, const std::string& functions = "", const std::string& end = "") {
+    const std::string text = Replaced(Replaced(WithOwn(body), "%own = OpVariable", "%two4 = OpConstantComposite %vec4 %f2 %f2 %f2 %f2\n%helper_type = OpTypeFunction %vec4 %vec4\n%plain = OpVariable %to_block Uniform\n%own = OpVariable"), "%main = OpFunction", functions + "%main = OpFunction");
+    return Assemble(Replaced(text, "OpDecorate %own Binding 0\n", "OpDecorate %own Binding 0\nOpDecorate %plain DescriptorSet 0\nOpDecorate %plain Binding 3\nOpDecorate %plain NonWritable\n") + end);
+  };
+  const std::string read = "%plain_place = OpAccessChain %to_vec4 %plain %n2 %n1\n%read = OpLoad %vec4 %plain_place\n";
+  const std::string load = "%place = OpAccessChain %to_vec4 %own %n2 %n1\n%stored = OpLoad %vec4 %place\n";
+  const auto all = [](const std::string& match, const std::string& emit) { return Steps(Replaced(OwnRule(match, emit), "required: true", "required: true\n    match_mode: match_all")); };
+  // The emit has to go after the subtraction that uses the product, but it could go before the store when nothing was written.
+  const std::string early = all("opcode: FSub, operands: [{opcode: FMul, capture: product}, {resource: {resource_kind: StructuredBuffer}, capture: value}]", "opcode: Load, operands: [{capture: value}], replace_captured: product");
+  const std::string plain = read + "%product1 = OpFMul %vec4 %color %color\n%rest1 = OpFSub %vec4 %product1 %read\n";
+  const std::string own = load + "%product2 = OpFMul %vec4 %color %input\nOpStore %place %one4\n%rest2 = OpFSub %vec4 %product2 %stored\n";
+  const std::string both = "%all = OpFAdd %vec4 %rest1 %rest2\nOpStore %out %all\n";
+  for (const std::string& body : {plain + own, own + plain}) CheckError(early, module(body + both), "can't replace 'product': the replaced value is also used before the instruction that replaces it");
+  CheckDoes(early, module(plain + "OpStore %out %rest1\n"), module("OpStore %out %zero4\n"), "only a buffer that isn't written");
+
+  // In a function that is called with other values too the emit can only go after the call, and it may for the buffer that is only read.
+  const std::string sum = all("opcode: FAdd, capture: sum, operands: [{resource: {resource_kind: StructuredBuffer}, capture: value}, {constant: 1}]", "opcode: FMul, operands: [{opcode: Load, operands: [{capture: value}]}, {constant: 2}], replace_captured: sum");
+  const auto helper = [](const std::string& then) { return "%helper = OpFunction %vec4 None %helper_type\n%value = OpFunctionParameter %vec4\n%start = OpLabel\n%helped = OpFAdd %vec4 %value %one4\n" + then + "OpReturnValue %helped\nOpFunctionEnd\n"; };
+  const std::string calls = read + "%call1 = OpFunctionCall %vec4 %helper %read\n%call2 = OpFunctionCall %vec4 %helper %color\n%calls = OpFAdd %vec4 %call1 %call2\n" + load + "OpStore %place %color\n%sum = OpFAdd %vec4 %stored %one4\n%all = OpFAdd %vec4 %calls %sum\nOpStore %out %all\n";
+  const std::string wanted = Replaced(Replaced(calls, "%call1 = OpFunctionCall %vec4 %helper %read", "%call1 = OpFMul %vec4 %read %two4"), "%sum = OpFAdd %vec4 %stored %one4", "%again = OpLoad %vec4 %place\n%sum = OpFMul %vec4 %again %two4");
+  CheckDoes(sum, module(calls, helper("")), module(wanted, helper("")), "a function before the shader's main");
+  CheckDoes(sum, module(calls, "", helper("")), module(wanted, "", helper("")), "a function after the shader's main");
+
+  // The function writes the buffer that one of its calls has read, so after the calls is too late.
+  const std::string writes = helper("%inside = OpAccessChain %to_vec4 %own %n2 %n1\nOpStore %inside %one4\n");
+  const std::string call1 = "%call1 = OpFunctionCall %vec4 %helper %read\n";
+  const std::string call2 = "%call2 = OpFunctionCall %vec4 %helper %stored\n";
+  for (const std::string& body : {call1 + call2, call2 + call1}) {
+    CheckError(sum, module(read + load + body + "%all = OpFAdd %vec4 %call1 %call2\nOpStore %out %all\n", writes), "apply_rule 'rule': can't emit 'Load': 'value' isn't a pointer to a buffer or to shared memory");
+  }
+}
+
 void TestOwnNumbers() {
   const auto recipe = [](const std::string& emit, bool replaces = false, const std::string& resource = "resource: {binding: 0}, ") {
     return Steps(OwnRule("opcode: FMul, capture: product, operands: [{" + resource + "capture: part}, {constant: 2}]", emit + (replaces ? ", replace_captured: product" : ""), replaces ? "replace" : "after"));
@@ -524,6 +558,7 @@ int main(int argc, char** argv) {
   TestAgain();
   TestPlace();
   TestOwnPlace();
+  TestPlaceOfEachMatch();
   TestOwnNumbers();
   CheckOwn(OwnCases(), argv[1]);
   TestBarriers(argv[1]);

@@ -1871,16 +1871,17 @@ bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& contex
   return effect == nullptr || effect->has_value;
 }
 
-bool EmitReadsWritable(const EmitOperand& value, const ExecutionContext& ctx) {
+bool EmitReadsWritable(const EmitOperand& value, const Captures& captures, const ExecutionContext& ctx) {
   if (value.opcode != "RawBufferLoad" && value.opcode != "Load") return false;
   const EmitOperand& buffer = value.operands[0];
   if (!buffer.handle.empty()) {
     const auto added = ctx.resources.find(buffer.handle);
     return added != ctx.resources.end() && added->second.writable;
   }
-  const auto captured = ctx.captures.find(buffer.capture);
-  if (captured == ctx.captures.end()) return false;  // An error, which emitting it finds.
-  const auto part = ctx.program.FindVariable(ctx.program.Trace(captured->second.components[0]));
+  const auto local = captures.find(buffer.capture);
+  const auto earlier = ctx.captures.find(buffer.capture);
+  if (local == captures.end() && earlier == ctx.captures.end()) return false;  // An error, which emitting it finds.
+  const auto part = ctx.program.FindVariable(ctx.program.Trace(local != captures.end() ? local->second[0] : earlier->second.components[0]));
   if (!part) return true;
   const auto info = DescribeResource(ctx.program, ctx.program.Instructions()[ctx.program.FindDefinition(part->variable)]);
   return !info || info->resource_class == dxp::sm6::ResourceClass::UAV;
