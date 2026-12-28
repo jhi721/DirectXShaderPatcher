@@ -518,7 +518,12 @@ endif()
         COMPONENT ${DXP_SDK_COMPONENT}
     )
     if(DXP_ARCH STREQUAL "x86")
-        # x86: no SM6, no DXC/LLVM
+        # x86: no SM6, no DXC/LLVM. SPIR-V recipes use the kinds of its resources.
+        install(
+            FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/dxp/sm6/ResourceTypes.hpp"
+            DESTINATION "${DXP_SDK_ROOT}/${DXP_ARCH_SUBDIR}/include/dxp/sm6"
+            COMPONENT ${DXP_SDK_COMPONENT}
+        )
     else()
         install(
             DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/dxp/sm6/"
