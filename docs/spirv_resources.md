@@ -201,6 +201,7 @@ the instruction is made where the replaced value was. `ImageSampleExplicitLod` w
 | writes or atomics in a vertex, tessellation or geometry shader | `vertexPipelineStoresAndAtomics` | - |
 | `Offset` | `shaderImageGatherExtended` | `ImageGatherExtended` |
 | `MinLod` | `shaderResourceMinLod` | `MinLod` |
+| calculates with 16 or 8 bit numbers in a module that only loads, stores and converts them, or has a constant of them | `shaderFloat16`, `shaderInt16`, `shaderInt8` | `Float16`, `Int16`, `Int8` |
 | a UAV with the format `Unknown` | `shaderStorageImageReadWithoutFormat`, `shaderStorageImageWriteWithoutFormat` | `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
 | a UAV with samples | `shaderStorageImageMultisample` | `StorageImageMultisample` |
 | `AtomicExchange` on `R32f` | `shaderImageFloat32Atomics` | - |

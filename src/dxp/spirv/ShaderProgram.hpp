@@ -203,6 +203,9 @@ class ShaderProgram {
 
   /// @brief Declares a capability. False when the module has it already.
   bool AddCapability(uint32_t capability);
+  /// @brief What it takes to calculate with numbers of a type, for 8 and 16 bit ones. A module can have them without that,
+  /// when it only loads, stores and converts them. Insert() and so on do it for the type of a result.
+  void AddCapabilityOf(uint32_t type);
   /// @brief Declares an extension of SPIR-V. False when the module has it already. The caller knows from which version on
   /// what it needs is a part of SPIR-V.
   bool AddExtension(std::string_view extension);

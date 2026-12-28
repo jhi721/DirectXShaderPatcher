@@ -1145,6 +1145,26 @@ bool ShaderProgram::AddCapability(uint32_t capability) {
   return true;
 }
 
+void ShaderProgram::AddCapabilityOf(uint32_t type) {
+  const std::optional<Shape> shape = ShapeOf(type);
+  if (!shape) return;
+  switch (ScalarType(shape->scalar)) {
+    case ComponentType::F16:
+      AddCapability(SpvCapabilityFloat16);
+      break;
+    case ComponentType::I16:
+    case ComponentType::U16:
+      AddCapability(SpvCapabilityInt16);
+      break;
+    case ComponentType::I8:
+    case ComponentType::U8:
+      AddCapability(SpvCapabilityInt8);
+      break;
+    default:
+      break;
+  }
+}
+
 bool ShaderProgram::AddExtension(std::string_view extension) {
   if (!extensions_.emplace(extension).second) return false;
   added_extensions_.emplace_back(extension);
@@ -1262,6 +1282,7 @@ void ShaderProgram::InsertAs(uint32_t id, uint32_t before, uint32_t opcode, uint
     library_ = NewId();
     insertions_.push_back({memory_model_, {.opcode = SpvOpExtInstImport, .id = library_, .operands = kGlslName}});
   }
+  if (opcode != SpvOpLoad && opcode != SpvOpFConvert && opcode != SpvOpSConvert && opcode != SpvOpUConvert) AddCapabilityOf(type);
   InsertInto(Insertion::Section::Other, before, {.opcode = opcode, .type = type, .id = id, .owner = owner}, std::move(operands));
 }
 

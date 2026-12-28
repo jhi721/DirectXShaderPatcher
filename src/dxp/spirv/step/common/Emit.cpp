@@ -1804,6 +1804,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const 
     result = *added;
     if (opcode == SpvOpBitcast && result == scalar) return operands[0].value();
   }
+  if (opcode != SpvOpFConvert && opcode != SpvOpSConvert && opcode != SpvOpUConvert) program.AddCapabilityOf(scalar);
 
   std::vector<uint32_t> ids;
   if (info.IsOfGroup()) {
