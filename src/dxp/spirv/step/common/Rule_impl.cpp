@@ -40,6 +40,14 @@ std::expected<void, std::string> ValidatePattern(const ValuePattern& pattern, co
     if (pattern.resource->offset) {
       if (auto valid = ValidateConstant(*pattern.resource->offset); !valid) return valid;
     }
+    if (auto valid = common::ValidateMatchResource(*pattern.resource); !valid) return valid;
+  }
+  for (const auto& variable : {pattern.input, pattern.output}) {
+    if (!variable) continue;
+    if (!pattern.op.empty() || pattern.constant || pattern.resource || !pattern.operands.empty() || (pattern.input && pattern.output)) {
+      return std::unexpected("a pattern with an input or an output has nothing else to match");
+    }
+    if (auto valid = common::ValidateMatchInterface(*variable); !valid) return valid;
   }
   if (!pattern.op.empty()) {
     if (pattern.constant) return std::unexpected(std::format("a pattern has either a constant or the op '{}'", pattern.op));

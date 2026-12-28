@@ -209,6 +209,7 @@ std::expected<ShaderProgram, std::string> ShaderProgram::FromBytes(std::span<con
 std::expected<void, std::string> ShaderProgram::Index() {
   definitions_.assign(bound_, kNone);
   declared_.clear();
+  names_.clear();
   decorations_.clear();
   capabilities_.clear();
   extensions_.clear();
@@ -227,6 +228,7 @@ std::expected<void, std::string> ShaderProgram::Index() {
     ForEachId(instruction, [&](uint32_t operand) { in_bounds &= instruction.operands[operand] != 0 && instruction.operands[operand] < bound_; });
     if (!in_bounds)
       return std::unexpected(std::format("an Op{} has an id outside the module's bound", info->name));
+    if (instruction.opcode == SpvOpName) names_.try_emplace(instruction.operands[0], i);
     if (instruction.opcode == SpvOpMemoryModel) memory_model_ = i;
     if (instruction.opcode == SpvOpFunction && first_function_ == kNone) first_function_ = i;
     if (memory_model_ != kNone && i > memory_model_) {
@@ -866,6 +868,11 @@ const Instruction* ShaderProgram::FindDescriptorType(const Instruction& variable
   return type;
 }
 
+std::string ShaderProgram::FindName(uint32_t id) const {
+  const auto it = names_.find(id);
+  return it != names_.end() ? ReadText(instructions_[it->second].operands.subspan(1)) : std::string{};
+}
+
 std::optional<uint32_t> ShaderProgram::FindDecoration(uint32_t id, uint32_t decoration, uint32_t member) const {
   const auto it = decorations_.find({id, member, decoration});
   return it != decorations_.end() ? std::optional(it->second) : std::nullopt;
@@ -881,40 +888,53 @@ bool ShaderProgram::IsPixelShader() const {
   return found;
 }
 
-std::optional<ResourceRead> ShaderProgram::FindResource(const Component& component) const {
-  const Instruction* instruction = nullptr;
+std::optional<VariablePart> ShaderProgram::FindVariable(const Component& component) const {
   Component value = component;
   for (uint32_t hop = 0; hop < kMaxHops; ++hop) {
     const uint32_t definition = FindDefinition(value.id);
     if (definition == kNone) return std::nullopt;
-    instruction = &instructions_[definition];
-    if (instruction->opcode == SpvOpLoad) break;
-    if (instruction->opcode != SpvOpSampledImage && instruction->opcode != SpvOpImage) return std::nullopt;
-    value = Trace({instruction->operands[0], {}, std::move(value.calls)});
+    const Instruction& instruction = instructions_[definition];
+    const bool loaded = instruction.opcode == SpvOpLoad;
+    const uint32_t id = loaded ? instruction.operands[0] : value.id;
+    if (const auto pointer = pointers_.find(id); pointer != pointers_.end()) {
+      Place place = pointer->second;
+      while (variables_.at(place.variable).parameter) {
+        const auto argument = pointers_.find(TakeArgument(place.variable, value.calls));
+        if (argument == pointers_.end()) return std::nullopt;
+        // Behind an index that isn't constant nothing is known.
+        place = {.variable = argument->second.variable, .path = argument->second.exact ? Join(argument->second.path, place.path) : argument->second.path, .exact = place.exact && argument->second.exact};
+      }
+      const Instruction* type = FindType(TypeOf(id));
+      return VariablePart{.variable = place.variable,
+                          .path = std::move(place.path),
+                          .exact = place.exact,
+                          .type = type != nullptr && type->opcode == SpvOpTypePointer ? type->operands[1] : 0,
+                          .inside = component.path,
+                          .loaded = loaded};
+    }
+    if (instruction.opcode != SpvOpSampledImage && instruction.opcode != SpvOpImage) return std::nullopt;
+    value = Trace({instruction.operands[0], {}, std::move(value.calls)});
   }
-  if (instruction->opcode != SpvOpLoad) return std::nullopt;
-  const auto pointer = pointers_.find(instruction->operands[0]);
-  if (pointer == pointers_.end()) return std::nullopt;
-  Place place = pointer->second;
-  while (variables_.at(place.variable).parameter) {
-    const auto argument = pointers_.find(TakeArgument(place.variable, value.calls));
-    if (argument == pointers_.end()) return std::nullopt;
-    place = {.variable = argument->second.variable, .path = Join(argument->second.path, place.path), .exact = place.exact && argument->second.exact};
-  }
-  const auto set = FindDecoration(place.variable, SpvDecorationDescriptorSet);
-  const auto binding = FindDecoration(place.variable, SpvDecorationBinding);
-  if (!set || !binding) return std::nullopt;
-  ResourceRead read{.variable = place.variable, .set = *set, .binding = *binding};
-  const uint32_t storage = variables_.at(place.variable).storage;
-  if (!place.exact || (storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer)) return read;
+  return std::nullopt;
+}
 
-  const Instruction* type = FindType(instructions_[FindDefinition(place.variable)].type);
+std::optional<ResourceRead> ShaderProgram::FindResource(const Component& component) const {
+  const auto place = FindVariable(component);
+  if (!place) return std::nullopt;
+  const auto set = FindDecoration(place->variable, SpvDecorationDescriptorSet);
+  const auto binding = FindDecoration(place->variable, SpvDecorationBinding);
+  if (!set || !binding) return std::nullopt;
+  ResourceRead read{.variable = place->variable, .set = *set, .binding = *binding};
+  const uint32_t storage = variables_.at(place->variable).storage;
+  if (!place->exact || (storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer)) return read;
+
+  const Instruction* type = FindType(instructions_[FindDefinition(place->variable)].type);
   type = type != nullptr && type->opcode == SpvOpTypePointer ? FindType(type->operands[1]) : nullptr;
   uint64_t offset = 0;
   uint32_t stride = 0;  // Of a matrix, which has it where it is a member.
   bool rows = false;
   bool in_buffer = false;  // An array of buffers has no layout.
-  for (const uint32_t index : Join(place.path, component.path)) {
+  for (const uint32_t index : Join(place->path, place->inside)) {
     if (type == nullptr) return read;
     uint32_t next = 0;
     switch (type->opcode) {

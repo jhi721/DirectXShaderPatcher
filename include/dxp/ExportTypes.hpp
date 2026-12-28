@@ -205,6 +205,7 @@ struct ResourceUsage {
   std::optional<uint32_t> structure_stride;
   std::optional<SignatureSemantic> semantic;
   std::optional<InterpolationMode> interpolation;
+  std::optional<std::string> built_in;  ///< SPIR-V inputs and outputs: the specification's name, also of those without a semantic.
 };
 
 /// @brief Immediate values found during pattern matching.

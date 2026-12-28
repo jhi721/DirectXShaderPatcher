@@ -2,19 +2,29 @@
 
 #include <DirectXPackedVector.h>
 #include <spirv/unified1/GLSL.std.450.h>
+#define SPV_ENABLE_UTILITY_CODE  // SpvBuiltInToString
 #include <spirv/unified1/spirv.h>
 
 #include <algorithm>
 #include <format>
+#include <initializer_list>
+#include <iterator>
 #include <optional>
+#include <ranges>
+#include <regex>
 #include <utility>
 
 #include "dxp/spirv/InstructionInfo.hpp"
 #include "dxp/spirv/step/common/Rule_impl.hpp"
 
 namespace dxp::spirv::step::common {
+using dxp::sm6::ResourceClass;
+using dxp::sm6::ResourceKind;
+
 namespace {
 
+constexpr uint32_t kBuiltInsEnd = 0x2000;  // Over the numbers of all built-ins.
+constexpr uint32_t kMaxTypes = 1000;       // In one input or output, to give up on a hostile module.
 constexpr uint32_t kMaxGoals = 1'000'000;  // For one instruction. Real patterns take a few hundred.
 
 /// @brief A pattern with its names looked up.
@@ -25,7 +35,10 @@ struct Node {
   std::string match_capture;
   std::optional<std::vector<double>> constant;
   std::optional<ResourcePattern> resource;
-  std::vector<double> offsets;  ///< Of the resource.
+  std::vector<double> offsets;          ///< Of the resource.
+  std::optional<std::regex> name_like;  ///< The same.
+  std::optional<InterfacePattern> variable;
+  bool output = false;  ///< `variable` is an output.
   std::vector<Node> operands;
   std::vector<Node> alternatives;  ///< For a group: any of them.
 };
@@ -94,6 +107,81 @@ bool IsFollowed(uint32_t opcode) {
   }
 }
 
+std::optional<std::regex> CompileRegex(const std::string& pattern) {
+  try {
+    return std::regex(pattern, std::regex::extended);
+  } catch (const std::regex_error&) {
+    return std::nullopt;
+  }
+}
+
+/// @brief Whether a pattern asks for more than a place, so a set or binding it leaves out can be any.
+bool HasKind(const ResourcePattern& pattern) {
+  return pattern.resource_class || pattern.resource_kind || pattern.element_type || pattern.stride || pattern.resource_name || pattern.resource_name_like;
+}
+
+bool WantsSampler(const ResourcePattern& pattern) {
+  return pattern.resource_class == ResourceClass::Sampler || pattern.resource_kind == ResourceKind::Sampler;
+}
+
+const Instruction* FindType(const ShaderProgram& program, uint32_t type) {
+  const uint32_t definition = program.FindDefinition(type);
+  return definition != kNone ? &program.Instructions()[definition] : nullptr;
+}
+
+bool IsArray(const Instruction* type) { return type != nullptr && (type->opcode == SpvOpTypeArray || type->opcode == SpvOpTypeRuntimeArray); }
+
+/// @brief How many components of a location a number takes.
+uint32_t WidthOf(const ShaderProgram& program, uint32_t scalar) {
+  const ComponentType type = program.ScalarType(scalar);
+  return type == ComponentType::F64 || type == ComponentType::I64 || type == ComponentType::U64 ? 2 : 1;
+}
+
+/// @brief How many locations a value takes ("Location and Component Assignment" in Vulkan's specification).
+uint32_t CountLocations(const ShaderProgram& program, uint32_t type_id, uint32_t& budget) {
+  const Instruction* type = FindType(program, type_id);
+  if (type == nullptr || budget == 0) return 1;
+  --budget;
+  switch (type->opcode) {
+    case SpvOpTypeVector:
+      return WidthOf(program, type->operands[0]) * type->operands[1] > 4 ? 2 : 1;
+    case SpvOpTypeMatrix:
+      return type->operands[1] * CountLocations(program, type->operands[0], budget);
+    case SpvOpTypeArray:
+      return static_cast<uint32_t>(program.ConstantValue({type->operands[1]}).value_or(1.0)) * CountLocations(program, type->operands[0], budget);
+    case SpvOpTypeStruct: {
+      uint32_t count = 0;
+      for (const uint32_t member : type->operands) count += CountLocations(program, member, budget);
+      return count;
+    }
+    default:
+      return 1;
+  }
+}
+
+/// @brief Whether the first index of an input or output is the vertex, which has nothing to do with its location.
+bool HasVertices(const ShaderProgram& program, const Instruction& variable) {
+  if (program.FindDecoration(variable.id, SpvDecorationPatch)) return false;
+  if (program.FindDecoration(variable.id, SpvDecorationPerVertexKHR)) return true;
+  const bool output = variable.operands[0] == SpvStorageClassOutput;
+  for (const Instruction& instruction : program.Instructions()) {
+    if (instruction.opcode == SpvOpFunction) break;
+    if (instruction.opcode != SpvOpEntryPoint) continue;
+    switch (instruction.operands[0]) {
+      case SpvExecutionModelTessellationControl:
+        return true;
+      case SpvExecutionModelTessellationEvaluation:
+      case SpvExecutionModelGeometry:
+        return !output;
+      case SpvExecutionModelMeshEXT:
+        return output;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 /// @brief How many of the first operands are ids. The rest can't be matched.
 size_t CountOperands(const InstructionInfo& info) {
   std::string_view kinds = info.operands;
@@ -115,6 +203,13 @@ std::expected<Node, std::string> Resolve(const Pattern& pattern, const Variables
       node.constant = std::move(*constant);
     }
     node.resource = pattern.resource;
+    if (node.resource && !HasKind(*node.resource)) {
+      node.resource->set = node.resource->set.value_or(0);
+      node.resource->binding = node.resource->binding.value_or(0);
+    }
+    if (node.resource && node.resource->resource_name_like) node.name_like = CompileRegex(*node.resource->resource_name_like);
+    node.variable = pattern.input ? pattern.input : pattern.output;
+    node.output = pattern.output.has_value();
     if (pattern.resource && pattern.resource->offset) {
       auto offsets = ResolveConstant(*pattern.resource->offset, variables);
       if (!offsets) return std::unexpected(std::move(offsets.error()));
@@ -151,7 +246,7 @@ bool SameConstant(ComponentType type, double value, double wanted) {
 
 class Matcher {
  public:
-  explicit Matcher(const MatchContext& ctx) : ctx_(ctx) {}
+  explicit Matcher(const MatchContext& ctx) : ctx_(ctx), pixel_shader_(ctx.program.IsPixelShader()) {}
 
   /// @brief Matches an instruction. Every component of its result has to match, on its own way through the module.
   bool MatchRoot(const Node& root, uint32_t instruction, const std::vector<uint32_t>& calls, MatchResult& result) {
@@ -200,11 +295,13 @@ class Matcher {
         continue;
       }
       if (goal.instruction == kNone) goal.value[0] = Trace(std::move(goal.value[0]));
+      if (node.resource && WantsSampler(*node.resource) && !FollowSampler(goal.value[0])) return false;
       const Component& value = goal.value[0];
       if (!node.match_capture.empty() && !IsCaptured(node.match_capture, goal, captures)) return false;
       if (node.any_constant && !ctx_.program.ConstantValue(value)) return false;
       if (node.constant && !IsConstant(*node.constant, goal)) return false;
       if (node.resource && !IsResource(node, goal)) return false;
+      if (node.variable && !IsInterface(node, goal)) return false;
       if (!node.capture.empty()) captures[node.capture] = {value};
       if (!node.alternatives.empty()) {
         return std::ranges::any_of(node.alternatives, [&](const Node& alternative) {
@@ -314,12 +411,75 @@ class Matcher {
     return wanted == goal.value[0];
   }
 
-  bool IsResource(const Node& node, const Goal& goal) const {
+  /// @brief Goes from an image that is put together with a sampler to the sampler. False for one that is taken out of it.
+  bool FollowSampler(Component& value) {
+    const uint32_t definition = ctx_.program.FindDefinition(value.id);
+    if (definition == kNone) return false;
+    const Instruction& instruction = ctx_.program.Instructions()[definition];
+    if (instruction.opcode == SpvOpImage) return false;
+    if (instruction.opcode == SpvOpSampledImage) value = Trace({instruction.operands[1], {}, std::move(value.calls)});
+    return true;
+  }
+
+  /// @brief Whether a descriptor is what a pattern asks for. That's the same for everything that is read from it.
+  bool IsKind(const Node& node, uint32_t variable) {
+    if (!HasKind(*node.resource)) return true;
+    const auto [known, added] = kinds_.try_emplace({&node, variable}, false);
+    if (added) known->second = CompareKind(node, variable);
+    return known->second;
+  }
+
+  [[nodiscard]] bool CompareKind(const Node& node, uint32_t variable) const {
+    const ResourcePattern& pattern = *node.resource;
+    const auto info = DescribeResource(ctx_.program, ctx_.program.Instructions()[ctx_.program.FindDefinition(variable)]);
+    if (!info) return false;
+    if (pattern.resource_class && info->resource_class != *pattern.resource_class && !(info->combined && *pattern.resource_class == ResourceClass::Sampler)) return false;
+    if (pattern.resource_kind && info->kind != *pattern.resource_kind) {
+      const bool sampler = info->combined && *pattern.resource_kind == ResourceKind::Sampler;
+      const bool structured = info->kind == ResourceKind::RawBuffer && *pattern.resource_kind == ResourceKind::StructuredBuffer;
+      if (!sampler && !structured) return false;
+    }
+    if (pattern.element_type && info->element_type != *pattern.element_type) return false;
+    if (pattern.stride && info->stride != *pattern.stride) return false;
+    std::vector<std::string> names = {ctx_.program.FindName(variable)};
+    if (const Instruction* type = FindType(ctx_.program, info->type); type != nullptr && type->opcode == SpvOpTypeStruct) names.push_back(ctx_.program.FindName(type->id));
+    std::erase(names, "");
+    if (pattern.resource_name && !std::ranges::contains(names, *pattern.resource_name)) return false;
+    return !pattern.resource_name_like || std::ranges::any_of(names, [&](const std::string& name) {
+      try {
+        return node.name_like && std::regex_search(name, *node.name_like);
+      } catch (const std::regex_error&) {
+        return false;  // It takes too long.
+      }
+    });
+  }
+
+  bool IsResource(const Node& node, const Goal& goal) {
     const auto read = ctx_.program.FindResource(goal.value[0]);
-    if (!read || read->set != node.resource->set || read->binding != node.resource->binding) return false;
+    if (!read || read->set != node.resource->set.value_or(read->set) || read->binding != node.resource->binding.value_or(read->binding)) return false;
+    if (!IsKind(node, read->variable)) return false;
     if (node.offsets.empty()) return true;
     if (node.offsets.size() != 1 && node.offsets.size() != goal.width) return false;
     return read->offset && *read->offset == node.offsets[node.offsets.size() == 1 ? 0 : goal.lane];
+  }
+
+  [[nodiscard]] bool IsInterface(const Node& node, const Goal& goal) const {
+    const InterfacePattern& pattern = *node.variable;
+    const auto part = FindInterface(ctx_.program, goal.value[0]);
+    if (!part || part->output != node.output) return false;
+    if (pattern.location && (!part->location || *pattern.location < *part->location || *pattern.location - *part->location >= part->locations)) return false;
+    if (!pattern.built_in.empty() && part->built_in != pattern.built_in) return false;
+    if (pattern.interp_mode && (!pixel_shader_ || part->interpolation != *pattern.interp_mode)) return false;
+    if (pattern.components.empty()) return true;
+    if (!part->component) return false;
+    const auto number = [](char component) { return static_cast<uint32_t>(std::string_view("xyzw").find(component)); };
+    if (!part->loaded) {
+      return std::ranges::all_of(pattern.components, [&](char component) {
+        return number(component) >= *part->component && number(component) - *part->component < part->components;
+      });
+    }
+    if (pattern.components.size() != 1 && pattern.components.size() != goal.width) return false;
+    return *part->component == number(pattern.components[pattern.components.size() == 1 ? 0 : goal.lane]);
   }
 
   bool IsConstant(const std::vector<double>& wanted, const Goal& goal) const {
@@ -331,7 +491,9 @@ class Matcher {
   }
 
   const MatchContext& ctx_;
+  bool pixel_shader_ = false;
   uint32_t goals_ = 0;
+  std::map<std::pair<const Node*, uint32_t>, bool> kinds_;  ///< What IsKind() found, by pattern and variable.
 };
 
 void CollectOpcodes(const Node& node, std::vector<uint32_t>& opcodes) {
@@ -404,6 +566,199 @@ std::expected<std::vector<MatchResult>, std::string> FindMatches(const MatchPatt
     if (matcher.IsOverBudget()) return std::unexpected("the pattern has too many ways to match this module");
   }
   return matches;
+}
+
+std::optional<ResourceInfo> DescribeResource(const ShaderProgram& program, const Instruction& variable) {
+  const uint32_t storage = variable.operands[0];
+  const Instruction* type = program.FindDescriptorType(variable);
+  if (type == nullptr) return std::nullopt;
+  ResourceInfo info{.type = type->id};
+  if (storage == SpvStorageClassUniformConstant) {
+    if (type->opcode == SpvOpTypeSampler) {
+      info.resource_class = ResourceClass::Sampler;
+      info.kind = ResourceKind::Sampler;
+      return info;
+    }
+    if (type->opcode == SpvOpTypeSampledImage) {
+      info.combined = true;
+      type = FindType(program, type->operands[0]);
+    }
+    if (type == nullptr || type->opcode != SpvOpTypeImage) return std::nullopt;
+    if (type->operands[1] == SpvDimBuffer) info.combined = false;  // It has no sampler, GLSL only declares it so.
+    const bool arrayed = type->operands[3] != 0;
+    const bool multisampled = type->operands[4] != 0;
+    info.element_type = program.ScalarType(type->operands[0]);
+    info.format = type->operands[6];
+    // An input attachment is declared like a storage image, but can only be read.
+    if (type->operands[5] == 2 && type->operands[1] != SpvDimSubpassData) info.resource_class = ResourceClass::UAV;
+    switch (type->operands[1]) {
+      case SpvDim1D:
+        info.kind = arrayed ? ResourceKind::Texture1DArray : ResourceKind::Texture1D;
+        break;
+      case SpvDim2D:
+        if (multisampled) {
+          info.kind = arrayed ? ResourceKind::Texture2DMSArray : ResourceKind::Texture2DMS;
+        } else {
+          info.kind = arrayed ? ResourceKind::Texture2DArray : ResourceKind::Texture2D;
+        }
+        break;
+      case SpvDim3D:
+        info.kind = ResourceKind::Texture3D;
+        break;
+      case SpvDimCube:
+        info.kind = arrayed ? ResourceKind::TextureCubeArray : ResourceKind::TextureCube;
+        break;
+      case SpvDimBuffer:
+        info.kind = ResourceKind::TypedBuffer;
+        break;
+      default:
+        break;
+    }
+    return info;
+  }
+  if ((storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer) || type->opcode != SpvOpTypeStruct) return std::nullopt;
+  // Before SPIR-V 1.3 storage buffers were uniforms with a decoration.
+  if (storage == SpvStorageClassUniform && !program.FindDecoration(type->id, SpvDecorationBufferBlock)) {
+    info.resource_class = ResourceClass::CBuffer;
+    info.kind = ResourceKind::CBuffer;
+    return info;
+  }
+  const auto members = std::views::iota(0U, static_cast<uint32_t>(type->operands.size()));
+  const bool read_only = program.FindDecoration(variable.id, SpvDecorationNonWritable) || (!members.empty() && std::ranges::all_of(members, [&](uint32_t member) { return program.FindDecoration(type->id, SpvDecorationNonWritable, member).has_value(); }));
+  info.resource_class = read_only ? ResourceClass::SRV : ResourceClass::UAV;
+  info.kind = ResourceKind::StructuredBuffer;
+  const Instruction* array = members.size() == 1 ? FindType(program, type->operands[0]) : nullptr;
+  if (!IsArray(array)) return info;
+  info.stride = program.FindDecoration(array->id, SpvDecorationArrayStride);
+  if (program.ScalarType(array->operands[0]) == ComponentType::U32 && info.stride == 4U) info.kind = ResourceKind::RawBuffer;
+  return info;
+}
+
+std::optional<InterfacePart> FindInterface(const ShaderProgram& program, const Component& component) {
+  const auto place = program.FindVariable(component);
+  if (!place) return std::nullopt;
+  const Instruction& variable = program.Instructions()[program.FindDefinition(place->variable)];
+  if (variable.operands[0] != SpvStorageClassInput && variable.operands[0] != SpvStorageClassOutput) return std::nullopt;
+  const Instruction* type = FindType(program, variable.type);
+  if (type == nullptr || type->opcode != SpvOpTypePointer) return std::nullopt;
+
+  uint32_t type_id = type->operands[1];
+  std::vector<uint32_t> path = place->path;
+  bool known = place->exact;
+  type = FindType(program, type_id);
+  if (IsArray(type) && HasVertices(program, variable)) {
+    type_id = type->operands[0];
+    if (!path.empty()) {
+      path.erase(path.begin());
+    } else {
+      known |= type_id == place->type;  // Only the vertex isn't constant.
+    }
+  }
+  if (known) path.insert(path.end(), place->inside.begin(), place->inside.end());
+
+  InterfacePart part{.variable = variable.id, .output = variable.operands[0] == SpvStorageClassOutput, .loaded = place->loaded};
+  auto built_in = program.FindDecoration(variable.id, SpvDecorationBuiltIn);
+  auto location = program.FindDecoration(variable.id, SpvDecorationLocation);
+  uint32_t number = program.FindDecoration(variable.id, SpvDecorationComponent).value_or(0);
+  bool flat = false;
+  bool no_perspective = false;
+  bool centroid = false;
+  bool sample = false;
+  const auto add_interpolation = [&](uint32_t id, uint32_t member) {
+    flat |= program.FindDecoration(id, SpvDecorationFlat, member).has_value();
+    no_perspective |= program.FindDecoration(id, SpvDecorationNoPerspective, member).has_value();
+    centroid |= program.FindDecoration(id, SpvDecorationCentroid, member).has_value();
+    sample |= program.FindDecoration(id, SpvDecorationSample, member).has_value();
+  };
+  add_interpolation(variable.id, kNone);
+  uint32_t budget = kMaxTypes;
+  for (const uint32_t index : path) {
+    type = FindType(program, type_id);
+    if (type == nullptr) return std::nullopt;
+    switch (type->opcode) {
+      case SpvOpTypeStruct:
+        if (index >= type->operands.size()) return std::nullopt;
+        if (!built_in) built_in = program.FindDecoration(type_id, SpvDecorationBuiltIn, index);
+        add_interpolation(type_id, index);
+        // Either the variable has the location or each member.
+        if (const auto own = program.FindDecoration(type_id, SpvDecorationLocation, index)) {
+          location = own;
+          number = program.FindDecoration(type_id, SpvDecorationComponent, index).value_or(0);
+        } else if (location) {
+          for (const uint32_t member : type->operands.first(index)) *location += CountLocations(program, member, budget);
+        }
+        break;
+      case SpvOpTypeMatrix:
+      case SpvOpTypeArray:
+        if (location) *location += index * CountLocations(program, type->operands[0], budget);
+        if (built_in) number = index;  // As of ClipDistance.
+        break;
+      case SpvOpTypeVector:
+        number = (built_in ? 0 : number) + (index * WidthOf(program, type->operands[0]));
+        break;
+      default:
+        return std::nullopt;
+    }
+    type_id = program.TypeAt(type_id, {&index, 1});
+  }
+  if (built_in) part.built_in = SpvBuiltInToString(static_cast<SpvBuiltIn>(*built_in));
+  part.locations = CountLocations(program, type_id, budget);
+  // The second source of the blending has the location of the first, and an index that isn't constant can be any.
+  if (built_in || program.FindDecoration(variable.id, SpvDecorationIndex).value_or(0) != 0 || (!known && part.locations != 1)) location.reset();
+  if (known) {
+    if (location) *location += number / 4;  // Of a vector of 64 bit numbers.
+    part.component = location ? number % 4 : number;
+  }
+  part.location = location;
+  for (type = FindType(program, type_id); budget > 0 && type != nullptr && (IsArray(type) || type->opcode == SpvOpTypeMatrix); --budget) {
+    type_id = type->operands[0];
+    type = FindType(program, type_id);
+  }
+  const auto shape = program.ShapeOf(type_id);
+  part.components = shape ? shape->count * WidthOf(program, shape->scalar) : 4;
+  if (part.output || !location) return part;
+  using enum dxp::InterpolationMode;
+  if (flat) {
+    part.interpolation = Constant;
+  } else if (no_perspective) {
+    part.interpolation = sample ? LinearNoperspectiveSample : centroid ? LinearNoperspectiveCentroid
+                                                                       : LinearNoperspective;
+  } else {
+    part.interpolation = sample ? LinearSample : centroid ? LinearCentroid
+                                                          : Linear;
+  }
+  return part;
+}
+
+std::expected<void, std::string> ValidateMatchResource(const ResourcePattern& pattern) {
+  if (pattern.resource_class == ResourceClass::Invalid) return std::unexpected("resource_class is SRV, UAV, CBuffer or Sampler");
+  const ResourceKind kind = pattern.resource_kind.value_or(ResourceKind::Texture2D);
+  const bool image = kind >= ResourceKind::Texture1D && kind <= ResourceKind::TypedBuffer;
+  if (!image && kind != ResourceKind::RawBuffer && kind != ResourceKind::StructuredBuffer && kind != ResourceKind::CBuffer && kind != ResourceKind::Sampler) {
+    return std::unexpected("resource_kind is one that SPIR-V recipes don't know");
+  }
+  if (pattern.element_type) {
+    using enum dxp::ComponentType;
+    if (!std::ranges::contains(std::initializer_list<dxp::ComponentType>{F32, U32, I32, U64, I64}, *pattern.element_type)) return std::unexpected("element_type must be F32, U32, I32, U64 or I64");
+    if (!image) return std::unexpected("only a texture or a TypedBuffer has an element_type");
+  }
+  if (pattern.stride && pattern.resource_kind && kind != ResourceKind::StructuredBuffer) return std::unexpected("only a StructuredBuffer has a stride");
+  if (pattern.resource_name && pattern.resource_name->empty()) return std::unexpected("resource_name is empty");
+  if (pattern.resource_name_like && (pattern.resource_name_like->empty() || !CompileRegex(*pattern.resource_name_like))) {
+    return std::unexpected(std::format("resource_name_like '{}' isn't a regular expression", *pattern.resource_name_like));
+  }
+  return {};
+}
+
+std::expected<void, std::string> ValidateMatchInterface(const InterfacePattern& pattern) {
+  if (pattern.location && !pattern.built_in.empty()) return std::unexpected("an input or output has either a location or a built_in");
+  if (!pattern.built_in.empty()) {
+    const bool known = pattern.built_in != "Unknown" && std::ranges::any_of(std::views::iota(0U, kBuiltInsEnd), [&](uint32_t number) { return pattern.built_in == SpvBuiltInToString(static_cast<SpvBuiltIn>(number)); });
+    if (!known) return std::unexpected(std::format("unknown built_in '{}' (names are the specification's, like FragCoord)", pattern.built_in));
+  }
+  if (pattern.interp_mode == dxp::InterpolationMode::Undefined || pattern.interp_mode == dxp::InterpolationMode::Invalid) return std::unexpected("interp_mode is constant or one of the linear ones");
+  if (pattern.components.size() > 4 || pattern.components.find_first_not_of("xyzw") != std::string::npos) return std::unexpected("components are 1 to 4 of xyzw");
+  return {};
 }
 
 std::expected<void, std::string> ValidateMatchOp(std::string_view op, size_t operands, bool captured, bool root) {

@@ -7,6 +7,7 @@
 #include <spirv/unified1/spirv.h>
 
 #include "dxp/spirv/step/CheckResourceCountStep_impl.hpp"
+#include "dxp/spirv/step/common/Match.hpp"
 #include "dxp/StepConcept.hpp"
 
 namespace dxp::spirv::step {
@@ -15,20 +16,21 @@ std::expected<dxp::CheckResourceCountResults, std::string> Execute(const CheckRe
   dxp::CheckResourceCountResults results;
   for (const Instruction& instruction : ctx.program.Instructions()) {
     if (instruction.opcode != SpvOpVariable) continue;
-    const uint32_t storage = instruction.operands[0];
-    if (storage != SpvStorageClassUniformConstant && storage != SpvStorageClassUniform && storage != SpvStorageClassStorageBuffer) continue;
-    const Instruction* found = ctx.program.FindDescriptorType(instruction);
-    if (found == nullptr) continue;
-    const Instruction& type = *found;
-    if (storage != SpvStorageClassUniformConstant) {
-      // Before SPIR-V 1.3 storage buffers were uniforms with a decoration.
-      ++(storage == SpvStorageClassStorageBuffer || ctx.program.FindDecoration(type.id, SpvDecorationBufferBlock) ? results.uavs : results.cbuffers);
-    } else if (type.opcode == SpvOpTypeSampler) {
-      ++results.samplers;
-    } else if (type.opcode == SpvOpTypeSampledImage) {
-      ++results.textures;
-    } else if (type.opcode == SpvOpTypeImage) {
-      ++(type.operands[5] == 2 ? results.uavs : results.textures);
+    const auto resource = common::DescribeResource(ctx.program, instruction);
+    if (!resource) continue;
+    switch (resource->resource_class) {
+      case dxp::sm6::ResourceClass::UAV:
+        ++results.uavs;
+        break;
+      case dxp::sm6::ResourceClass::CBuffer:
+        ++results.cbuffers;
+        break;
+      case dxp::sm6::ResourceClass::Sampler:
+        ++results.samplers;
+        break;
+      default:
+        ++results.textures;
+        break;
     }
   }
   results.total = results.textures + results.samplers + results.cbuffers + results.uavs;

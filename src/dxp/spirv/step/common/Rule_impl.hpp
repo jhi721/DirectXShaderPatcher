@@ -8,6 +8,8 @@
 
 #include "dxp/CBufferLayout_impl.hpp"
 #include "dxp/ExportTypes.hpp"
+#include "dxp/ExportTypes_impl.hpp"
+#include "dxp/sm6/ResourceTypes_impl.hpp"
 #include "dxp/spirv/step/common/Rule.hpp"
 #include "dxp/spirv/step/DeclareFunctionStep.hpp"
 #include "dxp/ValidationContext.hpp"
@@ -42,7 +44,8 @@ template <>
 struct meta<dxp::spirv::step::ValuePattern> {
   using T = dxp::spirv::step::ValuePattern;
   static constexpr auto value = object("op", &T::op, "capture", &T::capture, "match_capture", &T::match_capture,
-                                       "constant", &T::constant, "resource", &T::resource, "operands", &T::operands);
+                                       "constant", &T::constant, "resource", &T::resource, "input", &T::input,
+                                       "output", &T::output, "operands", &T::operands);
 };
 
 template <>
