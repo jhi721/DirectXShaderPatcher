@@ -21,13 +21,14 @@ std::expected<void, std::string> ResolveCBufferReferences(const ApplyRuleStep& s
 /// @brief YAML deserialization struct for ApplyRuleStep.
 struct ApplyRuleData {
   std::string name;
+  RewriteKind rewrite_mode = RewriteKind::Replace;
   MatchKind match_mode = MatchKind::First;
   bool required = true;
   dxp::ConditionData condition;
   Rule rule;
 
   [[nodiscard]] auto Compile() const -> std::expected<ApplyRuleStep, std::string> {
-    return ApplyRuleStep{.name = name, .required = required, .condition = condition.Compile(), .match_mode = match_mode, .rule = rule};
+    return ApplyRuleStep{.name = name, .required = required, .rewrite_mode = rewrite_mode, .condition = condition.Compile(), .match_mode = match_mode, .rule = rule};
   }
 };
 

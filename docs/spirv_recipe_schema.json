@@ -212,6 +212,27 @@
                      "required": {
                         "type": "boolean"
                      },
+                     "rewrite_mode": {
+                        "type": "string",
+                        "oneOf": [
+                           {
+                              "title": "none",
+                              "const": "none"
+                           },
+                           {
+                              "title": "replace",
+                              "const": "replace"
+                           },
+                           {
+                              "title": "before",
+                              "const": "before"
+                           },
+                           {
+                              "title": "after",
+                              "const": "after"
+                           }
+                        ]
+                     },
                      "rule": {
                         "type": "object",
                         "properties": {
@@ -223,6 +244,9 @@
                               "properties": {
                                  "capture": {
                                     "type": "string"
+                                 },
+                                 "entry_point": {
+                                    "type": "boolean"
                                  },
                                  "feeds": {
                                     "type": "object",

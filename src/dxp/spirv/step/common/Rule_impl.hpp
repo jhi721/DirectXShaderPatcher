@@ -22,7 +22,7 @@ std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& 
 bool IsEmpty(const EmitValue& value);
 
 /// @brief Checks everything about a rule that doesn't depend on the module, and registers its captures for later steps.
-std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContext& ctx);
+std::expected<void, std::string> ValidateRule(const Rule& rule, RewriteKind rewrite_mode, ValidationContext& ctx);
 std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& step, ValidationContext& ctx);
 
 /// @brief Checks the cbuffers and fields that a value and its operands name.
@@ -31,6 +31,12 @@ std::expected<void, std::string> ValidateFields(const EmitValue& value, const dx
 }  // namespace dxp::spirv::step
 
 namespace glz {
+
+template <>
+struct meta<dxp::spirv::step::RewriteKind> {
+  using T = dxp::spirv::step::RewriteKind;
+  static constexpr auto value = enumerate("none", T::None, "replace", T::Replace, "before", T::Before, "after", T::After);
+};
 
 template <>
 struct meta<dxp::spirv::step::MatchKind> {

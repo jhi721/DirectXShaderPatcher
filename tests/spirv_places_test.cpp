@@ -1,18 +1,467 @@
 // SPIR-V recipes: where a rule puts what it emits, and values that are captured for later steps.
 
+#include <algorithm>
+#include <array>
+#include <format>
 #include <iostream>
+#include <ranges>
 
+#include <spirv/unified1/spirv.h>
+
+#include "src/dxp/spirv/InstructionInfo.hpp"
 #include "tests/helper/SpirvRecipeHelper.hpp"
 
 using namespace spirv_test;
+
+namespace {
+
+/// @brief A rule with a rewrite mode, from its lines below `rule:`.
+std::string Placed(const std::string& mode, const std::string& rule, const std::string& matches = "match_all") {
+  return Replaced(Rule(rule, matches), "    rule:\n", "    rewrite_mode: " + mode + "\n    rule:\n");
+}
+
+std::string Match(const std::string& match, const std::string& emit = "[{op: Nop}]") {
+  return "      match: " + match + "\n      emit: " + emit + "\n";
+}
+
+/// @brief The names of a module's instructions in its functions, without variables, constants and what `Color` makes.
+std::string Order(const Bytes& module) {
+  std::string names;
+  const auto program = ShaderProgram::FromBytes(module);
+  if (!program) return "broken";
+  for (const auto& it : program->Instructions().subspan(program->FirstFunction())) {
+    if (it.opcode != SpvOpFunction && it.opcode != SpvOpFunctionEnd) names += std::format("{} ", dxp::spirv::FindInstructionInfo(it.opcode)->name);
+  }
+  return names;
+}
+
+ptrdiff_t CountEffects(const Bytes& module) {
+  const auto program = ShaderProgram::FromBytes(module);
+  return program ? std::ranges::count(program->Instructions(), static_cast<uint32_t>(SpvOpNop), &dxp::spirv::Instruction::opcode) : -1;
+}
+
+/// @brief Checks the instructions around what a rule inserts.
+void CheckOrder(const std::string& recipe, const Bytes& module, const std::string& wanted, const std::string& what, uint32_t matches = 1) {
+  CheckValid(module, what);
+  const RecipeReport report = Apply(recipe, module, what, matches);
+  const std::string order = Order(report.output_bytes);
+  Check(order.contains(wanted), std::format("{}: \"{}\" is in \"{}\"", what, wanted, order));
+}
+
+/// @brief The same in old and new SPIR-V.
+void CheckOrder(const std::string& recipe, const std::string& text, const std::string& wanted, const std::string& what, uint32_t matches = 1) {
+  for (const spv_target_env version : kVersions) CheckOrder(recipe, Assemble(text, version), wanted, what, matches);
+}
+
+/// @brief Puts an access to memory where the rule put an effect: the second output adds up what the first one has there.
+/// So the pixels show between which accesses, how often and in which calls an effect runs.
+Bytes WithAccesses(const Bytes& bytes) {
+  auto program = ShaderProgram::FromBytes(bytes);
+  std::array<uint32_t, 2> outputs{};
+  for (const auto& it : program->Instructions()) {
+    if (it.opcode == SpvOpVariable && it.operands[0] == SpvStorageClassOutput) outputs[program->FindDecoration(it.id, SpvDecorationLocation) == 0U ? 0 : 1] = it.id;
+  }
+  const auto pointer = program->Instructions()[program->FindDefinition(program->TypeOf(outputs[1]))];
+  const uint32_t type = pointer.operands[1];
+  for (uint32_t i = 0; i < program->Instructions().size(); ++i) {
+    if (program->Instructions()[i].opcode != SpvOpNop) continue;
+    const uint32_t first = program->Insert(i, SpvOpLoad, type, {outputs[0]});
+    const uint32_t second = program->Insert(i, SpvOpLoad, type, {outputs[1]});
+    program->Insert(i, SpvOpStore, 0, {outputs[1], program->Insert(i, SpvOpFAdd, type, {first, second})});
+    program->Remove(i);
+  }
+  const auto committed = program->Commit();
+  Check(committed.has_value(), "accesses are inserted: " + (committed ? "" : committed.error()));
+  return program->Serialize();
+}
+
+const std::string kAccess = "%first{0} = OpLoad %vec4 %out\n%second{0} = OpLoad %vec4 %out1\n%both{0} = OpFAdd %vec4 %first{0} %second{0}\nOpStore %out1 %both{0}\n";
+
+/// @brief Compares with a module that has the accesses in its text, at "@". `taken`: what is there before.
+void CheckAccesses(const std::string& recipe, std::string text, const std::string& what, uint32_t matches = 1, const std::string& taken = "") {
+  std::string wanted = text;
+  for (int i = 0; wanted.contains('@'); ++i) wanted = Replaced(wanted, "@", std::vformat(kAccess, std::make_format_args(i)));
+  while (text.contains('@')) text = Replaced(text, "@", taken);
+  for (const spv_target_env version : kVersions) {
+    const Bytes module = Assemble(text, version);
+    CheckValid(module, what);
+    const Bytes changed = WithAccesses(Apply(recipe, module, what, matches).output_bytes);
+    CheckValid(changed, what);
+    const Bytes expected = Assemble(wanted, version);
+    for (uint32_t seed = 1; seed <= 12; ++seed) Check(std::ranges::equal(Draw(changed, seed), Draw(expected, seed), IsClose), std::format("{}: the accesses of pixel {} have the right order", what, seed));
+  }
+}
+
+const std::string kStores = "OpStore %out %input\n%product = OpFMul %vec4 %color %input\nOpStore %out %product\n%last = OpFSub %vec4 %product %one4\nOpStore %out %last\n";
+
+// ── Modes ───────────────────────────────────────────────────────────────────
+
+void CheckModes() {
+  const std::string text = Module(Color(kStores));
+  CheckOrder(Placed("before", Match("{op: Store}")), text, "Nop Store FMul Nop Store FSub Nop Store Return", "before stores", 3);
+  CheckOrder(Placed("after", Match("{op: Store}")), text, "Store Nop FMul Store Nop FSub Store Nop Return", "after stores", 3);
+  CheckOrder(Placed("before", Match("{op: Store}"), "first"), text, "Nop Store FMul Store FSub Store Return", "before the first store");
+  CheckOrder(Placed("after", Match("{op: Store}"), "last"), text, "Store FMul Store FSub Store Nop Return", "after the last store");
+  CheckOrder(Placed("before", Match("{op: FMul}")), text, "Store Nop FMul Store", "before a calculation");
+  CheckOrder(Placed("after", Match("{op: FMul}")), text, "Store FMul Nop Store", "after a calculation");
+  CheckOrder(Placed("replace", Match("{op: FMul}")), text, "Store FMul Nop Store", "an effect that replaces no value");
+  CheckOrder(Rule(Match("{op: FMul}")), text, "Store FMul Nop Store", "replace is the default");
+  CheckOrder(Placed("before", Match("{op: Return}")), text, "Store Nop Return", "before the end");
+
+  CheckAccesses(Placed("before", Match("{op: Store}")), Module(Color("@OpStore %out %input\n%product = OpFMul %vec4 %color %input\n@OpStore %out %product\n")), "accesses before stores", 2);
+  CheckAccesses(Placed("after", Match("{op: Store}")), Module(Color("OpStore %out %input\n@%product = OpFMul %vec4 %color %input\nOpStore %out %product\n@")), "accesses after stores", 2);
+  CheckAccesses(Placed("before", Match("{op: Return}")), Module(Color("OpStore %out %input\nOpStore %out %color\n@")), "accesses at the end");
+
+  // The order of the emits, next to values.
+  const std::string both = "[{op: Nop}, {name: x, op: FNegate, operands: [{capture: color}]}, {op: Nop}, {op: FMul, operands: [{capture: x}, {constant: 0.5}], replace_captured: color}, {op: Nop}]";
+  const std::string store = Match("{op: Store, operands: [{}, {op: FAdd, capture: color}]}", both);
+  CheckOrder(Placed("before", store), Module(Color("OpStore %out %input\nOpStore %out %color\n")), "FAdd Store Nop FNegate Nop FMul Nop Store Return", "emits stay in order");
+
+  // None finds and captures, for later steps too.
+  const Bytes module = Assemble(text);
+  const auto found = Run(Placed("none", Match("{op: FMul, capture: product}", "[{op: Nop}]")) + "  - kind: apply_rule\n    name: later\n    rewrite_mode: before\n    rule:\n" + Match("{op: Store, operands: [{}, {op: FSub, capture: last, operands: [{match_capture: product}]}]}", "[{op: FNegate, operands: [{capture: product}], replace_captured: last}]"), module);
+  Check(found.has_value(), "none: " + (found ? "" : found.error()));
+  if (found) {
+    const auto results = std::get<dxp::ApplyRuleResults>(found->steps[0].results);
+    Check(results.match_count == 1 && results.applied_count == 0 && CountEffects(found->output_bytes) == 0, "none emits nothing");
+    CheckValid(found->output_bytes, "none");
+    CheckPixels(module, found->output_bytes, "a capture of a step that emits nothing", [](std::vector<double> old, const auto&) {
+      for (size_t i = 0; i < 4; ++i) old[i] = -(old[i] + 1.0);
+      return old;
+    });
+  }
+  const auto only = Run(Placed("none", Match("{op: FMul}")), module);
+  Check(only && !only->modified && only->output_bytes == module, "none leaves the module as it is");
+
+  CheckError(Placed("replace_range", Match("{op: Store}")), module, "parse: ");
+  CheckError(Replaced(Placed("before", Match("{op: Store}")), "    rule:\n", "    insert_index: 0\n    rule:\n"), module, "insert_index");
+  CheckError(Replaced(Placed("before", Match("{op: Store}")), "    rule:\n", "    range_start_offset: 0\n    rule:\n"), module, "range_start_offset");
+  for (const std::string mode : {"before", "after"}) {
+    CheckError(Placed(mode, Match("{op: FMul, capture: x}", "[{op: FNegate, operands: [{capture: x}]}]")), module, "emit replaces nothing: one needs replace_captured");
+  }
+}
+
+// ── Values ──────────────────────────────────────────────────────────────────
+
+void CheckValues() {
+  const Bytes module = Assemble(Module(Color("%product = OpFMul %vec4 %color %color\nOpStore %out %product\nOpStore %out1 %color\n")));
+  const std::string twice = "[{op: FMul, operands: [{capture: color}, {constant: 2}], replace_captured: color}]";
+  const auto pixels = [&](const std::string& recipe, const std::string& what, double first, double second) {
+    const RecipeReport report = Apply(recipe, module, what);
+    if (!report.modified) return Check(false, what + ": it changes the module");
+    CheckPixels(module, report.output_bytes, what, [&](std::vector<double> old, const auto&) {
+      for (size_t i = 0; i < 8; ++i) old[i] *= i < 4 ? first : second;
+      return old;
+    });
+  };
+  const std::string product = "{op: FMul, capture: product, operands: [{capture: color}, {match_capture: color}]}";
+  pixels(Placed("before", Match(product, twice)), "an operand, before the instruction", 4.0, 2.0);
+  pixels(Placed("after", Match("{op: FMul, capture: product, operands: [{capture: color}]}", "[{op: FMul, operands: [{capture: product}, {constant: 2}], replace_captured: product}]")), "a result, after the instruction", 2.0, 1.0);
+  // As before there were modes: the store stays and gets the new value, which is also used by what comes earlier.
+  pixels(Rule(Match("{op: Store, operands: [{}, {op: FAdd, capture: color}]}", twice)), "a stored value, wherever it is used", 4.0, 2.0);
+
+  const Bytes stored = Assemble(Module(Color("OpStore %out %color\nOpStore %out1 %color\n")));
+  const RecipeReport last = Apply(Placed("before", Match("{op: Store, operands: [{}, {op: FAdd, capture: color}]}", twice), "first"), stored, "a stored value");
+  CheckPixels(stored, last.output_bytes, "a stored value", [](std::vector<double> old, const auto&) {
+    for (double& number : old) number *= 2.0;
+    return old;
+  });
+  CheckError(Placed("before", Match("{op: Store, operands: [{}, {op: FAdd, capture: color}]}", twice)), module, "can't replace 'color': the replaced value is also used before the instruction that replaces it");
+  CheckError(Placed("after", Match(product, twice)), module, "can't replace 'color': the replaced value is also used before the instruction that replaces it");
+  CheckError(Placed("before", Match("{op: FMul, capture: product}", "[{op: FNegate, operands: [{capture: product}], replace_captured: product}]")), module, "'product' isn't known before the matched instruction, where the emit goes");
+  CheckError(Rule(Match(product, "[{op: Nop}, " + twice.substr(1))), module, "can't replace 'color': the replaced value is also used before the instruction that replaces it");
+}
+
+// ── Instructions without a result ───────────────────────────────────────────
+
+void CheckTakenOut() {
+  const std::string text = Module(Color(kStores));
+  const std::string store = "{op: Store, operands: [{}, {op: FSub}]}";
+  CheckOrder(Placed("replace", Match(store)), text, "Store FMul Store Nop Return", "an effect takes the place of a store, and its value goes");
+  CheckAccesses(Placed("replace", Match(store)), Replaced(Module(Color(kStores)), "OpStore %out %last\n", "@"), "accesses that replace a store", 1, "OpStore %out %last\n");
+  const auto kept = Run(Placed("replace", Match("{op: Store, operands: [{}, {op: FSub, capture: last}]}")) + "  - kind: apply_rule\n    name: later\n    rewrite_mode: before\n    rule:\n" + Match("{op: Store, operands: [{}, {op: FAdd, capture: x}]}"), Assemble(text));
+  Check(kept && kept->modified, "a captured value stays for later steps");
+
+  const Bytes module = Assemble(text);
+  CheckError(Rule(Match("{op: Store, operands: [{}, {op: FMul, capture: x}]}", "[{op: Nop}, {op: FNegate, operands: [{capture: x}], replace_captured: x}]")), module, "a rule that replaces a value leaves 'Store' in the shader, so its other instructions need rewrite_mode before or after");
+  CheckError(Rule(Match("{op: Store, feeds: {output: 0}}")), module, "'Store' has no value that feeds an output");
+
+  // Discards, and writes to an image with captures of what they get.
+  const std::string discard = "%x = OpCompositeExtract %float %input 0\n%small = OpFOrdLessThan %bool %x %f0\nOpSelectionMerge %end None\nOpBranchConditional %small %drop %end\n%drop = OpLabel\nOpKill\n%end = OpLabel\nOpStore %out %color\n";
+  CheckOrder(Placed("before", Match("{op: Kill}")), Module(Color(discard)), "Label Nop Kill Label", "before a discard");
+  const std::string image = "%image_type = OpTypeImage %float 2D 0 0 0 2 Rgba16f\n%image_pointer = OpTypePointer UniformConstant %image_type\n%image = OpVariable %image_pointer UniformConstant\n%ivec2 = OpTypeVector %int 2\n%origin = OpConstantComposite %ivec2 %n0 %n1\n";
+  const auto write = [&](spv_target_env version) {
+    // From 1.4 on an entry point lists all of its variables.
+    return Assemble(Added("%loaded = OpLoad %image_type %image\nOpImageWrite %loaded %origin %color\nOpStore %out %color\n", image, "OpDecorate %image DescriptorSet 2\nOpDecorate %image Binding 5\n", version == SPV_ENV_UNIVERSAL_1_6 ? " %image" : ""), version);
+  };
+  const std::string captures = "{op: ImageWrite, operands: [{resource: {set: 2, binding: 5}, capture: target}, {capture: at}, {op: FAdd, capture: texel}]}";
+  for (const spv_target_env version : kVersions) {
+    CheckOrder(Placed("after", Match(captures)), write(version), "ImageWrite Nop Store", "after a write to an image");
+    CheckOrder(Placed("replace", Match(captures)), write(version), "FAdd Nop Store", "an effect for a write to an image");
+  }
+  const Bytes image_module = write(SPV_ENV_UNIVERSAL_1_0);
+  const RecipeReport report = Apply(Placed("before", Match(captures, "[{op: FMul, operands: [{capture: texel}, {constant: 0.5}], replace_captured: texel}]")), image_module, "what is written to an image");
+  Check(report.resource_usage.contains("target") && report.resource_usage.at("target").register_index == 5 && report.resource_usage.at("target").space == 2, "the image is reported");
+  Check(report.immediate_values.contains("at") && report.immediate_values.at("at").raw_values == std::vector<uint64_t>{0, 1}, "the place in it is reported");
+  Check(Order(report.output_bytes).contains("FMul ImageWrite"), "the image gets the new value");
+}
+
+// ── Blocks ──────────────────────────────────────────────────────────────────
+
+void CheckBlocks() {
+  const std::string branches = R"(%a = OpVariable %local Function
+%b = OpVariable %local Function
+%input = OpLoad %vec4 %in
+%x = OpCompositeExtract %float %input 0
+%big = OpFOrdGreaterThan %bool %x %f0
+OpSelectionMerge %end None
+OpBranchConditional %big %then %else
+%then = OpLabel
+%doubled = OpFAdd %vec4 %input %input
+OpBranch %end
+%else = OpLabel
+OpBranch %end
+%end = OpLabel
+%first = OpPhi %vec4 %doubled %then %input %else
+%second = OpPhi %vec4 %input %then %one4 %else
+%sum = OpFAdd %vec4 %first %second
+OpStore %out %sum
+)";
+  const std::string text = Module(branches);
+  CheckOrder(Placed("before", Match("{op: BranchConditional}")), text, "FOrdGreaterThan Nop SelectionMerge BranchConditional", "before a branch with a merge");
+  CheckOrder(Placed("before", Match("{op: SelectionMerge}")), text, "FOrdGreaterThan Nop SelectionMerge BranchConditional", "before a merge");
+  CheckOrder(Placed("before", Match("{op: Branch}")), text, "FAdd Nop Branch Label Nop Branch", "before branches", 2);
+  CheckOrder(Placed("after", Match("{op: Phi}"), "first"), text, "Phi Phi Nop FAdd", "after the phis");
+  CheckOrder(Placed("after", Match("{op: Variable}"), "first"), text, "Variable Variable Nop Load", "after the variables");
+  CheckOrder(Placed("after", Match("{op: Label}")), text, "Variable Variable Nop Load CompositeExtract FOrdGreaterThan SelectionMerge BranchConditional Label Nop FAdd Branch Label Nop Branch Label Phi Phi Nop FAdd", "at the begin of blocks", 4);
+  CheckOrder(Placed("before", Match("{op: BranchConditional, operands: [{op: FOrdGreaterThan, capture: big}]}", "[{op: LogicalNot, operands: [{capture: big}], replace_captured: big}]")), text, "FOrdGreaterThan LogicalNot SelectionMerge BranchConditional", "a condition");
+
+  const std::string loop = R"(%i = OpVariable %local Function
+%input = OpLoad %vec4 %in
+OpStore %i %input
+OpBranch %head
+%head = OpLabel
+OpLoopMerge %end %next None
+OpBranch %body
+%body = OpLabel
+%old = OpLoad %vec4 %i
+%new = OpFAdd %vec4 %old %one4
+OpStore %i %new
+%x = OpCompositeExtract %float %new 0
+%more = OpFOrdLessThan %bool %x %f2
+OpBranch %next
+%next = OpLabel
+OpBranchConditional %more %head %end
+%end = OpLabel
+OpStore %out %new
+)";
+  CheckOrder(Placed("before", Match("{op: LoopMerge}")), Module(loop), "Branch Label Nop LoopMerge Branch", "before the merge of a loop");
+  CheckOrder(Placed("before", Match("{op: Branch}")), Module(loop), "Store Nop Branch Label Nop LoopMerge Branch", "before the branch of a loop", 3);
+
+  const Bytes module = Assemble(text);
+  for (const std::string op : {"Phi", "Variable", "Label"}) CheckError(Placed("before", Match("{op: " + op + "}")), module, "nothing can be inserted before '" + op + "': a block begins with its label, phis and variables");
+  for (const std::string op : {"Return", "ReturnValue", "Kill", "Branch", "BranchConditional", "Switch", "Unreachable", "TerminateInvocation"}) {
+    CheckError(Placed("after", Match("{op: " + op + "}")), module, "nothing can be inserted after '" + op + "': it ends its block");
+    CheckError(Placed("replace", Match("{op: " + op + "}")), module, "'" + op + "' can't be replaced: a block has to keep its end");
+  }
+  for (const std::string op : {"SelectionMerge", "LoopMerge"}) {
+    CheckError(Placed("after", Match("{op: " + op + "}")), module, "nothing can be inserted after '" + op + "': its branch has to follow it");
+    CheckError(Placed("replace", Match("{op: " + op + "}")), module, "'" + op + "' can't be replaced: a block has to keep its end");
+  }
+}
+
+// ── Functions ───────────────────────────────────────────────────────────────
+
+const std::string kFunctions = R"(%write_type = OpTypeFunction %void %vec4
+%curve_type = OpTypeFunction %vec4 %vec4
+%write = OpFunction %void None %write_type
+%write_x = OpFunctionParameter %vec4
+%write_entry = OpLabel
+OpStore %out %write_x
+@OpReturn
+OpFunctionEnd
+%curve = OpFunction %vec4 None %curve_type
+%curve_x = OpFunctionParameter %vec4
+%curve_entry = OpLabel
+%curve_result = OpExtInst %vec4 %glsl FAbs %curve_x
+#OpReturnValue %curve_result
+OpFunctionEnd
+)";
+
+/// @brief A module with those functions. `write` and `curve` go to the places in them.
+std::string Calls(const std::string& body, const std::string& write = "", const std::string& curve = "") {
+  return Module(Color(body), "", "%vec4", Replaced(Replaced(kFunctions, "@", write), "#", curve));
+}
+
+void CheckFunctions() {
+  const std::string body = "%done = OpFunctionCall %void %write %input\n%again = OpFunctionCall %void %write %color\n";
+  CheckAccesses(Placed("before", Match("{op: Return, entry_point: true}")), Calls(body + "@"), "the end of the shader");
+  CheckAccesses(Placed("before", Match("{op: Return, entry_point: false}")), Calls(body, "@"), "the end of a function, in all of its calls");
+  CheckAccesses(Placed("before", Match("{op: Return, entry_point: true}"), "last"), Calls(body + "@"), "the last end of the shader");
+  CheckAccesses(Placed("after", Match("{op: Store}")), Calls(body, "@"), "a store in a function, in all of its calls");
+  const std::string ambiguous = "a matched Return is of a function that the shader calls, so it isn't the end of the shader: match needs entry_point, true for the end of the shader, false for such functions";
+  CheckError(Placed("before", Match("{op: Return}")), Assemble(Calls(body)), ambiguous);
+  Apply(Rule("      match: {op: Return}\n"), Assemble(Calls(body)), "a rule that only finds", 2);
+  Apply(Rule("      match: {op: Store, entry_point: true}\n"), Assemble(Calls(body)), "another instruction in the entry point", 0);
+
+  // Several ways out.
+  const std::string early = "%x = OpCompositeExtract %float %input 0\n%small = OpFOrdLessThan %bool %x %f0\nOpStore %out %input\nOpSelectionMerge %end None\nOpBranchConditional %small %leave %end\n%leave = OpLabel\nOpStore %out %one4\n@OpReturn\n%end = OpLabel\nOpStore %out %color\n@";
+  CheckAccesses(Placed("before", Match("{op: Return, entry_point: true}")), Module(Color(early)), "every end of the shader", 2);
+
+  // A match in one of the calls doesn't move, as it would without an effect.
+  const std::string curves = "%a = OpFunctionCall %vec4 %curve %color\n%product = OpFMul %vec4 %input %input\n%b = OpFunctionCall %vec4 %curve %product\nOpStore %out %a\nOpStore %out1 %b\n";
+  const Bytes module = Assemble(Calls(curves));
+  const std::string shared = "the matched instruction is in a function with other calls, that the rule doesn't match or apply to";
+  const std::string one = "{op: GLSL.FAbs, capture: y, operands: [{op: FMul, capture: x}]}";
+  const std::string all = "{op: GLSL.FAbs, capture: y, operands: [{op: %, capture: x}]}";
+  const std::string half = "[{op: FMul, operands: [{capture: y}, {constant: 0.5}], replace_captured: y}]";
+  Apply(Rule(Match(one, half)), module, "a value for one of the calls");
+  for (const std::string mode : {"replace", "before", "after"}) CheckError(Placed(mode, Match(one)), module, shared);
+  CheckError(Placed("after", Match(one, half)), module, shared);
+
+  // All of the calls match, each for itself: they have the same instruction, so it gets the effect once.
+  const Bytes sums = Assemble(Calls(Replaced(curves, "OpFMul", "OpFAdd")));
+  const std::string sum = Replaced(all, "%", "FAdd");
+  const RecipeReport once = Apply(Placed("after", Match(sum)), sums, "a match in all of the calls", 2);
+  Check(CountEffects(once.output_bytes) == 1 && Order(once.output_bytes).contains("GLSL.FAbs Nop ReturnValue"), "a match in all of the calls is changed once");
+  CheckError(Placed("after", Match(sum), "first"), sums, shared);
+  CheckAccesses(Placed("after", Match(sum)), Calls("OpStore %out %color\n" + Replaced(Replaced(curves, "OpFMul", "OpFAdd"), "OpStore %out %a\nOpStore %out1 %b\n", "%c = OpFAdd %vec4 %a %b\nOpStore %out %c\n"), "", "@"), "accesses in all of the calls", 2);
+  // An effect in a declared function is one too.
+  const std::string act = Placed("replace", Match(one, "[{function: act}]"));
+  CheckError(act.substr(0, act.find("  - kind")) + "  - {kind: declare_function, name: act, params: [], emit: [{op: Nop}]}\n" + act.substr(act.find("  - kind")), module, shared);
+
+  // Each of the calls passes another number, which the function's one instruction can't have.
+  const std::string scale = "%scale_type = OpTypeFunction %vec4 %vec4 %float\n%scale = OpFunction %vec4 None %scale_type\n%scale_x = OpFunctionParameter %vec4\n%scale_s = OpFunctionParameter %float\n%scale_entry = OpLabel\n%scale_y = OpVectorTimesScalar %vec4 %scale_x %scale_s\nOpReturnValue %scale_y\nOpFunctionEnd\n";
+  const Bytes scales = Assemble(Module(Color("%a = OpFunctionCall %vec4 %scale %color %f2\n%b = OpFunctionCall %vec4 %scale %color %half\nOpStore %out %a\nOpStore %out1 %b\n"), "", "%vec4", scale));
+  const std::string scaled = "{op: FMul, capture: y, operands: [{op: FAdd, capture: x}, {op: constant, capture: s}]}";
+  CheckError(Placed("after", Match(scaled, "[{op: Nop}, {op: FMul, operands: [{capture: y}, {capture: s}], replace_captured: y}]")), scales, "'s' is another value in each call of the function");
+  Check(CountEffects(Apply(Placed("after", Match(scaled)), scales, "a number that isn't used", 2).output_bytes) == 1, "a number that isn't used can differ");
+
+  // What the function gets is known in it by its parameter, but it's calculated in the caller.
+  CheckSame(Placed("after", Match(sum, "[{op: Nop}, {op: FMul, operands: [{capture: y}, {capture: x}], replace_captured: y}]")), sums,
+            Assemble(Module(Color("%positive = OpExtInst %vec4 %glsl FAbs %color\n%a = OpFMul %vec4 %positive %color\nOpStore %out %a\nOpStore %out1 %a\n"))), "a parameter in all of the calls", {}, 2);
+}
+
+// ── Outputs ─────────────────────────────────────────────────────────────────
+
+void CheckFeeds() {
+  const std::string body = "%power = OpExtInst %vec4 %glsl FAbs %color\nOpStore %out1 %power\n%clamped = OpExtInst %vec4 %glsl FClamp %color %zero4 %one4\nOpStore %out %clamped\n";
+  const std::string clamp = "{op: saturate, capture: clamped, operands: [{capture: color}], feeds: {output: 0, components: xyz}}";
+  const std::string emit = "[{op: Nop}, {capture: color, replace_captured: clamped}, {op: Nop}]";
+  for (const auto& [mode, order] : {std::pair("replace", "GLSL.FClamp Nop Nop"), std::pair("after", "GLSL.FClamp Nop Nop"), std::pair("before", "Nop Nop GLSL.FClamp")}) {
+    const Bytes module = Assemble(Module(Color(body)));
+    const RecipeReport report = Apply(Placed(mode, Match(clamp, emit)), module, std::string("feeds with ") + mode);
+    Check(Order(report.output_bytes).contains(order), std::format("feeds with {}: \"{}\" is in \"{}\"", mode, order, Order(report.output_bytes)));
+    if (!report.modified) continue;
+    CheckPixels(module, report.output_bytes, std::string("feeds with ") + mode, [](std::vector<double> old, const std::vector<double>& unclamped) {
+      std::copy_n(unclamped.begin(), 3, old.begin());
+      return old;
+    });
+  }
+
+  // In a function: when all of its calls feed the output it can stay there, else it can't.
+  const std::string functions = R"(%curve_type = OpTypeFunction %float %float
+%curve = OpFunction %float None %curve_type
+%curve_x = OpFunctionParameter %float
+%curve_entry = OpLabel
+%curve_y = OpFMul %float %curve_x %f2
+%curve_result = OpExtInst %float %glsl FClamp %curve_y %f0 %f1
+OpReturnValue %curve_result
+OpFunctionEnd
+)";
+  const std::string calls = "%input = OpLoad %vec4 %in\n%x = OpCompositeExtract %float %input 0\n%y = OpCompositeExtract %float %input 1\n%a = OpFunctionCall %float %curve %x\n%b = OpFunctionCall %float %curve %y\n%all = OpCompositeConstruct %vec4 %a %b %a %f1\nOpStore %out %all\nOpStore %out1 %input\n";
+  const std::string half = "[{op: Nop}, {op: FMul, operands: [{capture: color}, {constant: 0.5}], replace_captured: clamped}]";
+  for (const spv_target_env version : kVersions) {
+    const Bytes module = Assemble(Module(calls, "", "%vec4", functions), version);
+    CheckValid(module, "calls that feed the output");
+    const RecipeReport report = Apply(Placed("after", Match(clamp, half)), module, "all of the calls feed the output", 2);
+    Check(CountEffects(report.output_bytes) == 1, "all of the calls feed the output: one effect");
+    if (report.modified) {
+      CheckPixels(module, report.output_bytes, "all of the calls feed the output", [](std::vector<double> old, const std::vector<double>& unclamped) {
+        for (size_t i = 0; i < 3; ++i) old[i] = unclamped[i] * 0.5;
+        return old;
+      });
+    }
+  }
+}
+
+// ── Modules of compilers ────────────────────────────────────────────────────
+
+void CheckCompilers(const std::filesystem::path& folder) {
+  size_t modules = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(folder)) {
+    if (entry.path().extension() != ".spvasm") continue;
+    const std::string what = entry.path().filename().string();
+    const std::string text = ReadText(entry.path());
+    for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_0, SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) {
+      const Bytes module = Assemble(text, version);
+      if (!IsValid(module)) continue;  // Some need a newer version, or list only what an older one asks for.
+      ++modules;
+      const auto end = Run(Placed("before", Match("{op: Return, entry_point: true}")), module);
+      Check(end && end->modified, what + ": the end of the shader" + (end ? "" : ": " + end.error()));
+      if (!end) continue;
+      CheckValid(end->output_bytes, what);
+      Check(Order(end->output_bytes).contains("Nop Return "), what + ": it is before the end");
+      Check(Draw(module, 3) == Draw(end->output_bytes, 3), what + ": the pixels stay");
+      for (const std::string op : {"Store", "Load", "Label", "FunctionCall", "Phi"}) {
+        const auto after = Run(Placed("after", Match("{op: " + op + "}")), module);
+        Check(after.has_value(), what + " after " + op + ": " + (after ? "" : after.error()));
+        if (after && after->modified) CheckValid(after->output_bytes, what + " after " + op);
+      }
+    }
+  }
+  Check(modules > 20, std::format("{} modules of compilers are valid", modules));
+}
+
+// Broken modules may be changed or not, but there is always an end, and an error has a message.
+void CheckBroken(const std::string& text) {
+  const std::vector<uint32_t> words = ToWords(Assemble(text));
+  std::vector<Recipe> recipes;
+  for (const std::string op : {"Label", "Phi", "Variable", "Store", "FMul"}) recipes.push_back(*Recipe::ParseFromText(Placed("after", Match("{op: " + op + "}"))));
+  for (const std::string op : {"Return", "Branch", "BranchConditional", "SelectionMerge"}) recipes.push_back(*Recipe::ParseFromText(Placed("before", Match("{op: " + op + ", entry_point: true}"))));
+  recipes.push_back(*Recipe::ParseFromText(Placed("replace", Match("{op: Store}"))));
+  for (size_t i = 0; i < words.size(); ++i) {
+    for (const uint32_t value : {0U, 0xFFFFFFFFU, words[i] + 1, words[i] - 1, words[i] ^ 0x10000U}) {
+      std::vector<uint32_t> changed = words;
+      changed[i] = value;
+      for (const Recipe& recipe : recipes) {
+        const auto report = recipe.Execute(ToBytes(changed));
+        if (!report) Check(!report.error().empty(), "an error has a message");
+      }
+    }
+  }
+}
+
+// ── The editor ──────────────────────────────────────────────────────────────
+
+void CheckRemove() {
+  auto program = ShaderProgram::FromBytes(Assemble(Module(Color("%product = OpFMul %vec4 %color %color\nOpStore %out %product\nOpStore %out %color\n"))));
+  const auto instructions = program->Instructions();
+  const auto store = std::ranges::find(instructions, static_cast<uint32_t>(SpvOpStore), &dxp::spirv::Instruction::opcode);
+  program->Remove(static_cast<uint32_t>(store - instructions.begin()));
+  Check(program->Commit().has_value(), "a store is removed");
+  CheckValid(program->Serialize(), "a removed store");
+  Check(Order(program->Serialize()) == "Label Load FAdd Store Return ", "a store goes with what only it used: " + Order(program->Serialize()));
+  const Bytes before = program->Serialize();
+  Check(program->Commit().has_value() && program->Serialize() == before, "it is removed once");
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   if (argc != 2) {
     std::cerr << "Usage: spirv_places_test <folder of the test modules>\n";
     return 1;
   }
-  Check(!ReadText(std::filesystem::path(argv[1]) / "dxc_1.spvasm").empty(), "the folder has the test modules");
-  for (const spv_target_env version : kVersions) CheckValid(Assemble(Module(Color("OpStore %out %color\n")), version), "the module that tests change");
+  CheckModes();
+  CheckValues();
+  CheckTakenOut();
+  CheckBlocks();
+  CheckFunctions();
+  CheckFeeds();
+  CheckCompilers(argv[1]);
+  CheckBroken(ReadText(std::filesystem::path(argv[1]) / "calls_4.spvasm"));
+  CheckRemove();
   if (failures == 0) std::cout << "spirv_places_test passed\n";
   return failures == 0 ? 0 : 1;
 }

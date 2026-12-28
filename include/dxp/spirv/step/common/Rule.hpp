@@ -17,6 +17,16 @@ enum class MatchKind : std::uint8_t {
   MatchAll,
 };
 
+/// @brief What a rule does with its `emit`. As in the other backends, without `replace_range`: a pattern is one calculation,
+/// not a range of instructions.
+enum class RewriteKind : std::uint8_t {
+  None,     ///< It only finds and captures.
+  Replace,  ///< New values go where they replace others. Instructions with an effect go after the matched one, or take the
+            ///< place of one without a result.
+  Before,   ///< Everything goes right before the matched instruction.
+  After,    ///< Everything goes right after it.
+};
+
 /// @brief A number, or the name of an env variable that has it.
 using Number = std::variant<std::string, double>;
 /// @brief One number for all components, or one for each.
@@ -57,6 +67,7 @@ struct MatchPattern {
   std::string capture;
   std::vector<ValuePattern> operands;
   std::optional<FeedsPattern> feeds;
+  std::optional<bool> entry_point;  ///< True: only in the function that the shader starts and ends in. False: only in those it calls.
 };
 
 /// @brief A value to make: one of `op`, `function`, `capture`, `constant` and `resource`.

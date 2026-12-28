@@ -92,6 +92,9 @@ struct Insertion {
   Section section = Section::Other;
 };
 
+/// @brief Whether the instruction ends a block.
+bool IsTerminator(uint32_t opcode);
+
 /// @brief A SPIR-V module, read as a graph of values and changed in place.
 ///
 /// Instructions are addressed by their index in Instructions(). Changes are collected and made by Commit(), which
@@ -166,7 +169,8 @@ class ShaderProgram {
   [[nodiscard]] uint32_t BlockEnd(uint32_t instruction) const;
   /// @brief Where a variable of the instruction's function is declared.
   [[nodiscard]] uint32_t VariablesBegin(uint32_t instruction) const;
-  /// @brief The first place after the result of an instruction or a parameter is known.
+  /// @brief The first place after the result of an instruction or a parameter is known, and after the phis and variables that
+  /// begin its block.
   [[nodiscard]] uint32_t PlaceAfter(uint32_t instruction) const;
   /// @brief The ways to call the function the instruction is in, as Component::calls. One empty way for an entry point.
   /// None when nothing calls it, and when there are too many.
@@ -215,6 +219,8 @@ class ShaderProgram {
   /// when the id is replaced already.
   std::expected<void, std::string> Replace(uint32_t id, uint32_t with, uint32_t instruction, uint32_t owner);
   void SetOperand(uint32_t instruction, uint32_t operand, uint32_t id);
+  /// @brief Takes out an instruction without a result. It can't be the end of a block, or the merge before that.
+  void Remove(uint32_t instruction);
   /// @brief Makes the changes. What only calculated values that lost their last use by them is removed, `kept` ids only by a
   /// later Commit().
   std::expected<void, std::string> Commit(const std::unordered_set<uint32_t>& kept = {});
@@ -329,6 +335,7 @@ class ShaderProgram {
   mutable uint64_t blocks_visited_ = 0;                      ///< By FindReachingStores, to give up on a hostile module.
 
   std::vector<Insertion> insertions_;
+  std::unordered_set<uint32_t> taken_out_;                           ///< Instructions, by Remove().
   std::unordered_map<uint32_t, uint32_t> inserted_types_;            ///< Type by id.
   std::unordered_map<uint32_t, Instruction> inserted_declarations_;  ///< By id.
   std::unordered_map<uint32_t, Replacement> replacements_;

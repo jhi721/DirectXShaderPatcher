@@ -24,6 +24,7 @@
 namespace dxp::spirv::step {
 using common::ComposeValue;
 using common::EmitContext;
+using common::EmitHasEffect;
 using common::EmitInstruction;
 using common::EmittedValue;
 using common::FindMatches;
@@ -37,6 +38,20 @@ namespace {
 void CollectCaptures(const EmitValue& value, std::vector<std::string>& names) {
   if (!value.capture.empty()) names.push_back(value.capture);
   for (const EmitValue& operand : value.operands) CollectCaptures(operand, names);
+}
+
+/// @brief As EmitHasEffect, for the functions whose steps ran.
+bool HasEffect(const EmitValue& value, const ExecutionContext& ctx) {
+  const auto has_effect = [&](const EmitValue& other) { return HasEffect(other, ctx); };
+  if (EmitHasEffect(value, {}) || std::ranges::any_of(value.operands, has_effect)) return true;
+  const auto function = ctx.functions.find(value.function);
+  return function != ctx.functions.end() && (has_effect(function->second->result) || std::ranges::any_of(function->second->emit, has_effect));
+}
+
+/// @brief Whether the instruction is in the function of an entry point, which nothing can call.
+bool IsInEntryPoint(const ShaderProgram& program, uint32_t instruction) {
+  const auto ways = program.CallsTo(instruction);
+  return ways.size() == 1 && ways[0].empty();
 }
 
 uint64_t BitsOf(dxp::ComponentType type, double value) {
@@ -60,12 +75,19 @@ uint64_t BitsOf(dxp::ComponentType type, double value) {
   }
 }
 
-/// @brief One match's part of a rewrite.
+/// @brief One matched instruction's part of a rewrite.
 class Rewrite {
  public:
-  /// @brief `flow`: for a rule with `feeds`.
-  Rewrite(ExecutionContext& ctx, const Rule& rule, const MatchResult& match, const OutputFlow& flow, uint32_t owner)
-      : ctx_(ctx), program_(ctx.program), rule_(rule), match_(match), flow_(flow), owner_(owner) {}
+  /// @brief `matches`: all of the instruction, which has several when it matches in calls of its function. `flow`: for a rule
+  /// with `feeds`.
+  Rewrite(ExecutionContext& ctx, const ApplyRuleStep& step, std::span<const MatchResult> matches, const OutputFlow& flow, bool exact, uint32_t owner)
+      : ctx_(ctx), program_(ctx.program), rule_(step.rule), rewrite_mode_(step.rewrite_mode), matches_(matches), match_(matches[0]), flow_(flow), exact_(exact), owner_(owner) {}
+
+  /// @brief Whether the emit goes next to the matched instruction and nowhere else. The place of a value that only replaces
+  /// another one doesn't matter, so that one goes where everything it needs is known.
+  static bool IsExact(const ApplyRuleStep& step, const ExecutionContext& ctx) {
+    return step.rewrite_mode != RewriteKind::Replace || std::ranges::any_of(step.rule.emit, [&](const EmitPattern& pattern) { return HasEffect(pattern, ctx); });
+  }
 
   /// @brief `redirected` gets what an output has to get instead, for a rule with `feeds`.
   std::expected<void, std::string> Apply(std::map<Component, Component>& redirected) {
@@ -80,6 +102,7 @@ class Rewrite {
       }
       if (!pattern.name.empty()) emitted_.emplace(pattern.name, std::move(*result->value));
     }
+    if (TakesPlace()) program_.Remove(match_.root);
     return {};
   }
 
@@ -90,9 +113,15 @@ class Rewrite {
     uint32_t before = 0;
   };
 
-  [[nodiscard]] const std::vector<Component>& Captured(const std::string& name) const {
-    const auto local = match_.captures.find(name);
-    return local != match_.captures.end() ? local->second : ctx_.captures.at(name).components;
+  /// @brief Whether the emit takes the place of the matched instruction: it has no result, and no value is replaced.
+  [[nodiscard]] bool TakesPlace() const {
+    return rewrite_mode_ == RewriteKind::Replace && program_.Instructions()[match_.root].id == 0 && std::ranges::all_of(rule_.emit, &std::string::empty, &EmitPattern::replace_captured);
+  }
+
+  [[nodiscard]] const std::vector<Component>& Captured(const std::string& name) const { return Captured(name, match_); }
+  [[nodiscard]] const std::vector<Component>& Captured(const std::string& name, const MatchResult& match) const {
+    const auto local = match.captures.find(name);
+    return local != match.captures.end() ? local->second : ctx_.captures.at(name).components;
   }
 
   [[nodiscard]] std::expected<EmittedValue, std::string> FindValue(const std::string& name) const {
@@ -168,8 +197,36 @@ class Rewrite {
     return feeding.size() == components.size() ? feeding : std::vector<Component>{};
   }
 
+  /// @brief Next to the matched instruction. What goes there runs in every call of the function, so all of them have to match.
+  [[nodiscard]] std::expected<Place, std::string> FindExactPlace() const {
+    const auto is_matched = [&](const std::vector<uint32_t>& way) {
+      return std::ranges::any_of(matches_, [&](const MatchResult& match) { return std::ranges::ends_with(way, match.calls); });
+    };
+    const auto ways = program_.CallsTo(match_.root);
+    if (!match_.calls.empty() && (ways.empty() || !std::ranges::all_of(ways, is_matched))) {
+      return std::unexpected("the matched instruction is in a function with other calls, that the rule doesn't match or apply to");
+    }
+    const bool before = rewrite_mode_ == RewriteKind::Before || TakesPlace();
+    return Place{.calls = match_.calls, .before = before ? std::min(match_.root, program_.BlockEnd(match_.root)) : program_.PlaceAfter(match_.root)};
+  }
+
+  /// @brief A capture as the function of the matched instruction has it, for one of the calls that match.
+  [[nodiscard]] std::vector<Component> FindInFunction(const std::string& name, const MatchResult& match, uint32_t before) const {
+    std::vector<Component> components = Captured(name, match);
+    for (Component& component : components) {
+      component = FindAt(component, {.calls = match.calls, .before = before}).value_or(component);
+      component.calls.clear();
+    }
+    return components;
+  }
+
   /// @brief The places that a rewrite can have, the best one first.
   std::expected<std::vector<Place>, std::string> FindPlaces() const {
+    if (exact_) {
+      auto place = FindExactPlace();
+      if (!place) return std::unexpected(std::move(place.error()));
+      return std::vector{std::move(*place)};
+    }
     std::vector<Place> places;
     const auto add_calls = [&](const std::vector<uint32_t>& calls, size_t count) {
       const std::vector<uint32_t> outer(calls.begin(), calls.begin() + static_cast<std::ptrdiff_t>(count));
@@ -223,8 +280,17 @@ class Rewrite {
       for (const std::string& name : names) {
         if (!reason.empty()) break;
         if (!std::ranges::all_of(Captured(name), [&](const Component& component) { return FindAt(component, place).has_value(); })) {
-          reason = std::format("'{}' isn't calculated on every way to the matched instruction", name);
+          reason = exact_ ? std::format("'{}' isn't known {} the matched instruction, where the emit goes", name, place.before > match_.root ? "after" : "before")
+                          : std::format("'{}' isn't calculated on every way to the matched instruction", name);
         }
+      }
+      for (const MatchResult& other : matches_.subspan(1)) {
+        const auto differs = [&](const std::string& name) { return FindInFunction(name, other, place.before) != FindInFunction(name, match_, place.before); };
+        for (const EmitPattern& pattern : rule_.emit) {
+          if (reason.empty() && !pattern.replace_captured.empty() && differs(pattern.replace_captured)) reason = std::format("can't replace '{}': it is another value in each call of the function", pattern.replace_captured);
+        }
+        const auto different = std::ranges::find_if(names, differs);
+        if (reason.empty() && different != names.end()) reason = std::format("'{}' is another value in each call of the function", *different);
       }
       if (reason.empty()) {
         place_ = place;
@@ -243,8 +309,10 @@ class Rewrite {
     }
     if (ScalarOf(old[0]) != value.scalar) return std::unexpected(std::format("can't replace '{}': the new value has another type", name));
     if (rule_.match.feeds) {
-      const std::vector<Component> feeding = FindFeeding(old, place_.calls);
-      for (size_t i = 0; i < feeding.size(); ++i) redirected.emplace(feeding[i], value.components[value.components.size() == 1 ? 0 : i]);
+      for (const MatchResult& match : matches_) {
+        const std::vector<Component> feeding = FindFeeding(Captured(name, match), exact_ ? match.calls : place_.calls);
+        for (size_t i = 0; i < feeding.size(); ++i) redirected.emplace(feeding[i], value.components[value.components.size() == 1 ? 0 : i]);
+      }
       return {};
     }
     const uint32_t with = ComposeValue(value, static_cast<uint32_t>(old.size()), emit);
@@ -257,8 +325,11 @@ class Rewrite {
   ExecutionContext& ctx_;
   ShaderProgram& program_;
   const Rule& rule_;
-  const MatchResult& match_;
+  RewriteKind rewrite_mode_;
+  std::span<const MatchResult> matches_;
+  const MatchResult& match_;  ///< The first of them.
   const OutputFlow& flow_;
+  bool exact_;
   uint32_t owner_;
   Place place_;
   std::map<std::string, EmittedValue> emitted_;
@@ -312,17 +383,27 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
   }
   auto matches = FindMatches(step.rule.match, {.program = ctx.program, .variables = ctx.variables, .captures = ctx.captures, .aliases = ctx.aliases, .output = step.rule.match.feeds ? &flow : nullptr});
   if (!matches) return fail(matches.error());
+  if (step.rule.match.entry_point) std::erase_if(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root) != *step.rule.match.entry_point; });
   if (!matches->empty() && step.match_mode == MatchKind::First) matches->resize(1);
   if (!matches->empty() && step.match_mode == MatchKind::Last) matches->erase(matches->begin(), matches->end() - 1);
 
   dxp::ApplyRuleResults results{.match_count = static_cast<uint32_t>(matches->size())};
   ctx.state[step.name] = !matches->empty();
   PublishCaptures(*matches, ctx);
-  if (matches->empty() || step.rule.emit.empty()) return results;
+  if (matches->empty() || step.rule.emit.empty() || step.rewrite_mode == RewriteKind::None) return results;
+  if (step.rule.match.op == "Return" && !step.rule.match.entry_point && !std::ranges::all_of(*matches, [&](const MatchResult& match) { return IsInEntryPoint(ctx.program, match.root); })) {
+    return fail("a matched Return is of a function that the shader calls, so it isn't the end of the shader: match needs entry_point, true for the end of the shader, false for such functions");
+  }
 
+  const bool exact = Rewrite::IsExact(step, ctx);
   std::map<Component, Component> redirected;
-  for (uint32_t i = 0; i < matches->size(); ++i) {
-    if (auto applied = Rewrite(ctx, step.rule, (*matches)[i], flow, i + 1).Apply(redirected); !applied) return fail(applied.error());
+  uint32_t owner = 0;
+  for (std::span<const MatchResult> rest = *matches; !rest.empty();) {
+    // The matches of an instruction in several calls follow each other.
+    const auto next = std::ranges::find_if(rest, [&](const MatchResult& match) { return !exact || match.root != rest[0].root; });
+    const size_t count = std::max<size_t>(next - rest.begin(), 1);
+    if (auto applied = Rewrite(ctx, step, rest.first(count), flow, exact, ++owner).Apply(redirected); !applied) return fail(applied.error());
+    rest = rest.subspan(count);
   }
   if (step.rule.match.feeds) RedirectOutput(ctx.program, flow, redirected);
 
@@ -340,7 +421,7 @@ std::expected<dxp::ApplyRuleResults, std::string> Execute(const ApplyRuleStep& s
 std::expected<void, std::string> Validate(const ApplyRuleStep& step, ValidationContext& ctx) {
   if (!ctx.names.insert(step.name).second) return std::unexpected("the name '" + step.name + "' is taken by another step");
   if (auto valid = ValidateCondition<ApplyRuleStep::Results>(step.condition, ctx); !valid) return valid;
-  return ValidateRule(step.rule, ctx);
+  return ValidateRule(step.rule, step.rewrite_mode, ctx);
 }
 
 std::expected<void, std::string> ResolveCBufferReferences(const ApplyRuleStep& step, const dxp::detail::CBufferLayouts& layouts) {
@@ -352,7 +433,7 @@ std::expected<void, std::string> ResolveCBufferReferences(const ApplyRuleStep& s
 
 std::string DescribeOutcome(const ApplyRuleStep& step, const dxp::ApplyRuleResults& results, const ExecutionContext& /*ctx*/) {
   if (results.match_count == 0) return "no match";
-  return std::format("matched {} time{}, {}", results.match_count, results.match_count == 1 ? "" : "s", step.rule.emit.empty() ? "nothing to emit" : "applied");
+  return std::format("matched {} time{}, {}", results.match_count, results.match_count == 1 ? "" : "s", results.applied_count == 0 ? "nothing to emit" : "applied");
 }
 
 static_assert(RecipeStep<ApplyRuleStep>);

@@ -57,7 +57,8 @@ steps:
 | field | meaning |
 |---|---|
 | `match_mode` | `first` (default), `last` or `match_all`, in the order of the module |
-| `rule.match` | one instruction, with patterns for its operands |
+| `rewrite_mode` | `none`, `replace` (default), `before` or `after`, see [places](#places) |
+| `rule.match` | one instruction, with patterns for its operands. `feeds` and `entry_point` say which ones count |
 | `rule.emit` | optional list of values to make; at least one needs `replace_captured` or an effect |
 
 ### Names of instructions
@@ -142,6 +143,53 @@ This removes the clamp of the color and keeps that of alpha, also where one
 instruction clamps both. Only the capture of the matched instruction can be
 replaced then.
 
+### Places
+
+| `rewrite_mode` | what happens |
+|---|---|
+| `none` | nothing is emitted, the rule only finds and captures |
+| `replace` | a new value goes where it can replace the old one: DXP looks for a place that has everything it needs. Instructions with an effect go right after the matched one, or take its place when it has no result |
+| `before` | everything goes right before the matched instruction |
+| `after` | everything goes right after it |
+
+The matched instruction can be one without a result: a `Store`, an `ImageWrite`, `Kill`,
+`Return`. Its operands can be matched and captured as usual, the instruction can't.
+
+```yaml
+- kind: apply_rule
+  name: at_the_end
+  match_mode: match_all
+  rewrite_mode: before
+  rule:
+    match: { op: Return, entry_point: true }
+    emit: [{ op: Nop }]
+```
+
+- `entry_point: true` in `match` only takes instructions of the function that the shader
+  starts and ends in, `false` only those of the functions it calls. A `Return` of a called
+  function isn't the end of the shader, so with `before` it is an error to match one
+  without saying which. A shader can have several `Return`s. `Kill` ends it too.
+- The entries of `emit` stay in order, and no access to memory gets between them and the
+  matched instruction. A rule with `before` or `after`, or with an effect, is never moved:
+  when something it needs isn't known there, that's an error.
+- What is put into a function runs in all of its calls. A rule that needs what a certain
+  call passes has to match in all of them, with `match_all`, and then changes the function
+  once. Otherwise it is an error.
+- With `replace`, a matched instruction without a result is taken out when no entry has
+  `replace_captured`: `emit: [{ op: Nop }]` removes a store. With `replace_captured` it
+  stays and gets the new value, and effects next to that need `before` or `after`.
+  One that has both a result and an effect (an atomic, a call) always stays.
+- With `before` or `after`, a value that is also used earlier can't be replaced.
+- Nothing can go before a `Label`, `Phi` or `Variable`, as a block begins with them.
+  After one it goes behind all of them. Nothing can go after an instruction that ends a
+  block, or between a merge and its branch; `before` the branch goes before the merge.
+  The end of a block can't be replaced.
+- Compilers order calculations differently. A store or the end of the shader is a better
+  place for an effect than a calculation.
+- There is no `insert_index`, `replace_range`, `range_start_offset` or `range_end_offset`:
+  a pattern is one instruction and the calculation behind it, not a sequence. `before` and
+  `after` mean that instruction, the last one of the calculation.
+
 ### `emit`
 
 Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` or
@@ -167,7 +215,7 @@ Each entry, and each operand, is one of `op`, `function`, `capture`, `constant` 
   Reads of a texture have 4 components. A layer is the last component of the coordinate.
 - Some instructions have an effect, and no result. They can only be an entry of `emit`,
   without `name` and `replace_captured`, and a rule with one doesn't have to replace
-  anything. They always stay in the shader, with what they use:
+  anything. They run at the matched instruction ([places](#places)) and always stay in the shader, with what they use:
 
 | op | operands |
 |---|---|

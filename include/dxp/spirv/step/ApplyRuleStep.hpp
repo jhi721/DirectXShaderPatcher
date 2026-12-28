@@ -16,6 +16,7 @@ struct ApplyRuleStep {
   using Results = dxp::ApplyRuleResults;
   std::string name;
   bool required = true;
+  RewriteKind rewrite_mode = RewriteKind::Replace;
   std::optional<ConditionNode> condition;
   MatchKind match_mode = MatchKind::First;
   Rule rule;

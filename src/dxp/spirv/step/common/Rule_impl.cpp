@@ -1,11 +1,15 @@
 #include "dxp/spirv/step/common/Rule_impl.hpp"
 
+#include <spirv/unified1/spirv.h>
+
 #include <algorithm>
 #include <format>
 #include <unordered_set>
 #include <utility>
 #include <variant>
 
+#include "dxp/spirv/InstructionInfo.hpp"
+#include "dxp/spirv/ShaderProgram.hpp"
 #include "dxp/spirv/step/common/Emit.hpp"
 #include "dxp/spirv/step/common/Match.hpp"
 
@@ -96,6 +100,23 @@ std::expected<void, std::string> ValidateEmit(const EmitValue& value, const Vali
   return {};
 }
 
+/// @brief Whether a block can have something new next to the matched instruction: its label, phis and variables come first,
+/// and its last instruction and a merge right before that stay the end.
+std::expected<void, std::string> ValidatePlace(std::string_view op, RewriteKind rewrite_mode, bool replaces, bool has_effect) {
+  const InstructionInfo* info = FindInstructionInfo(op);
+  if (info == nullptr) return {};  // A group. It calculates a value.
+  const bool ends = IsTerminator(info->opcode);
+  const bool merges = info->opcode == SpvOpSelectionMerge || info->opcode == SpvOpLoopMerge;
+  const bool begins = info->opcode == SpvOpLabel || info->opcode == SpvOpPhi || info->opcode == SpvOpVariable;
+  if (rewrite_mode == RewriteKind::Before && begins) return std::unexpected(std::format("nothing can be inserted before '{}': a block begins with its label, phis and variables", op));
+  if (rewrite_mode == RewriteKind::After && ends) return std::unexpected(std::format("nothing can be inserted after '{}': it ends its block", op));
+  if (rewrite_mode == RewriteKind::After && merges) return std::unexpected(std::format("nothing can be inserted after '{}': its branch has to follow it", op));
+  if (rewrite_mode != RewriteKind::Replace || !has_effect || info->operands.contains('r')) return {};
+  if (replaces) return std::unexpected(std::format("a rule that replaces a value leaves '{}' in the shader, so its other instructions need rewrite_mode before or after", op));
+  if (ends || merges) return std::unexpected(std::format("'{}' can't be replaced: a block has to keep its end", op));
+  return {};
+}
+
 }  // namespace
 
 bool IsEmpty(const EmitValue& value) {
@@ -128,7 +149,7 @@ std::expected<std::vector<double>, std::string> ResolveConstant(const Constant& 
   return values;
 }
 
-std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContext& ctx) {
+std::expected<void, std::string> ValidateRule(const Rule& rule, RewriteKind rewrite_mode, ValidationContext& ctx) {
   Names captures;
   const MatchPattern& match = rule.match;
   if (match.op.empty()) return std::unexpected("match needs an op");
@@ -139,6 +160,9 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContex
   }
   if (match.feeds && (match.feeds->components.empty() || match.feeds->components.find_first_not_of("xyzw") != std::string::npos)) {
     return std::unexpected("feeds: components are some of xyzw");
+  }
+  if (const InstructionInfo* info = FindInstructionInfo(match.op); match.feeds && info != nullptr && !info->operands.contains('r')) {
+    return std::unexpected(std::format("'{}' has no value that feeds an output", match.op));
   }
 
   Names known = captures;  // With those of earlier steps, and the emits.
@@ -158,7 +182,10 @@ std::expected<void, std::string> ValidateRule(const Rule& rule, ValidationContex
     }
     if (!emit.name.empty() && !known.insert(emit.name).second) return std::unexpected(std::format("the name '{}' of an emit is taken", emit.name));
   }
-  if (!rule.emit.empty() && !replaces && !has_effect) return std::unexpected("emit replaces nothing: one needs replace_captured");
+  if (rewrite_mode != RewriteKind::None && !rule.emit.empty()) {
+    if (!replaces && !has_effect) return std::unexpected("emit replaces nothing: one needs replace_captured");
+    if (auto valid = ValidatePlace(match.op, rewrite_mode, replaces, has_effect); !valid) return valid;
+  }
   ctx.operand_captures.insert(captures.begin(), captures.end());
   return {};
 }

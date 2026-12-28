@@ -64,10 +64,6 @@ bool IsPreamble(uint32_t opcode) {
   }
 }
 
-bool IsTerminator(uint32_t opcode) {
-  return (opcode >= SpvOpBranch && opcode <= SpvOpUnreachable) || opcode == SpvOpTerminateInvocation || opcode == SpvOpIgnoreIntersectionKHR || opcode == SpvOpTerminateRayKHR || opcode == SpvOpEmitMeshTasksEXT;
-}
-
 /// @brief Calls `use` with the index of each operand that is an id. False for an instruction that isn't known.
 template <typename Use>
 bool ForEachId(const Instruction& instruction, const Use& use) {
@@ -150,6 +146,10 @@ std::vector<uint32_t> RestOf(std::span<const uint32_t> path, size_t from) {
 }
 
 }  // namespace
+
+bool IsTerminator(uint32_t opcode) {
+  return (opcode >= SpvOpBranch && opcode <= SpvOpUnreachable) || opcode == SpvOpTerminateInvocation || opcode == SpvOpIgnoreIntersectionKHR || opcode == SpvOpTerminateRayKHR || opcode == SpvOpEmitMeshTasksEXT;
+}
 
 std::expected<ShaderProgram, std::string> ShaderProgram::FromBytes(std::span<const uint8_t> bytes) {
   std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
@@ -1005,12 +1005,13 @@ uint32_t ShaderProgram::VariablesBegin(uint32_t instruction) const {
 
 uint32_t ShaderProgram::PlaceAfter(uint32_t instruction) const {
   uint32_t place = instruction + 1;
-  bool top = instructions_[instruction].opcode == SpvOpPhi;
-  if (instructions_[instruction].opcode == SpvOpFunctionParameter) {
+  const uint32_t opcode = instructions_[instruction].opcode;
+  bool top = opcode == SpvOpPhi || opcode == SpvOpVariable || opcode == SpvOpLabel;
+  if (opcode == SpvOpFunctionParameter) {
     place = blocks_[functions_[function_of_.at(instructions_[instruction].id)].first_block].begin + 1;
     top = true;
   }
-  const auto is_top = [](uint32_t opcode) { return opcode == SpvOpPhi || opcode == SpvOpVariable || opcode == SpvOpLine || opcode == SpvOpNoLine; };
+  const auto is_top = [](uint32_t next) { return next == SpvOpPhi || next == SpvOpVariable || next == SpvOpLine || next == SpvOpNoLine; };
   while (top && is_top(instructions_[place].opcode)) ++place;
   return place;
 }
@@ -1268,6 +1269,11 @@ void ShaderProgram::SetOperand(uint32_t instruction, uint32_t operand, uint32_t 
   instructions_[instruction].operands = Keep(std::move(operands));
 }
 
+void ShaderProgram::Remove(uint32_t instruction) {
+  taken_out_.insert(instruction);
+  ForEachId(instructions_[instruction], [&](uint32_t operand) { maybe_unused_.insert(instructions_[instruction].operands[operand]); });
+}
+
 std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<uint32_t>& kept) {
   if (bound_ > kMaxBound) return std::unexpected("the module has too many ids");
 
@@ -1283,6 +1289,7 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
       changed.push_back(insertions_[next].instruction);
       inserted_before.push_back(insertions_[next].before);
     }
+    if (taken_out_.contains(i)) continue;
     changed.push_back(instructions_[i]);
     inserted_before.push_back(kNone);
   }
@@ -1380,6 +1387,7 @@ std::expected<void, std::string> ShaderProgram::Commit(const std::unordered_set<
 
   instructions_ = std::move(changed);
   insertions_.clear();
+  taken_out_.clear();
   inserted_types_.clear();
   inserted_declarations_.clear();
   replacements_.clear();
