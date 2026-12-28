@@ -1782,9 +1782,12 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const 
     // The program doesn't have the recipe's own constants yet.
     const auto index = value.operands[1].constant ? ResolveConstantValues(*value.operands[1].constant, ctx.execution.variables)->at(0) : program.ConstantValue(operands[1]->components[0]);
     const bool is_swap = opcode == SpvOpGroupNonUniformQuadSwap;
-    if (!index && !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5))) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
+    const bool needs_constant = !operands[1]->constant && (is_swap || (program.MajorVersion() == 1 && program.MinorVersion() < 5));
+    if (!index && needs_constant) return fail(is_swap ? "operand 1 isn't a constant" : "operand 1 isn't a constant, which it has to be before SPIR-V 1.5");
     const double most = is_swap ? 2.0 : 3.0;
     if (index && opcode != SpvOpGroupNonUniformBroadcast && (*index < 0.0 || *index > most)) return fail(std::format("operand 1 is {}, not 0 to {}", *index, most));
+    // A part of a constant vector would be taken out of it, and that isn't a constant anymore.
+    if (needs_constant) operands[1] = MakeConstant(program, {*index}, operands[1]->scalar);
   }
 
   uint32_t result = scalar;

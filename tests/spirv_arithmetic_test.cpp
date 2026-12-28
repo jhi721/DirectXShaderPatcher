@@ -675,6 +675,17 @@ void TestGroups() {
   }
   Apply(Uses(Named(Op("GroupNonUniformShuffle", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_3), "a shuffle with a calculated index");
   CheckError(Uses(Named(Op("GroupNonUniformQuadSwap", "{capture: color}, " + index)), 'f'), Wide(SPV_ENV_UNIVERSAL_1_6), "can't emit 'GroupNonUniformQuadSwap': operand 1 isn't a constant");
+  // One that is a part of the shader's own vector of zeros has no id of its own. It gets one where it has to be a constant.
+  const std::string zeros = Module(Color("%bits = OpBitcast %uvec4 %color\n%sum = OpIAdd %uvec4 %bits %zeros\n%all = OpBitcast %vec4 %sum\nOpStore %out %all\n"), "%uint = OpTypeInt 32 0\n%uvec4 = OpTypeVector %uint 4\n%zeros = OpConstantNull %uvec4\n");
+  for (const std::string op : {"GroupNonUniformQuadSwap", "GroupNonUniformBroadcast", "GroupNonUniformQuadBroadcast"}) {
+    for (const spv_target_env version : {SPV_ENV_UNIVERSAL_1_3, SPV_ENV_UNIVERSAL_1_6}) {
+      const std::string recipe = Steps(OwnRule("opcode: IAdd, capture: sum, operands: [{capture: bits}, {opcode: constant, capture: zeros}]", "opcode: " + op + ", operands: [{capture: bits}, {capture: zeros, components: y}], replace_captured: sum"));
+      const auto program = ShaderProgram::FromBytes(Apply(recipe, Assemble(zeros, version), op + " with a part of a constant").output_bytes);
+      const Instruction* made = FindLast(*program, FindInstructionInfo(op)->opcode);
+      const bool is_constant = op == "GroupNonUniformQuadSwap" || version == SPV_ENV_UNIVERSAL_1_3;
+      Check(program->ConstantValue(program->Trace({made->operands[2]})) == 0.0 && (program->FindDefinition(made->operands[2]) < program->FirstFunction()) == is_constant, op + " has the number of the constant");
+    }
+  }
 
   const auto fails = [](const std::string& entry, const std::string& message, char result = 'f') { CheckError(Uses(Named(entry), result), Wide(), message); };
   fails(Op("GroupNonUniformQuadSwap", F32("1") + ", " + Any("3")), "can't emit 'GroupNonUniformQuadSwap': operand 1 is 3, not 0 to 2");
