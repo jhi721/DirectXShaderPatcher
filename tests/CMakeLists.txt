@@ -277,6 +277,14 @@ dxp_add_spirv_test(spirv_recipe_test "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv"
 foreach(TOPIC places declarations arithmetic images buffers interface matching)
     dxp_add_spirv_test("spirv_${TOPIC}_test" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spirv")
 endforeach()
+dxp_add_spirv_test(spirv_docs_test "${CMAKE_SOURCE_DIR}/docs")
+# The same recipe for SM5, SM6 and SPIR-V. WARP draws with the first two.
+if(WIN32)
+    dxp_add_spirv_test(spirv_parity_test "${CMAKE_CURRENT_SOURCE_DIR}/shaders/parity")
+    if(TARGET spirv_parity_test)
+        target_link_libraries(spirv_parity_test PRIVATE d3dcompiler d3d12 dxgi)
+    endif()
+endif()
 
 if(NOT DXP_ARCH STREQUAL "x86")
     set(SPIRV_CLI_RECIPE "${CMAKE_CURRENT_SOURCE_DIR}/recipes/spirv_unclamp.recipe.yml")

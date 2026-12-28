@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -28,8 +29,21 @@ struct Value {
   std::vector<Value> parts;  ///< Empty for a number.
   double number = 0.0;
   uint32_t variable = 0;       ///< Of a pointer.
-  std::vector<uint32_t> path;  ///< Of a pointer.
+  std::vector<uint32_t> path;  ///< Of a pointer. Of an image with a sampler both of them.
   std::vector<double> texel;   ///< Of a pointer to a texel: the image, the coordinate and the sample.
+};
+
+/// @brief What a shader reads instead of made up numbers, and what it has written. Several runs can share one.
+struct World {
+  /// @brief The numbers of an input variable, as many as its type has.
+  std::function<std::vector<double>(const dxp::spirv::ShaderProgram& program, uint32_t variable)> input;
+  /// @brief What an instruction that only reads or asks an image gets: `access` has the numbers of its operands after the
+  /// image, see AccessOf(). The image and the sampler are PlaceOf() theirs.
+  std::function<std::vector<double>(uint32_t opcode, uint32_t image, uint32_t sampler, const std::vector<double>& access)> image;
+  std::map<std::vector<uint32_t>, uint32_t> words;  ///< Of buffers, by PlaceOf() and the offset. 0 where nothing is.
+  std::map<std::vector<double>, Value> texels;      ///< Of storage images, by PlaceOf() and the coordinate.
+
+  static uint32_t PlaceOf(uint32_t set, uint32_t binding) { return 7 + (set * 1000) + binding; }
 };
 
 class Interpreter {
@@ -37,6 +51,9 @@ class Interpreter {
   /// @brief `clamps` false: a clamp to 0..1 passes its value through, which is what a removed one has to look like.
   Interpreter(const dxp::spirv::ShaderProgram& program, uint32_t seed, bool clamps = true)
       : program_(program), code_(program.Instructions()), seed_(seed), clamps_(clamps) {}
+
+  Interpreter(const dxp::spirv::ShaderProgram& program, World& world)
+      : program_(program), code_(program.Instructions()), seed_(0), clamps_(true), world_(&world) {}
 
   /// @brief The outputs by variable id. None when the shader discards the pixel.
   std::map<uint32_t, Value> Run() {
@@ -118,6 +135,8 @@ class Interpreter {
       const uint32_t built_in = program_.FindDecoration(it.id, SpvDecorationBuiltIn).value_or(0);
       if (storage == SpvStorageClassInput && (built_in == SpvBuiltInSubgroupSize || built_in == SpvBuiltInSubgroupLocalInvocationId))
         memory_[it.id] = {.number = static_cast<double>(built_in == SpvBuiltInSubgroupSize ? kGroup : kIndex)};
+      else if (storage == SpvStorageClassInput && world_ != nullptr)
+        memory_[it.id] = Given(world_->input(program_, it.id), type);
       else if (storage == SpvStorageClassInput)
         memory_[it.id] = Make(type, true, 17 + built_in);
       if (storage == SpvStorageClassWorkgroup) memory_[it.id] = Make(type, true, 23);
@@ -133,6 +152,25 @@ class Interpreter {
     }
   }
 
+  /// @brief Numbers of the world as a value: one, or a vector.
+  Value Given(const std::vector<double>& numbers, uint32_t type) const {
+    const auto shape = program_.ShapeOf(type);
+    if (!shape || numbers.size() < shape->count) Fail("the world has other numbers");
+    if (shape->count == 1) return {.number = numbers[0]};
+    Value value;
+    for (uint32_t i = 0; i < shape->count; ++i) value.parts.push_back({.number = numbers[i]});
+    return value;
+  }
+
+  /// @brief `mask` as in AccessOf().
+  Value AskWorld(const Instruction& it, size_t mask) const {
+    const Value& image = values_.at(it.operands[0]);
+    const auto number = static_cast<uint32_t>(image.number);
+    std::vector<double> access = AccessOf(it, mask);
+    access.erase(access.begin());
+    return Given(world_->image(it.opcode, image.path.empty() ? number : image.path[0], image.path.empty() ? number : image.path[1], access), it.type);
+  }
+
   Value& At(const Value& pointer) {
     Value* value = &memory_.at(pointer.variable);
     for (const uint32_t index : pointer.path) value = &value->parts.at(index);
@@ -142,7 +180,7 @@ class Interpreter {
   // ── Buffers and textures ────────────────────────────────────────────────────
 
   /// @brief Not of the variable's id, which can change.
-  uint32_t HashOf(uint32_t variable) const { return 7 + (program_.FindDecoration(variable, SpvDecorationDescriptorSet).value_or(0) * 1000) + program_.FindDecoration(variable, SpvDecorationBinding).value_or(0); }
+  uint32_t HashOf(uint32_t variable) const { return World::PlaceOf(program_.FindDecoration(variable, SpvDecorationDescriptorSet).value_or(0), program_.FindDecoration(variable, SpvDecorationBinding).value_or(0)); }
 
   /// @brief Whether the variable is a buffer that a shader could write. Its numbers are at offsets, whatever types it has.
   bool IsStorage(uint32_t variable) const {
@@ -193,6 +231,7 @@ class Interpreter {
     std::vector<uint32_t> place = word.buffer;
     place.push_back(word.offset);
     if (word.offset % 4 != 0) Fail("an offset isn't aligned");
+    if (world_ != nullptr) return world_->words[place];
     const auto [it, added] = words_.try_emplace(place);
     uint32_t hash = 7;
     for (const uint32_t part : place) hash = (hash * 131) + part + 1;
@@ -249,6 +288,11 @@ class Interpreter {
 
   /// @brief Four numbers, as every image has them. A texel's place is its image, its coordinate and what AccessOf() adds.
   Value& TexelAt(const std::vector<double>& place, uint32_t scalar) {
+    if (world_ != nullptr) {
+      Value& texel = world_->texels[place];
+      texel.parts.resize(4);
+      return texel;
+    }
     const auto [it, added] = texels_.try_emplace(place);
     if (added) {
       for (uint32_t i = 0; i < 4; ++i) it->second.parts.push_back(Make(scalar, true, HashOf(5 + i, place)));
@@ -257,6 +301,7 @@ class Interpreter {
   }
 
   Value AskImage(const Instruction& it) const {
+    if (world_ != nullptr) return AskWorld(it, it.operands.size());
     const std::vector<double> access = AccessOf(it, it.operands.size());
     const uint32_t hash = HashOf(it.opcode == SpvOpImageQueryLod ? 3 : 11, access);
     if (it.opcode == SpvOpImageQueryLod) return Make(it.type, true, hash);
@@ -341,7 +386,7 @@ class Interpreter {
   Value Load(const Instruction& it) {
     const Value& pointer = values_.at(it.operands[0]);
     if (memory_.contains(pointer.variable)) return At(pointer);
-    if (IsStorage(pointer.variable)) return LoadWords(FindWord(pointer));
+    if (IsStorage(pointer.variable) || (world_ != nullptr && TypeOf(pointer.variable).operands[0] == SpvStorageClassUniform)) return LoadWords(FindWord(pointer));
     uint32_t hash = HashOf(pointer.variable);
     for (const uint32_t index : pointer.path) hash = (hash * 131) + index + 1;
     const uint32_t opcode = TypeOf(it.type).opcode;
@@ -1001,7 +1046,7 @@ class Interpreter {
         return result;
       }
       case SpvOpSampledImage:
-        return {.number = (value(0).number * 7) + value(1).number};
+        return {.number = (value(0).number * 7) + value(1).number, .path = {static_cast<uint32_t>(value(0).number), static_cast<uint32_t>(value(1).number)}};
       case SpvOpImage:
         return value(0);
       case SpvOpImageQuerySizeLod:
@@ -1024,12 +1069,15 @@ class Interpreter {
       case SpvOpImageFetch:
       case SpvOpImageSampleImplicitLod:
       case SpvOpImageSampleExplicitLod:
+        if (world_ != nullptr) return AskWorld(it, 2);
         return Make(it.type, true, HashOf(5, AccessOf(it, 2)));
       case SpvOpImageGather:
+        if (world_ != nullptr) return AskWorld(it, 3);
         return Make(it.type, true, HashOf(13, AccessOf(it, 3)));
       case SpvOpImageDrefGather:
       case SpvOpImageSampleDrefImplicitLod:
       case SpvOpImageSampleDrefExplicitLod: {
+        if (world_ != nullptr) return AskWorld(it, 3);
         // The number to compare with is clamped anyway, like the depth.
         std::vector<double> access = AccessOf(it, 3);
         double& reference = access[1 + std::max<size_t>(value(1).parts.size(), 1)];
@@ -1152,6 +1200,7 @@ class Interpreter {
   std::span<const Instruction> code_;
   uint32_t seed_;
   bool clamps_;
+  World* world_ = nullptr;
   bool discarded_ = false;
   uint32_t steps_ = 0;
   std::map<uint32_t, uint32_t> functions_;
