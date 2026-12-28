@@ -70,6 +70,16 @@ struct VariableStoreInfo {
   std::vector<uint32_t> path;  ///< Which part of the variable.
 };
 
+/// @brief What a value is read from, or what a pointer points to: a variable, and the place in it.
+struct VariablePart {
+  uint32_t variable = 0;
+  std::vector<uint32_t> path;    ///< To what the pointer points to, up to the first index that isn't constant.
+  bool exact = true;             ///< False when there is such an index.
+  uint32_t type = 0;             ///< What the pointer points to.
+  std::vector<uint32_t> inside;  ///< The rest of the way to the value, after the load.
+  bool loaded = false;           ///< False for a pointer.
+};
+
 /// @brief What a value is read from: a descriptor, and for a buffer the place in it.
 struct ResourceRead {
   uint32_t variable = 0;
@@ -150,10 +160,16 @@ class ShaderProgram {
   /// @brief The sources of a component from TraceInFunction that is a merge. nullopt for others, and when a source isn't
   /// known.
   [[nodiscard]] std::optional<Merge> FindMerge(const Component& component) const;
-  /// @brief The descriptor that a traced image, sampler or number of a buffer is loaded from, nullopt for other values.
+  /// @brief The variable that a traced value is loaded from, or that it points to. An image and sampler in one is read from
+  /// where the image is. nullopt for other values.
+  [[nodiscard]] std::optional<VariablePart> FindVariable(const Component& component) const;
+  /// @brief The descriptor that a traced image, sampler or number of a buffer is loaded from, or that a pointer points to.
+  /// nullopt for other values.
   [[nodiscard]] std::optional<ResourceRead> FindResource(const Component& component) const;
   /// @brief The type that a descriptor's variable has behind its pointer and arrays, nullptr when it isn't known.
   [[nodiscard]] const Instruction* FindDescriptorType(const Instruction& variable) const;
+  /// @brief The first OpName of an id, empty without one.
+  [[nodiscard]] std::string FindName(uint32_t id) const;
   /// @brief The operand of a decoration. `member` for one of a structure's member.
   [[nodiscard]] std::optional<uint32_t> FindDecoration(uint32_t id, uint32_t decoration, uint32_t member = kNone) const;
   [[nodiscard]] bool IsPixelShader() const;
@@ -330,6 +346,7 @@ class ShaderProgram {
   std::unordered_map<uint32_t, uint32_t> function_of_;  ///< By the id of a function or of a parameter.
   std::unordered_map<uint32_t, Variable> variables_;
   std::unordered_map<uint32_t, Place> pointers_;
+  std::unordered_map<uint32_t, uint32_t> names_;             ///< The instruction of its OpName, by id.
   std::map<std::array<uint32_t, 3>, uint32_t> decorations_;  ///< The first operand, by id, member and decoration.
   std::map<std::vector<uint32_t>, uint32_t> declared_;       ///< Types and constants, by opcode, type and operands.
   mutable uint64_t blocks_visited_ = 0;                      ///< By FindReachingStores, to give up on a hostile module.

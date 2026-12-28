@@ -31,7 +31,7 @@ variables. So a pattern describes a calculation, not a sequence of instructions.
 | `declare_function` | Names a calculation that later rules can emit |
 | `check_shader_version` | Matches when the module has the SPIR-V version `major`.`minor` |
 | `check_opcode_count` | Counts the instructions named in `opcodes` |
-| `check_resource_count` | Counts descriptors: `textures` (combined ones too), `samplers`, `cbuffers`, `uavs`, `total`. An array counts once |
+| `check_resource_count` | Counts descriptors by their [class](#resources): `textures` (SRVs), `samplers`, `cbuffers`, `uavs`, `total`. An array counts once, a combined image and sampler only as a texture. `thread_groups` is always 0 |
 
 [Conditions](sm6_recipe_schema.md#conditions) use the results of earlier steps,
 for example `condition: {is: count.FMul}`.
@@ -85,8 +85,9 @@ SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
 | `op` | what calculates the value; without it any value fits |
 | `operands` | patterns for the first operands, the others are ignored. Two that can change places (`FMul`, `FAdd`, ...) match either way |
 | `constant` | a number, the name of an `env` variable, or a list of 1 to 4 of them, one for each component. Compared at the precision of the module's type |
-| `resource` | what a descriptor has, see below |
-| `capture` | names the value, for `emit` and for later steps. A captured constant is reported in `RecipeReport::immediate_values`, one of a descriptor in `resource_usage` |
+| `resource` | what a descriptor has, or a pointer to it, see [resources](#resources) |
+| `input`, `output` | an input or output of the shader, or a pointer to it, see [inputs and outputs](#inputs-and-outputs) |
+| `capture` | names the value, for `emit` and for later steps. A captured constant is reported in `RecipeReport::immediate_values`, one of a descriptor, an input or an output in `resource_usage`, see [exports](#exports) |
 | `match_capture` | the value has to be the one captured before, by an earlier operand or step |
 
 A value is followed to where it is calculated, component by component: through
@@ -108,10 +109,24 @@ the way to an output (`feeds`).
 - With `feeds` such a value may be in the function: it gets to the output next to the
   function's own result.
 
-`resource: {set: 0, binding: 14}` fits a texture, a sampler, or a value of a buffer.
-For a value of a buffer `offset` says where it is, in bytes: a number, or a list with
-one for each component. It follows the decorations of the module, so it's the same
-as in D3D and doesn't depend on how the compiler splits the buffer into members:
+### Resources
+
+`resource` fits a texture, a sampler, a value of a buffer, or a pointer to one of
+them (what `Store` writes to). All fields that are given have to fit:
+
+| field | meaning |
+|---|---|
+| `set`, `binding` | the place of the descriptor, see below for what it means to leave them out |
+| `offset` | for a value of a buffer, where it is in bytes: a number, or a list with one for each component |
+| `resource_class` | `SRV`, `UAV`, `CBuffer` or `Sampler` |
+| `resource_kind` | `Texture1D`, `Texture2D`, `Texture2DMS`, `Texture3D`, `TextureCube`, their arrays (`Texture2DArray`, ...), `TypedBuffer`, `RawBuffer`, `StructuredBuffer`, `CBuffer`, `Sampler` |
+| `element_type` | what an image has: `F32`, `U32`, `I32`, `U64`, `I64` |
+| `stride` | of a structured buffer, in bytes |
+| `resource_name` | the variable's name, or that of a buffer's type |
+| `resource_name_like` | a regular expression that fits a part of one of these names (POSIX extended, as in SM6) |
+
+`offset` follows the decorations of the module, so it's the same as in D3D and
+doesn't depend on how the compiler splits the buffer into members:
 
 ```yaml
 match:
@@ -120,6 +135,105 @@ match:
     - { op: ImageSampleImplicitLod, operands: [{ resource: { set: 0, binding: 3 } }] }
     - { resource: { set: 0, binding: 0, offset: [16, 20, 24] }, capture: tint } # cb0[1].xyz
 ```
+
+The fields after `offset` find a resource whose binding isn't known, or differs
+between shaders:
+
+```yaml
+match:
+  op: ImageSampleExplicitLod
+  capture: graded
+  operands: [{ resource: { resource_kind: Texture3D, element_type: F32 }, capture: lut }]
+```
+
+**Without `set` or `binding`.** With one of the fields after `offset`, a `set` or
+`binding` that is left out can be any. Without them it is 0: `resource: {binding: 3}`
+is set 0, and `resource: {}` set 0 and binding 0.
+
+**Classes.** They are those of D3D. Vulkan has no class, so it comes from the
+declaration:
+
+| class | descriptors |
+|---|---|
+| `SRV` | sampled images, uniform texel buffers, input attachments (they have no kind), and storage buffers that can only be read: `NonWritable` on the variable or on all of its members |
+| `UAV` | storage images, storage texel buffers, the other storage buffers |
+| `CBuffer` | uniform buffers |
+| `Sampler` | samplers |
+
+A storage image stays a `UAV` with `NonWritable` too.
+
+**Combined image samplers.** GLSL and DXVK 2 have one descriptor for a texture and
+its sampler. A pattern for either finds it: its class is `SRV` and `Sampler`, its kind
+that of the texture and `Sampler`. It is exported and counted as a texture. Where a
+module puts a separate texture and sampler together (`OpSampledImage`), a pattern with
+the class or kind `Sampler` finds the sampler, and any other the texture. A pattern
+that has only a place always finds the texture. A fetch has no sampler.
+
+**Buffers.** A storage buffer of `uint` with a stride of 4 is a `RawBuffer`. A pattern
+for a `StructuredBuffer` finds it too, because the module doesn't tell: DXC writes
+`ByteAddressBuffer` and `StructuredBuffer<uint>` alike, and DXVK 2 all of them. The
+stride of the original is lost then, and `stride` is 4. Other storage buffers are a
+`StructuredBuffer`. They have a `stride` if they are one array and nothing else.
+
+**Names.** They come from `OpName`. Release builds often have none, and a pattern with
+a name fits nothing there.
+
+### Inputs and outputs
+
+`input` and `output` fit the shader's own. A pattern with one of them can only have
+`capture` and `match_capture` besides. All fields can be left out:
+
+| field | meaning |
+|---|---|
+| `location` | the number that connects it to the other stage, the vertex buffer or the render target. In a matrix or an array each column or element has its own |
+| `built_in` | the specification's name, as `FragCoord`. A member of `gl_PerVertex` is found too. Either this or `location` |
+| `components` | some of `xyzw`: one for all components, or one for each. They count from the start of the location. For a pointer all have to be behind it |
+| `interp_mode` | of a pixel shader's input with a location: `constant` (flat), `linear`, `linear_centroid`, `linear_noperspective`, `linear_noperspective_centroid`, `linear_sample`, `linear_noperspective_sample` |
+
+An output is mostly the pointer of a `Store`:
+
+```yaml
+match:
+  op: Store
+  operands: [{ output: { built_in: Position } }, { capture: position }]
+```
+
+| D3D semantic | `built_in` |
+|---|---|
+| `SV_Position` | `Position`, as a pixel shader's input `FragCoord` |
+| `SV_VertexID`, `SV_InstanceID` | `VertexIndex`, `InstanceIndex`. They include the first vertex and instance of the draw, D3D's don't: a compiler may subtract `BaseVertex` and `BaseInstance` |
+| `SV_IsFrontFace` | `FrontFacing` |
+| `SV_SampleIndex` | `SampleId` |
+| `SV_PrimitiveID` | `PrimitiveId` |
+| `SV_RenderTargetArrayIndex`, `SV_ViewportArrayIndex` | `Layer`, `ViewportIndex` |
+| `SV_ClipDistance`, `SV_CullDistance` | `ClipDistance`, `CullDistance` |
+| `SV_Depth` | `FragDepth` |
+| `SV_Target`n | none, it is `location` n |
+| `SV_DispatchThreadID`, `SV_GroupID`, `SV_GroupThreadID`, `SV_GroupIndex` | `GlobalInvocationId`, `WorkgroupId`, `LocalInvocationId`, `LocalInvocationIndex` |
+
+- D3D's other semantics have no place in the module. The compiler gives them locations.
+- The vertex of a geometry or tessellation shader's input isn't compared.
+- What is behind an index that isn't constant isn't known: a member of `gl_in[i]` is
+  found by nothing but `input: {}`.
+- The second source of dual source blending has no `location`, as it shares the first's.
+
+### Exports
+
+A captured descriptor, input or output is reported in `RecipeReport::resource_usage`:
+
+| field | descriptors | inputs and outputs |
+|---|---|---|
+| `binding_class` | `Texture`, `Uav`, `CBuffer`, `Sampler`, by the classes above | `Input`, `Output` |
+| `register_index`, `space` | binding and set | location (0 for a built-in) and 0 |
+| `dimension` | of textures and storage buffers | - |
+| `return_type` | of images. `UNorm` and `SNorm` only for storage images that declare their format, a sampled one is `Float` | - |
+| `structure_stride` | of a `StructuredBuffer`, when it's known | - |
+| `accessed_components` | of a cbuffer: which numbers of its 16 byte register | which components |
+| `semantic` | - | of a built-in that D3D has a semantic for |
+| `built_in` | - | the specification's name |
+| `interpolation` | - | of a pixel shader's input with a location |
+
+There is no `export_as` as in SM5: a `capture` is exported by its own name.
 
 ### `feeds`
 

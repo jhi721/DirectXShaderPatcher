@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "dxp/ExportTypes.hpp"
+#include "dxp/sm6/ResourceTypes.hpp"
 
 namespace dxp::spirv::step {
 
@@ -32,12 +33,28 @@ using Number = std::variant<std::string, double>;
 /// @brief One number for all components, or one for each.
 using Constant = std::variant<std::string, double, std::vector<Number>>;
 
-/// @brief What the shader reads from a descriptor.
+/// @brief What the shader reads from a descriptor, or a pointer to it.
+///
+/// `set` and `binding` are 0 when they are left out and nothing below `offset` is asked for. Else any fits.
 struct ResourcePattern {
-  uint32_t set = 0;
-  uint32_t binding = 0;
+  std::optional<uint32_t> set;
+  std::optional<uint32_t> binding;
   /// @brief For a value of a buffer, where it is in bytes: one for all components, or one for each.
   std::optional<Constant> offset;
+  std::optional<dxp::sm6::ResourceClass> resource_class;  ///< A combined image and sampler is an SRV and a Sampler.
+  std::optional<dxp::sm6::ResourceKind> resource_kind;    ///< The same: it is its texture's kind and a Sampler.
+  std::optional<dxp::ComponentType> element_type;         ///< Of an image.
+  std::optional<uint32_t> stride;                         ///< Of a structured buffer.
+  std::optional<std::string> resource_name;               ///< The variable's, or that of a buffer's type.
+  std::optional<std::string> resource_name_like;          ///< A POSIX extended regular expression, as in SM6. It fits a part of the name.
+};
+
+/// @brief An input or output of the shader, or a pointer to it. Without any field it is any of them.
+struct InterfacePattern {
+  std::optional<uint32_t> location;
+  std::string built_in;                               ///< The specification's name, like FragCoord. Also for a member of gl_PerVertex.
+  std::string components;                             ///< Some of xyzw: one for all components, or one for each. For a pointer all have to be behind it.
+  std::optional<dxp::InterpolationMode> interp_mode;  ///< Of a pixel shader's input.
 };
 
 /// @brief A value to match. An empty pattern matches anything.
@@ -52,7 +69,9 @@ struct ValuePattern {
   std::string match_capture;  ///< It has to be this captured value.
   std::optional<Constant> constant;
   std::optional<ResourcePattern> resource;  ///< An image, a sampler, or a value of a buffer.
-  std::vector<ValuePattern> operands;       ///< The first ones of the instruction. Two that can change places match either way.
+  std::optional<InterfacePattern> input;
+  std::optional<InterfacePattern> output;  ///< Mostly the pointer of a Store.
+  std::vector<ValuePattern> operands;      ///< The first ones of the instruction. Two that can change places match either way.
 };
 
 /// @brief Restricts a match to what gets into an output of a pixel shader without another calculation in between.

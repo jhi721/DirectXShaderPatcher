@@ -23,15 +23,20 @@
 
 namespace dxp::spirv::step {
 using common::ComposeValue;
+using common::DescribeResource;
 using common::EmitContext;
 using common::EmitHasEffect;
 using common::EmitInstruction;
 using common::EmittedValue;
+using common::FindInterface;
 using common::FindMatches;
 using common::FindOutputFlow;
 using common::MatchResult;
 using common::OutputFlow;
 using common::RedirectOutput;
+using common::ResourceInfo;
+using dxp::sm6::ResourceClass;
+using dxp::sm6::ResourceKind;
 
 namespace {
 
@@ -335,7 +340,104 @@ class Rewrite {
   std::map<std::string, EmittedValue> emitted_;
 };
 
-/// @brief Tells the host about captured constants and descriptors.
+/// @brief The built-ins that D3D has a semantic for.
+constexpr std::pair<std::string_view, dxp::SignatureSemantic> kSemantics[] = {
+    {"Position", dxp::SignatureSemantic::Position},
+    {"FragCoord", dxp::SignatureSemantic::Position},
+    {"ClipDistance", dxp::SignatureSemantic::ClipDistance},
+    {"CullDistance", dxp::SignatureSemantic::CullDistance},
+    {"Layer", dxp::SignatureSemantic::RenderTargetArrayIndex},
+    {"ViewportIndex", dxp::SignatureSemantic::ViewportArrayIndex},
+    {"VertexIndex", dxp::SignatureSemantic::VertexId},
+    {"PrimitiveId", dxp::SignatureSemantic::PrimitiveId},
+    {"InstanceIndex", dxp::SignatureSemantic::InstanceId},
+    {"FrontFacing", dxp::SignatureSemantic::IsFrontFace},
+    {"SampleId", dxp::SignatureSemantic::SampleIndex},
+};
+
+std::optional<dxp::ResourceDimension> DimensionOf(ResourceKind kind) {
+  switch (kind) {
+    case ResourceKind::Texture1D:
+      return dxp::ResourceDimension::Texture1D;
+    case ResourceKind::Texture2D:
+      return dxp::ResourceDimension::Texture2D;
+    case ResourceKind::Texture2DMS:
+      return dxp::ResourceDimension::Texture2DMS;
+    case ResourceKind::Texture3D:
+      return dxp::ResourceDimension::Texture3D;
+    case ResourceKind::TextureCube:
+      return dxp::ResourceDimension::TextureCube;
+    case ResourceKind::Texture1DArray:
+      return dxp::ResourceDimension::Texture1DArray;
+    case ResourceKind::Texture2DArray:
+      return dxp::ResourceDimension::Texture2DArray;
+    case ResourceKind::Texture2DMSArray:
+      return dxp::ResourceDimension::Texture2DMSArray;
+    case ResourceKind::TextureCubeArray:
+      return dxp::ResourceDimension::TextureCubeArray;
+    case ResourceKind::TypedBuffer:
+      return dxp::ResourceDimension::Buffer;
+    case ResourceKind::RawBuffer:
+      return dxp::ResourceDimension::RawBuffer;
+    case ResourceKind::StructuredBuffer:
+      return dxp::ResourceDimension::StructuredBuffer;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<dxp::ResourceReturnType> ReturnTypeOf(const ResourceInfo& info) {
+  switch (info.format) {
+    case SpvImageFormatRgba16:
+    case SpvImageFormatRgb10A2:
+    case SpvImageFormatRg16:
+    case SpvImageFormatR16:
+    case SpvImageFormatRgba8:
+    case SpvImageFormatRg8:
+    case SpvImageFormatR8:
+      return dxp::ResourceReturnType::UNorm;
+    case SpvImageFormatRgba16Snorm:
+    case SpvImageFormatRg16Snorm:
+    case SpvImageFormatR16Snorm:
+    case SpvImageFormatRgba8Snorm:
+    case SpvImageFormatRg8Snorm:
+    case SpvImageFormatR8Snorm:
+      return dxp::ResourceReturnType::SNorm;
+    default:
+      break;
+  }
+  switch (info.element_type) {
+    case dxp::ComponentType::F32:
+      return dxp::ResourceReturnType::Float;
+    case dxp::ComponentType::I32:
+    case dxp::ComponentType::I64:
+      return dxp::ResourceReturnType::SInt;
+    case dxp::ComponentType::U32:
+    case dxp::ComponentType::U64:
+      return dxp::ResourceReturnType::UInt;
+    default:
+      return std::nullopt;
+  }
+}
+
+void ExportInterface(const std::string& name, const std::vector<Component>& components, ExecutionContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  const auto first = FindInterface(program, program.Trace(components[0]));
+  if (!first) return;
+  dxp::ResourceUsage usage{.handle = name, .binding_class = first->output ? BindingClass::Output : BindingClass::Input, .register_index = first->location.value_or(0)};
+  if (!first->built_in.empty()) usage.built_in = first->built_in;
+  const auto* semantic = std::ranges::find(kSemantics, first->built_in, [](const auto& entry) { return entry.first; });
+  if (semantic != std::end(kSemantics)) usage.semantic = semantic->second;
+  if (program.IsPixelShader()) usage.interpolation = first->interpolation;
+  for (const Component& component : components) {
+    const auto part = FindInterface(program, program.Trace(component));
+    if (!part || part->variable != first->variable || part->built_in != first->built_in || part->location != first->location || !part->component) continue;
+    for (uint32_t i = *part->component; i < 4 && i - *part->component < part->components; ++i) usage.accessed_components.set(i);
+  }
+  ctx.resource_exports[name] = std::move(usage);
+}
+
+/// @brief Tells the host about captured constants, descriptors, inputs and outputs.
 void Export(const std::string& name, const std::vector<Component>& components, ExecutionContext& ctx) {
   const ShaderProgram& program = ctx.program;
   dxp::ImmediateValue immediate{.name = name, .type = program.ScalarType(program.TypeAt(program.TypeOf(components[0].id), components[0].path))};
@@ -347,16 +449,22 @@ void Export(const std::string& name, const std::vector<Component>& components, E
     return;
   }
   const auto resource = program.FindResource(program.Trace(components[0]));
-  if (!resource) return;
-  const Instruction& variable = program.Instructions()[program.FindDefinition(resource->variable)];
-  const Instruction* type = program.FindDescriptorType(variable);
-  dxp::ResourceUsage usage{.handle = name, .register_index = resource->binding, .space = resource->set};
-  if (variable.operands[0] == SpvStorageClassStorageBuffer || (type != nullptr && type->opcode == SpvOpTypeImage && type->operands[5] == 2)) {
-    usage.binding_class = BindingClass::Uav;
-  } else if (variable.operands[0] == SpvStorageClassUniform) {
-    usage.binding_class = type != nullptr && program.FindDecoration(type->id, SpvDecorationBufferBlock) ? BindingClass::Uav : BindingClass::CBuffer;
-  } else {
-    usage.binding_class = type != nullptr && type->opcode == SpvOpTypeSampler ? BindingClass::Sampler : BindingClass::Texture;
+  if (!resource) return ExportInterface(name, components, ctx);
+  dxp::ResourceUsage usage{.handle = name, .binding_class = BindingClass::Texture, .register_index = resource->binding, .space = resource->set};
+  if (const auto info = DescribeResource(program, program.Instructions()[program.FindDefinition(resource->variable)])) {
+    if (info->resource_class == ResourceClass::UAV) usage.binding_class = BindingClass::Uav;
+    if (info->resource_class == ResourceClass::CBuffer) usage.binding_class = BindingClass::CBuffer;
+    if (info->resource_class == ResourceClass::Sampler) usage.binding_class = BindingClass::Sampler;
+    usage.dimension = DimensionOf(info->kind);
+    usage.return_type = ReturnTypeOf(*info);
+    if (info->kind == ResourceKind::StructuredBuffer) usage.structure_stride = info->stride;
+  }
+  if (usage.binding_class == BindingClass::CBuffer) {
+    // Those of a register of 16 bytes, as D3D's swizzle has them.
+    for (const Component& component : components) {
+      const auto read = program.FindResource(program.Trace(component));
+      if (read && read->variable == resource->variable && read->offset) usage.accessed_components.set(*read->offset % 16 / 4);
+    }
   }
   ctx.resource_exports[name] = std::move(usage);
 }

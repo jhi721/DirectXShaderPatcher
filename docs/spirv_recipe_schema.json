@@ -572,6 +572,62 @@
          },
          "additionalProperties": false
       },
+      "dxp::spirv::step::InterfacePattern": {
+         "type": "object",
+         "properties": {
+            "built_in": {
+               "type": "string"
+            },
+            "components": {
+               "type": "string"
+            },
+            "interp_mode": {
+               "type": "string",
+               "oneOf": [
+                  {
+                     "title": "undefined",
+                     "const": "undefined"
+                  },
+                  {
+                     "title": "constant",
+                     "const": "constant"
+                  },
+                  {
+                     "title": "linear",
+                     "const": "linear"
+                  },
+                  {
+                     "title": "linear_centroid",
+                     "const": "linear_centroid"
+                  },
+                  {
+                     "title": "linear_noperspective",
+                     "const": "linear_noperspective"
+                  },
+                  {
+                     "title": "linear_noperspective_centroid",
+                     "const": "linear_noperspective_centroid"
+                  },
+                  {
+                     "title": "linear_sample",
+                     "const": "linear_sample"
+                  },
+                  {
+                     "title": "linear_noperspective_sample",
+                     "const": "linear_noperspective_sample"
+                  },
+                  {
+                     "title": "invalid",
+                     "const": "invalid"
+                  }
+               ]
+            },
+            "location": {
+               "$ref": "#/$defs/uint32_t"
+            }
+         },
+         "additionalProperties": false
+      },
       "int32_t": {
          "type": "integer",
          "minimum": -2147483648,
@@ -793,6 +849,9 @@
                "constant": {
                   "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
                },
+               "input": {
+                  "$ref": "#/$defs/dxp::spirv::step::InterfacePattern"
+               },
                "match_capture": {
                   "type": "string"
                },
@@ -802,16 +861,141 @@
                "operands": {
                   "$ref": "#/$defs/std::vector<dxp::spirv::step::ValuePattern>"
                },
+               "output": {
+                  "$ref": "#/$defs/dxp::spirv::step::InterfacePattern"
+               },
                "resource": {
                   "type": "object",
                   "properties": {
                      "binding": {
                         "$ref": "#/$defs/uint32_t"
                      },
+                     "element_type": {
+                        "$ref": "#/$defs/dxp::ComponentType"
+                     },
                      "offset": {
                         "$ref": "#/$defs/std::variant<std::string,double,std::vector<std::variant<std::string,double>>>"
                      },
+                     "resource_class": {
+                        "type": "string",
+                        "oneOf": [
+                           {
+                              "title": "SRV",
+                              "const": "SRV"
+                           },
+                           {
+                              "title": "UAV",
+                              "const": "UAV"
+                           },
+                           {
+                              "title": "CBuffer",
+                              "const": "CBuffer"
+                           },
+                           {
+                              "title": "Sampler",
+                              "const": "Sampler"
+                           },
+                           {
+                              "title": "Invalid",
+                              "const": "Invalid"
+                           }
+                        ]
+                     },
+                     "resource_kind": {
+                        "type": "string",
+                        "oneOf": [
+                           {
+                              "title": "Invalid",
+                              "const": "Invalid"
+                           },
+                           {
+                              "title": "Texture1D",
+                              "const": "Texture1D"
+                           },
+                           {
+                              "title": "Texture2D",
+                              "const": "Texture2D"
+                           },
+                           {
+                              "title": "Texture2DMS",
+                              "const": "Texture2DMS"
+                           },
+                           {
+                              "title": "Texture3D",
+                              "const": "Texture3D"
+                           },
+                           {
+                              "title": "TextureCube",
+                              "const": "TextureCube"
+                           },
+                           {
+                              "title": "Texture1DArray",
+                              "const": "Texture1DArray"
+                           },
+                           {
+                              "title": "Texture2DArray",
+                              "const": "Texture2DArray"
+                           },
+                           {
+                              "title": "Texture2DMSArray",
+                              "const": "Texture2DMSArray"
+                           },
+                           {
+                              "title": "TextureCubeArray",
+                              "const": "TextureCubeArray"
+                           },
+                           {
+                              "title": "TypedBuffer",
+                              "const": "TypedBuffer"
+                           },
+                           {
+                              "title": "RawBuffer",
+                              "const": "RawBuffer"
+                           },
+                           {
+                              "title": "StructuredBuffer",
+                              "const": "StructuredBuffer"
+                           },
+                           {
+                              "title": "CBuffer",
+                              "const": "CBuffer"
+                           },
+                           {
+                              "title": "Sampler",
+                              "const": "Sampler"
+                           },
+                           {
+                              "title": "TBuffer",
+                              "const": "TBuffer"
+                           },
+                           {
+                              "title": "RTAccelerationStructure",
+                              "const": "RTAccelerationStructure"
+                           },
+                           {
+                              "title": "FeedbackTexture2D",
+                              "const": "FeedbackTexture2D"
+                           },
+                           {
+                              "title": "FeedbackTexture2DArray",
+                              "const": "FeedbackTexture2DArray"
+                           },
+                           {
+                              "title": "NumEntries",
+                              "const": "NumEntries"
+                           }
+                        ]
+                     },
+                     "resource_name": {
+                        "type": "string"
+                     },
+                     "resource_name_like": {
+                        "type": "string"
+                     },
                      "set": {
+                        "$ref": "#/$defs/uint32_t"
+                     },
+                     "stride": {
                         "$ref": "#/$defs/uint32_t"
                      }
                   },
