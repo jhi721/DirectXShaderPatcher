@@ -35,6 +35,17 @@ enum class GroupOperation : std::uint8_t {
   ExclusiveScan,  ///< Those before this one.
 };
 
+/// @brief What an operand is for, after those that an instruction for textures always has. The names are SPIR-V's.
+enum class ImageOperand : std::uint8_t {
+  Bias = 0x1,         ///< Added to an implicit level.
+  Lod = 0x2,          ///< The level.
+  Grad = 0x4,         ///< Two operands: how the coordinate changes from pixel to pixel in x, then in y.
+  ConstOffset = 0x8,  ///< In texels, constant.
+  Offset = 0x10,      ///< The same for a gather, not constant.
+  Sample = 0x40,      ///< Of a texture with several.
+  MinLod = 0x80,      ///< The lowest level that is used.
+};
+
 /// @brief A number, or the name of an env variable that has it.
 using Number = std::variant<std::string, double>;
 /// @brief One number for all components, or one for each.
@@ -114,15 +125,17 @@ struct EmitCBufferField {
 
 /// @brief A value to make: one of `opcode`, `function`, `capture`, `constant`, `handle` and `cbuffer_field`.
 struct EmitOperand {
-  std::string opcode;         ///< As in OperandPattern, of those that calculate a number, and a few that read a texture.
+  std::string opcode;         ///< As in OperandPattern, of those that calculate a number or use a resource.
   std::string function_name;  ///< `function` in YAML. Declared by an earlier step.
   std::string capture;        ///< A captured value, or the name of an earlier emit of the rule.
   std::optional<Constant> constant;
   /// @brief Of an opcode that has one, which needs it.
   std::optional<GroupOperation> group_operation;
-  std::string handle;  ///< Of an added input, or of a texture or sampler as an operand.
+  /// @brief Only as an operand of an instruction for textures.
+  std::optional<ImageOperand> image_operand;
+  std::string handle;  ///< Of an added input, or of another resource as an operand.
   std::optional<EmitCBufferField> cbuffer_field;
-  std::string components;                                   ///< Only these of the value, some of xyzw in any order.
+  std::string components;                                   ///< Only these of the value, some of xyzw in any order. Of a buffer: numbers after the offset.
   std::optional<dxp::ComponentType> result_component_type;  ///< Of an opcode: only conversions, which need it.
   std::optional<dxp::ComponentType> component_type;         ///< Of a constant. One that isn't an operand needs it.
   std::vector<EmitOperand> operands;                        ///< All of them. A scalar is used for every component of a vector.

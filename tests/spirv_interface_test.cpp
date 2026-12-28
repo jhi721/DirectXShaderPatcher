@@ -38,19 +38,6 @@ const std::string kWriteDepth = "        - {opcode: StoreOutput, operands: [{han
 const std::string kVelocityGlobals = "%out_vec2 = OpTypePointer Output %vec2\n%velocity = OpVariable %out_vec2 Output\n";
 const std::string kVelocityDecorations = "OpDecorate %velocity Location 1\n";
 
-std::string TextOf(const Bytes& module) {
-  std::string text;
-  spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_6);
-  Check(tools.Disassemble(ToWords(module), &text, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER | SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES), "a module has a text");
-  return text;
-}
-
-size_t Count(const std::string& text, const std::string& part) {
-  size_t count = 0;
-  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;
-  return count;
-}
-
 /// @brief Runs it and checks that the result is valid.
 RecipeReport Patch(const std::string& yaml, const Bytes& module, const std::string& what) {
   CheckValid(module, what + ", before");

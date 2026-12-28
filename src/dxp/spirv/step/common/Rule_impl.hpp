@@ -53,6 +53,12 @@ struct meta<dxp::spirv::step::GroupOperation> {
 };
 
 template <>
+struct meta<dxp::spirv::step::ImageOperand> {
+  using T = dxp::spirv::step::ImageOperand;
+  static constexpr auto value = enumerate("Bias", T::Bias, "Lod", T::Lod, "Grad", T::Grad, "ConstOffset", T::ConstOffset, "Offset", T::Offset, "Sample", T::Sample, "MinLod", T::MinLod);
+};
+
+template <>
 struct meta<dxp::spirv::step::OperandPattern> {
   using T = dxp::spirv::step::OperandPattern;
   static constexpr auto value = object("opcode", &T::opcode, "group_operation", &T::group_operation, "extract", &T::extract, "capture", &T::capture, "match_capture", &T::match_capture,
@@ -76,7 +82,7 @@ struct meta<dxp::spirv::step::EmitOperand> {
   static constexpr auto value = object("opcode", &T::opcode, "function", &T::function_name, "capture", &T::capture,
                                        "constant", &T::constant, "handle", &T::handle, "cbuffer_field", &T::cbuffer_field,
                                        "components", &T::components, "result_component_type", &T::result_component_type,
-                                       "component_type", &T::component_type, "group_operation", &T::group_operation, "operands", &T::operands);
+                                       "component_type", &T::component_type, "group_operation", &T::group_operation, "image_operand", &T::image_operand, "operands", &T::operands);
 };
 
 }  // namespace glz

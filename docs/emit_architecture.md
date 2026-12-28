@@ -63,7 +63,8 @@ sequence, because compilers order the same calculation differently.
 changes only that way. And `Emit.cpp` has a table of the instructions a recipe can
 make, with the types they take, since the drivers get the module without DXP
 validating it. Its `EmitResult` is as in SM6: instructions without a result (the table
-`kEffects`) are successful emissions without a value. Both work on `ShaderProgram`,
+`kEffects`) are successful emissions without a value. Those for images have a table of their operands
+(`kImageInstructions`), and reads of memory that the shader can write tell `ApplyRuleStep.cpp` so, which keeps them in their place. Both work on `ShaderProgram`,
 an editor of the module's words that keeps every instruction it doesn't know as it is.
 Whether an added output is written on every way through the shader depends on all rules, so
 `Recipe.cpp` checks it when they have run. In SM6 the DXIL validator does that.

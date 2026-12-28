@@ -95,7 +95,7 @@ const std::string& NameOf(const EmitOperand& value) { return value.opcode.empty(
 std::expected<void, std::string> ValidateEmit(const EmitOperand& value, const ValidationContext& ctx, const Names& captures) {
   if (CountKinds(value) != 1) return std::unexpected("an emitted value needs one of opcode, function, capture, constant, handle and cbuffer_field");
   if (!value.opcode.empty()) {
-    if (auto valid = common::ValidateEmitOpcode(value.opcode, value.operands.size(), value.result_component_type.has_value(), value.group_operation.has_value()); !valid) return valid;
+    if (auto valid = common::ValidateEmitOpcode(value); !valid) return valid;
   } else if (!value.function_name.empty()) {
     const auto params = ctx.template_params.find(value.function_name);
     if (params == ctx.template_params.end()) return std::unexpected(std::format("the function '{}' isn't declared before", value.function_name));
@@ -106,6 +106,7 @@ std::expected<void, std::string> ValidateEmit(const EmitOperand& value, const Va
   if (value.result_component_type && value.opcode.empty()) return std::unexpected("only an opcode can have a result_component_type");
   if (value.component_type && !value.constant) return std::unexpected("only a constant can have a component_type");
   if (value.group_operation && value.opcode.empty()) return std::unexpected("only an opcode can have a group_operation");
+  if (value.opcode.empty() && std::ranges::any_of(value.operands, [](const EmitOperand& operand) { return operand.image_operand.has_value(); })) return std::unexpected("only an operand of an instruction for textures can have an image_operand");
   if (!value.handle.empty() && !ctx.handles.contains(value.handle)) return std::unexpected(std::format("the resource '{}' isn't added before", value.handle));
   if (value.components.size() > 4 || value.components.find_first_not_of("xyzw") != std::string::npos) return std::unexpected("components are 1 to 4 of xyzw");
   if (!value.components.empty() && value.constant) return std::unexpected("a constant has no components to pick");
@@ -232,6 +233,7 @@ std::expected<void, std::string> ValidateFunction(const DeclareFunctionStep& ste
     ctx.void_functions.insert(step.name);
   } else {
     if (auto valid = ValidateEmit(step.return_value, ctx, known); !valid) return std::unexpected("return: " + valid.error());
+    if (step.return_value.image_operand) return std::unexpected("return: only an operand can have an image_operand");
     if (!common::EmitHasValue(step.return_value, ctx)) return std::unexpected(std::format("return: '{}' has no result", NameOf(step.return_value)));
     has_effect |= common::EmitHasEffect(step.return_value, ctx);
   }

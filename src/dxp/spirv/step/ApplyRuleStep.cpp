@@ -29,6 +29,7 @@ using common::DescribeResource;
 using common::EmitContext;
 using common::EmitHasEffect;
 using common::EmitInstruction;
+using common::EmitReadsWritable;
 using common::EmittedValue;
 using common::FindInterface;
 using common::FindOutputFlow;
@@ -46,12 +47,13 @@ void CollectCaptures(const EmitOperand& value, std::vector<std::string>& names) 
   for (const EmitOperand& operand : value.operands) CollectCaptures(operand, names);
 }
 
-/// @brief Whether it matters where a value is made: it has an effect, or is calculated from the invocations that run it at the
-/// same time, which are others in a branch than after it. Also looks into the functions whose steps ran.
+/// @brief Whether it matters where a value is made: it has an effect, is read from memory that changes, or is
+/// calculated from the invocations that run it at the same time, which are others in a branch than after it. Also looks into the
+/// functions whose steps ran.
 bool DependsOnPlace(const EmitOperand& value, const ExecutionContext& ctx) {
   const auto depends = [&](const EmitOperand& other) { return DependsOnPlace(other, ctx); };
   const InstructionInfo* info = FindInstructionInfo(value.opcode);
-  if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || std::ranges::any_of(value.operands, depends)) return true;
+  if ((info != nullptr && info->IsOfGroup()) || EmitHasEffect(value, {}) || EmitReadsWritable(value, ctx) || std::ranges::any_of(value.operands, depends)) return true;
   const auto function = ctx.functions.find(value.function_name);
   return function != ctx.functions.end() && (depends(function->second->return_value) || std::ranges::any_of(function->second->emits, depends));
 }
@@ -145,7 +147,7 @@ class Rewrite {
   }
 
   [[nodiscard]] std::expected<Component, std::string> FindPointer(const std::string& name) const {
-    if (emitted_.contains(name)) return std::unexpected(std::format("'{}' is a value, not an output", name));
+    if (emitted_.contains(name)) return std::unexpected(std::format("'{}' is a value, not an output or a resource", name));
     const auto captured = FindCaptured(name);
     if (!captured) return std::unexpected(captured.error());
     return captured->at(0);

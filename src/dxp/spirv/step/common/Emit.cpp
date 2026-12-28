@@ -5,14 +5,17 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <span>
 #include <utility>
 
 #include "dxp/spirv/InstructionInfo.hpp"
+#include "dxp/spirv/step/common/Match.hpp"
 #include "dxp/spirv/step/common/Rule_impl.hpp"
 
 namespace dxp::spirv::step::common {
@@ -222,30 +225,69 @@ constexpr Signature kSignatures[] = {
     {"GLSL.NClamp", "fff"},
 };
 
-/// @brief Reads of an added texture: the texture, for a sample the sampler, the coordinate and, unless it's implicit, the mip.
-struct ImageRead {
+/// @brief Reads, writes and queries of images, and what they are given after the image: a sampler, a coordinate, and what else
+/// they have. ImageGather's component, ImageWrite's value and ImageQuerySizeLod's level are the last operand.
+struct ImageInstruction {
   std::string_view op;
-  size_t operands = 0;
-  bool samples = false;
+  size_t operands = 0;   ///< Without the image operands.
+  uint32_t allowed = 0;  ///< Of SpvImageOperandsMask.
+  bool level = false;    ///< An operand more is the level, without saying so.
+  bool sampler = false;
+  bool coordinate = true;
+  bool reference = false;  ///< It compares with a number.
+  bool implicit = false;   ///< The level comes from the pixels around.
 };
 
-constexpr ImageRead kImageReads[] = {
-    {.op = "ImageSampleImplicitLod", .operands = 3, .samples = true},
-    {.op = "ImageSampleExplicitLod", .operands = 4, .samples = true},
-    {.op = "ImageFetch", .operands = 3},
+constexpr uint32_t kImplicitOperands = SpvImageOperandsBiasMask | SpvImageOperandsConstOffsetMask | SpvImageOperandsMinLodMask;
+constexpr uint32_t kExplicitOperands = SpvImageOperandsLodMask | SpvImageOperandsGradMask | SpvImageOperandsConstOffsetMask | SpvImageOperandsMinLodMask;
+constexpr uint32_t kGatherOperands = SpvImageOperandsConstOffsetMask | SpvImageOperandsOffsetMask;
+
+constexpr ImageInstruction kImageInstructions[] = {
+    {.op = "ImageSampleImplicitLod", .operands = 3, .allowed = kImplicitOperands, .sampler = true, .implicit = true},
+    {.op = "ImageSampleExplicitLod", .operands = 3, .allowed = kExplicitOperands, .level = true, .sampler = true},
+    {.op = "ImageSampleDrefImplicitLod", .operands = 4, .allowed = kImplicitOperands, .sampler = true, .reference = true, .implicit = true},
+    {.op = "ImageSampleDrefExplicitLod", .operands = 4, .allowed = kExplicitOperands, .level = true, .sampler = true, .reference = true},
+    {.op = "ImageFetch", .operands = 2, .allowed = SpvImageOperandsLodMask | SpvImageOperandsConstOffsetMask | SpvImageOperandsSampleMask, .level = true},
+    {.op = "ImageGather", .operands = 4, .allowed = kGatherOperands, .sampler = true},
+    {.op = "ImageDrefGather", .operands = 4, .allowed = kGatherOperands, .sampler = true, .reference = true},
+    {.op = "ImageRead", .operands = 2, .allowed = SpvImageOperandsSampleMask},
+    {.op = "ImageWrite", .operands = 3, .allowed = SpvImageOperandsSampleMask},
+    {.op = "ImageQuerySizeLod", .operands = 2, .coordinate = false},
+    {.op = "ImageQuerySize", .operands = 1, .coordinate = false},
+    {.op = "ImageQueryLod", .operands = 3, .sampler = true, .implicit = true},
+    {.op = "ImageQueryLevels", .operands = 1, .coordinate = false},
+    {.op = "ImageQuerySamples", .operands = 1, .coordinate = false},
 };
 
-/// @brief Instructions that do something besides making a value. Those without one can only be an entry of `emit`.
+static_assert(static_cast<uint32_t>(ImageOperand::Bias) == SpvImageOperandsBiasMask && static_cast<uint32_t>(ImageOperand::Lod) == SpvImageOperandsLodMask && static_cast<uint32_t>(ImageOperand::Grad) == SpvImageOperandsGradMask && static_cast<uint32_t>(ImageOperand::ConstOffset) == SpvImageOperandsConstOffsetMask && static_cast<uint32_t>(ImageOperand::Offset) == SpvImageOperandsOffsetMask && static_cast<uint32_t>(ImageOperand::Sample) == SpvImageOperandsSampleMask && static_cast<uint32_t>(ImageOperand::MinLod) == SpvImageOperandsMinLodMask);
+
+uint32_t MaskOf(ImageOperand operand) { return static_cast<uint32_t>(operand); }
+
+/// @brief The operands without those that have an `image_operand`, which come after them.
+size_t CountPlainOperands(const EmitOperand& value) {
+  return static_cast<size_t>(std::ranges::count_if(value.operands, [](const EmitOperand& operand) { return !operand.image_operand; }));
+}
+
+/// @brief Instructions that do something besides making a value, or whose value depends on when they run. Those without one can
+/// only be an entry of `emit`. Images are in kImageInstructions too, which has their operands.
 struct Effect {
   std::string_view op;
   size_t operands = 0;
+  size_t optional = 0;  ///< So many more can follow: where in a buffer or a texture.
   bool has_value = false;
+  bool only_reads = false;  ///< Then it has no effect, unless the memory can be written: see EmitReadsWritable().
   std::expected<EmittedValue, std::string> (*make)(const EmitOperand& value, const EmitContext& ctx) = nullptr;
 };
 
 std::expected<EmittedValue, std::string> EmitLoadOutput(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitStoreOutput(const EmitOperand& value, const EmitContext& ctx);
 std::expected<EmittedValue, std::string> EmitKill(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitImage(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitLoad(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitStore(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitArrayLength(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitAtomic(const EmitOperand& value, const EmitContext& ctx);
+std::expected<EmittedValue, std::string> EmitBarrier(const EmitOperand& value, const EmitContext& ctx);
 
 constexpr Effect kEffects[] = {
     {.op = "Nop", .make = [](const EmitOperand&, const EmitContext& ctx) -> std::expected<EmittedValue, std::string> {
@@ -255,6 +297,25 @@ constexpr Effect kEffects[] = {
     {.op = "Kill", .operands = 1, .make = EmitKill},
     {.op = "LoadOutput", .operands = 1, .has_value = true, .make = EmitLoadOutput},
     {.op = "StoreOutput", .operands = 2, .make = EmitStoreOutput},
+    {.op = "ImageRead", .has_value = true, .make = EmitImage},
+    {.op = "ImageWrite", .make = EmitImage},
+    {.op = "RawBufferLoad", .operands = 2, .optional = 1, .has_value = true, .only_reads = true, .make = EmitLoad},
+    {.op = "RawBufferStore", .operands = 3, .optional = 1, .make = EmitStore},
+    {.op = "Load", .operands = 1, .has_value = true, .only_reads = true, .make = EmitLoad},
+    {.op = "Store", .operands = 2, .make = EmitStore},
+    {.op = "ArrayLength", .operands = 1, .has_value = true, .only_reads = true, .make = EmitArrayLength},
+    {.op = "AtomicExchange", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicCompareExchange", .operands = 3, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicIAdd", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicSMin", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicUMin", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicSMax", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicUMax", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicAnd", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicOr", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "AtomicXor", .operands = 2, .optional = 2, .has_value = true, .make = EmitAtomic},
+    {.op = "ControlBarrier", .operands = 3, .make = EmitBarrier},
+    {.op = "MemoryBarrier", .operands = 2, .make = EmitBarrier},
 };
 
 constexpr std::string_view kConstruct = "CompositeConstruct";
@@ -264,9 +325,9 @@ const Effect* FindEffect(std::string_view op) {
   return found != std::end(kEffects) ? found : nullptr;
 }
 
-const ImageRead* FindImageRead(std::string_view op) {
-  const auto* found = std::ranges::find(kImageReads, op, &ImageRead::op);
-  return found != std::end(kImageReads) ? found : nullptr;
+const ImageInstruction* FindImageInstruction(std::string_view op) {
+  const auto* found = std::ranges::find(kImageInstructions, op, &ImageInstruction::op);
+  return found != std::end(kImageInstructions) ? found : nullptr;
 }
 
 const Signature* FindSignature(std::string_view op) {
@@ -489,52 +550,894 @@ std::expected<EmittedValue, std::string> EmitResource(const EmitOperand& value, 
   return load(type, program.Insert(ctx.before, SpvOpAccessChain, pointer, {(*resource)->variable, index}, ctx.owner));
 }
 
-std::expected<EmittedValue, std::string> EmitImageRead(const EmitOperand& value, const ImageRead& read, const EmitContext& ctx) {
-  ShaderProgram& program = ctx.program;
-  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
-  const auto load = [&](size_t operand, BindingClass wanted) -> std::expected<const AddedResource*, std::string> {
-    const std::string& handle = value.operands[operand].handle;
-    if (handle.empty()) return fail(std::format("operand {} isn't a resource", operand));
-    const auto resource = FindAdded(handle, ctx);
-    if (!resource) return fail(resource.error());
-    if ((*resource)->binding_class != wanted) return fail(std::format("'{}' isn't a {}", handle, wanted == BindingClass::Texture ? "texture" : "sampler"));
-    return *resource;
-  };
-  const auto texture = load(0, BindingClass::Texture);
-  if (!texture) return std::unexpected(texture.error());
-  const dxp::sm6::ResourceKind kind = *(*texture)->kind;
-  if (kind == dxp::sm6::ResourceKind::Texture2DMS || kind == dxp::sm6::ResourceKind::Texture2DMSArray || kind == dxp::sm6::ResourceKind::TypedBuffer) return fail(std::format("'{}' has no levels of detail", value.operands[0].handle));
-  const bool explicit_lod = value.operands.size() == (read.samples ? 4U : 3U);
-  if (read.samples && !explicit_lod && !program.IsPixelShader()) return fail("only a pixel shader has an implicit level of detail");
-  if (read.samples && program.ScalarType((*texture)->scalar) != ComponentType::F32) return fail("a texture of integers can't be sampled");
+// ── Images and samplers ─────────────────────────────────────────────────────
 
-  const uint32_t number = program.AddType(read.samples ? SpvOpTypeFloat : SpvOpTypeInt, read.samples ? std::vector{32U} : std::vector{32U, 1U});
-  const auto coordinate = [&](size_t operand, uint32_t width) -> std::expected<uint32_t, std::string> {
-    const auto emitted = EmitAs(value.operands[operand], number, ctx);
-    if (!emitted) return std::unexpected(emitted.error());
-    const ComponentType type = program.ScalarType(emitted->scalar);
-    if (read.samples ? type != ComponentType::F32 : type != ComponentType::I32 && type != ComponentType::U32) return fail(std::format("operand {} has the wrong type", operand));
-    if (emitted->components.size() != width && (!emitted->constant || emitted->components.size() != 1)) return fail(std::format("operand {} has {} components, not {}", operand, emitted->components.size(), width));
-    return ComposeValue(*emitted, width, ctx);
-  };
-  const size_t first = read.samples ? 2 : 1;
-  const auto at = coordinate(first, (*texture)->coordinates);
+const Instruction* FindDeclaration(const ShaderProgram& program, uint32_t id) {
+  const uint32_t definition = program.FindDefinition(id);
+  return definition != kNone ? &program.Instructions()[definition] : nullptr;
+}
+
+bool HasVulkanMemoryModel(const ShaderProgram& program) {
+  const auto globals = program.Instructions().first(program.FirstFunction());
+  return std::ranges::any_of(globals, [](const Instruction& instruction) { return instruction.opcode == SpvOpMemoryModel && instruction.operands[1] == SpvMemoryModelVulkan; });
+}
+
+/// @brief Whether a shader of the module runs in groups that can wait for each other.
+bool HasWorkgroups(const ShaderProgram& program) {
+  constexpr std::array kModels = {SpvExecutionModelGLCompute, SpvExecutionModelTaskEXT, SpvExecutionModelMeshEXT, SpvExecutionModelTaskNV, SpvExecutionModelMeshNV};
+  const auto globals = program.Instructions().first(program.FirstFunction());
+  return std::ranges::all_of(globals, [&](const Instruction& instruction) { return instruction.opcode != SpvOpEntryPoint || std::ranges::contains(kModels, instruction.operands[0]); });
+}
+
+/// @brief Whether a resource, or the pointer to one, can be another for each pixel. Some compilers only say so of the index.
+bool IsNonUniform(const ShaderProgram& program, uint32_t id, size_t depth = 0) {
+  constexpr size_t kMaxDepth = 8;
+  if (program.FindDecoration(id, SpvDecorationNonUniform)) return true;
+  const Instruction* made = FindDeclaration(program, id);
+  if (made == nullptr || depth == kMaxDepth) return false;
+  const bool follows = made->opcode == SpvOpLoad || made->opcode == SpvOpSampledImage || made->opcode == SpvOpImage || made->opcode == SpvOpCopyObject || made->opcode == SpvOpImageTexelPointer;
+  const bool chain = made->opcode == SpvOpAccessChain || made->opcode == SpvOpInBoundsAccessChain;
+  // Of the operands of a chain only the first index is that of a resource, of a texel's pointer only the image.
+  const size_t count = made->opcode == SpvOpSampledImage || chain ? 2 : follows ? 1
+                                                                                : 0;
+  return std::ranges::any_of(made->operands.first(std::min(count, made->operands.size())), [&](uint32_t operand) { return IsNonUniform(program, operand, depth + 1); });
+}
+
+/// @brief An instruction that uses a resource. `non_uniform`: it isn't the same one for all pixels, which each of them has to say.
+uint32_t InsertAccess(bool non_uniform, uint32_t opcode, uint32_t type, std::vector<uint32_t> operands, const EmitContext& ctx) {
+  const uint32_t id = ctx.program.Insert(ctx.before, opcode, type, std::move(operands), ctx.owner);
+  if (non_uniform) ctx.program.AddDecoration(id, SpvDecorationNonUniform, {});
+  return id;
+}
+
+uint32_t AddIndex(ShaderProgram& program, double index) { return program.AddConstant(program.AddType(SpvOpTypeInt, {32, 0}), index); }
+
+/// @brief The scope that a resource is coherent in, which every access has to name in a module with the Vulkan memory model.
+/// For one of the shader itself that's what its other accesses do.
+std::optional<uint32_t> FindCoherentScope(uint32_t variable, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  for (const auto& [handle, resource] : ctx.execution.resources) {
+    if (resource.variable == variable && !resource.own) return resource.globally_coherent ? std::optional<uint32_t>(SpvScopeQueueFamily) : std::nullopt;
+  }
+  for (const Instruction& instruction : program.Instructions().subspan(program.FirstFunction())) {
+    const bool is_image = instruction.opcode == SpvOpImageRead || instruction.opcode == SpvOpImageWrite;
+    if (!is_image && instruction.opcode != SpvOpLoad && instruction.opcode != SpvOpStore) continue;
+    const size_t at = (instruction.opcode == SpvOpLoad ? 1U : 2U) + (instruction.opcode == SpvOpImageWrite ? 1U : 0U);
+    if (instruction.operands.size() <= at) continue;
+    const uint32_t mask = instruction.operands[at];
+    const uint32_t coherent = is_image ? SpvImageOperandsMakeTexelAvailableMask | SpvImageOperandsMakeTexelVisibleMask : SpvMemoryAccessMakePointerAvailableMask | SpvMemoryAccessMakePointerVisibleMask;
+    if ((mask & coherent) == 0) continue;
+    const auto part = program.FindVariable(program.Trace({instruction.operands[0]}));
+    if (!part || part->variable != variable) continue;
+    // What comes before the scope: a sample, or the alignment.
+    const size_t scope = at + 1 + ((mask & (is_image ? SpvImageOperandsSampleMask : SpvMemoryAccessAlignedMask)) != 0 ? 1 : 0);
+    if (scope >= instruction.operands.size()) continue;
+    if (const auto number = program.ConstantValue({instruction.operands[scope]})) return static_cast<uint32_t>(*number);
+  }
+  return std::nullopt;
+}
+
+/// @brief An image, a sampler or both in one: an added one, or one that a pattern has found.
+struct Descriptor {
+  std::string name;
+  uint32_t type = 0;
+  uint32_t pointer = 0;   ///< 0 when it isn't known, for one that a function gets.
+  uint32_t loaded = 0;    ///< 0 when only the pointer is there.
+  uint32_t variable = 0;  ///< 0 when it isn't known.
+  bool non_uniform = false;
+};
+
+/// @brief `sampler`: which part of an image and a sampler that the shader puts together.
+std::expected<Descriptor, std::string> FindDescriptor(const EmitOperand& operand, size_t index, bool sampler, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  Descriptor found{.name = operand.handle.empty() ? operand.capture : operand.handle};
+  if (found.name.empty()) return std::unexpected(std::format("operand {} isn't a resource", index));
+  const auto fail = [&] { return std::unexpected(std::format("'{}' isn't a {}", found.name, sampler ? "sampler" : "texture")); };
+  if (!operand.handle.empty()) {
+    const auto resource = FindAdded(found.name, ctx);
+    if (!resource) return std::unexpected(resource.error());
+    if (sampler ? (*resource)->binding_class != BindingClass::Sampler : (*resource)->binding_class != BindingClass::Texture && (*resource)->binding_class != BindingClass::TextureUav) return fail();
+    found.type = (*resource)->type;
+    found.pointer = found.variable = (*resource)->variable;
+    return found;
+  }
+  const auto captured = ctx.resolve_pointer(found.name);
+  if (!captured) return std::unexpected(captured.error());
+  uint32_t id = captured->id;
+  const Instruction* made = FindDeclaration(program, id);
+  if (made != nullptr && made->opcode == SpvOpSampledImage) {
+    id = made->operands[sampler ? 1 : 0];
+    made = FindDeclaration(program, id);
+  } else if (made != nullptr && made->opcode == SpvOpImageTexelPointer) {
+    id = made->operands[0];
+  }
+  if (!captured->path.empty()) return fail();
+  found.non_uniform = IsNonUniform(program, captured->id);
+  const Instruction* type = FindDeclaration(program, program.TypeOf(id));
+  if (type != nullptr && type->opcode == SpvOpTypePointer && type->operands[0] == SpvStorageClassUniformConstant) {
+    found.pointer = id;
+    type = FindDeclaration(program, type->operands[1]);
+  } else {
+    found.loaded = id;
+    if (made != nullptr && made->opcode == SpvOpLoad) found.pointer = made->operands[0];
+  }
+  if (type == nullptr || (type->opcode != SpvOpTypeSampledImage && type->opcode != static_cast<uint32_t>(sampler ? SpvOpTypeSampler : SpvOpTypeImage))) return fail();
+  found.type = type->id;
+  if (const auto part = program.FindVariable(program.Trace({id, {}, captured->calls}))) found.variable = part->variable;
+  return found;
+}
+
+uint32_t LoadDescriptor(const Descriptor& descriptor, const EmitContext& ctx) {
+  return descriptor.loaded != 0 ? descriptor.loaded : InsertAccess(descriptor.non_uniform, SpvOpLoad, descriptor.type, {descriptor.pointer}, ctx);
+}
+
+/// @brief What an instruction has to know about an image.
+struct ImageType {
+  uint32_t id = 0;
+  uint32_t scalar = 0;
+  uint32_t dim = 0;
+  bool arrayed = false;
+  bool multisampled = false;
+  bool storage = false;
+  uint32_t format = 0;
+
+  [[nodiscard]] bool HasLevels() const { return !multisampled && dim != SpvDimBuffer; }
+  /// @brief Of a coordinate, without a layer.
+  [[nodiscard]] uint32_t Width() const { return dim == SpvDim1D || dim == SpvDimBuffer ? 1 : dim == SpvDim2D ? 2
+                                                                                                             : 3; }
+  /// @brief With the layer. That of a cube is a part of the face, when it isn't sampled.
+  [[nodiscard]] uint32_t Coordinates() const { return Width() + (arrayed && !(storage && dim == SpvDimCube) ? 1 : 0); }
+};
+
+std::expected<ImageType, std::string> FindImageType(const Descriptor& image, const ShaderProgram& program) {
+  const Instruction* type = FindDeclaration(program, image.type);
+  if (type->opcode == SpvOpTypeSampledImage) type = FindDeclaration(program, type->operands[0]);
+  if (type == nullptr || type->opcode != SpvOpTypeImage) return std::unexpected(std::format("'{}' isn't a texture", image.name));
+  if (type->operands[1] > SpvDimCube && type->operands[1] != SpvDimBuffer) return std::unexpected(std::format("'{}' is a kind of image that D3D doesn't have", image.name));
+  return ImageType{.id = type->id, .scalar = type->operands[0], .dim = type->operands[1], .arrayed = type->operands[3] != 0, .multisampled = type->operands[4] != 0, .storage = type->operands[5] == 2, .format = type->operands[6]};
+}
+
+/// @brief How many components a write to a format needs. For Unknown it's as many as any has.
+uint32_t ComponentsOfFormat(uint32_t format) {
+  switch (format) {
+    case SpvImageFormatR32f:
+    case SpvImageFormatR16f:
+    case SpvImageFormatR16:
+    case SpvImageFormatR8:
+    case SpvImageFormatR16Snorm:
+    case SpvImageFormatR8Snorm:
+    case SpvImageFormatR32i:
+    case SpvImageFormatR16i:
+    case SpvImageFormatR8i:
+    case SpvImageFormatR32ui:
+    case SpvImageFormatR16ui:
+    case SpvImageFormatR8ui:
+    case SpvImageFormatR64ui:
+    case SpvImageFormatR64i:
+      return 1;
+    case SpvImageFormatRg32f:
+    case SpvImageFormatRg16f:
+    case SpvImageFormatRg16:
+    case SpvImageFormatRg8:
+    case SpvImageFormatRg16Snorm:
+    case SpvImageFormatRg8Snorm:
+    case SpvImageFormatRg32i:
+    case SpvImageFormatRg16i:
+    case SpvImageFormatRg8i:
+    case SpvImageFormatRg32ui:
+    case SpvImageFormatRg16ui:
+    case SpvImageFormatRg8ui:
+      return 2;
+    case SpvImageFormatR11fG11fB10f:
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+/// @brief Whether the instruction works with such an image, and the reason when it doesn't.
+std::expected<void, std::string> CheckImage(const ImageInstruction& instruction, uint32_t opcode, const std::string& name, const ImageType& type, const ShaderProgram& program) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}' {}", name, reason)); };
+  const bool accesses = opcode == SpvOpImageRead || opcode == SpvOpImageWrite;
+  if (accesses && !type.storage) return fail("isn't a UAV");
+  if (accesses || opcode == SpvOpImageQuerySize) return accesses || type.storage || !type.HasLevels() ? std::expected<void, std::string>{} : fail("has levels of detail, ImageQuerySizeLod tells the size of one");
+  if (opcode == SpvOpImageQuerySamples) return type.multisampled ? std::expected<void, std::string>{} : fail("has no samples");
+  if (type.storage) return fail(instruction.sampler ? "is a UAV, which can't be sampled" : opcode == SpvOpImageFetch ? "is a UAV, ImageRead reads it"
+                                                                                                                     : "is a UAV, which has no levels of detail");
+  if (opcode == SpvOpImageFetch) return type.dim == SpvDimCube ? fail("is a cube, which can only be sampled") : std::expected<void, std::string>{};
+  if (!type.HasLevels()) return fail(instruction.sampler ? "can't be sampled, ImageFetch reads it" : "has no levels of detail");
+  const bool gathers = opcode == SpvOpImageGather || opcode == SpvOpImageDrefGather;
+  if (gathers && type.dim != SpvDim2D && type.dim != SpvDimCube) return fail("isn't a 2D texture or a cube, others can't be gathered");
+  if (instruction.reference && type.dim == SpvDim3D) return fail("is a 3D texture, which can't be compared");
+  if (instruction.sampler && opcode != SpvOpImageGather && opcode != SpvOpImageQueryLod && program.ScalarType(type.scalar) != ComponentType::F32) return std::unexpected("a texture of integers can't be sampled");
+  return {};
+}
+
+/// @brief The numbers of an operand as one id: floats of 32 bits, or integers of either sign.
+std::expected<uint32_t, std::string> EmitNumbers(const EmitOperand& value, size_t index, bool is_float, uint32_t width, bool is_constant, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  const uint32_t number = program.AddType(is_float ? SpvOpTypeFloat : SpvOpTypeInt, is_float ? std::vector{32U} : std::vector{32U, 1U});
+  auto emitted = EmitAs(value.operands[index], number, ctx);
+  if (!emitted) return std::unexpected(emitted.error());
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': operand {} {}", value.opcode, index, reason)); };
+  const ComponentType type = program.ScalarType(emitted->scalar);
+  if (is_float ? type != ComponentType::F32 : type != ComponentType::I32 && type != ComponentType::U32) return fail("has the wrong type");
+  if (emitted->components.size() != width && (!emitted->constant || emitted->components.size() != 1)) return fail(std::format("has {} components, not {}", emitted->components.size(), width));
+  if (is_constant && !emitted->constant) {
+    // The shader's own constants, which can be parts of others.
+    std::vector<double> numbers;
+    for (const Component& component : emitted->components) {
+      const auto part = program.ConstantValue(program.Trace(component));
+      if (!part) return fail("isn't a constant");
+      numbers.push_back(*part);
+    }
+    emitted = MakeConstant(program, numbers, emitted->scalar);
+  }
+  return ComposeValue(*emitted, width, ctx);
+}
+
+/// @brief The number of an operand that is a constant of the recipe or of the shader.
+std::optional<double> FindNumber(const EmitOperand& operand, const EmittedValue& emitted, const EmitContext& ctx) {
+  // The program doesn't have the recipe's own constants yet.
+  if (operand.constant) return ResolveConstantValues(*operand.constant, ctx.execution.variables)->at(0);
+  return ctx.program.ConstantValue(ctx.program.Trace(emitted.components[0]));
+}
+
+/// @brief By the bit of SpvImageOperandsMask, in whose order they follow it.
+using ImageOperandIds = std::map<uint32_t, std::vector<uint32_t>>;
+
+/// @brief Whether the image has what the image operands are about.
+std::expected<void, std::string> CheckImageOperands(const EmitOperand& value, const ImageInstruction& instruction, const std::string& name, const ImageType& type) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}' {}", name, reason)); };
+  bool has_sample = false;
+  for (size_t i = instruction.operands; i < value.operands.size(); ++i) {
+    const ImageOperand kind = value.operands[i].image_operand.value_or(ImageOperand::Lod);
+    const bool offset = kind == ImageOperand::ConstOffset || kind == ImageOperand::Offset;
+    has_sample |= kind == ImageOperand::Sample;
+    if (!offset && kind != ImageOperand::Sample && !type.HasLevels()) return fail("has no levels of detail");
+    if (offset && type.dim == SpvDimCube) return fail("is a cube, which has no offsets");
+    if (offset && type.dim == SpvDimBuffer) return fail("is a buffer, which has no offsets");
+    if (kind == ImageOperand::Sample && !type.multisampled) return fail("has no samples");
+  }
+  if (type.multisampled && (instruction.allowed & SpvImageOperandsSampleMask) != 0 && !has_sample) return fail("has samples, so it needs the image_operand Sample");
+  return {};
+}
+
+std::expected<ImageOperandIds, std::string> EmitImageOperands(const EmitOperand& value, const ImageInstruction& instruction, const ImageType& type, const EmitContext& ctx) {
+  ImageOperandIds found;
+  for (size_t i = instruction.operands; i < value.operands.size(); ++i) {
+    const ImageOperand kind = value.operands[i].image_operand.value_or(ImageOperand::Lod);
+    const bool offset = kind == ImageOperand::ConstOffset || kind == ImageOperand::Offset;
+    const uint32_t width = offset || kind == ImageOperand::Grad ? type.Width() : 1;
+    const auto id = EmitNumbers(value, i, !offset && kind != ImageOperand::Sample && instruction.sampler, width, kind == ImageOperand::ConstOffset, ctx);
+    if (!id) return std::unexpected(id.error());
+    found[MaskOf(kind)].push_back(*id);
+  }
+  if (found.contains(SpvImageOperandsOffsetMask)) ctx.program.AddCapability(SpvCapabilityImageGatherExtended);
+  if (found.contains(SpvImageOperandsMinLodMask)) ctx.program.AddCapability(SpvCapabilityMinLod);
+  return found;
+}
+
+/// @brief What a rule must not do with a resource. `member`: of a buffer.
+std::expected<void, std::string> CheckAccess(const std::string& name, uint32_t variable, uint32_t block, uint32_t member, bool reads, bool writes, const ShaderProgram& program) {
+  const auto has = [&](uint32_t decoration) { return program.FindDecoration(variable, decoration) || (block != 0 && program.FindDecoration(block, decoration, member)); };
+  if (writes && has(SpvDecorationNonWritable)) return std::unexpected(std::format("'{}' is read-only (NonWritable)", name));
+  if (reads && has(SpvDecorationNonReadable)) return std::unexpected(std::format("'{}' can only be written (NonReadable)", name));
+  return {};
+}
+
+/// @brief All instructions that read, write or ask an image, besides atomics.
+std::expected<EmittedValue, std::string> EmitImage(const EmitOperand& value, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  const ImageInstruction& instruction = *FindImageInstruction(value.opcode);
+  const uint32_t opcode = FindInstructionInfo(value.opcode)->opcode;
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  const auto image = FindDescriptor(value.operands[0], 0, false, ctx);
+  if (!image) return fail(image.error());
+  const auto type = FindImageType(*image, program);
+  if (!type) return fail(type.error());
+  if (auto valid = CheckImage(instruction, opcode, image->name, *type, program); !valid) return fail(valid.error());
+  if (auto valid = CheckImageOperands(value, instruction, image->name, *type); !valid) return fail(valid.error());
+  if (instruction.implicit && !program.IsPixelShader()) return fail("only a pixel shader has an implicit level of detail");
+  const bool reads = opcode == SpvOpImageRead;
+  const bool writes = opcode == SpvOpImageWrite;
+  if (auto valid = CheckAccess(image->name, image->variable, 0, 0, reads, writes, program); !valid) return fail(valid.error());
+
+  size_t next = instruction.sampler ? 2 : 1;
+  std::vector<uint32_t> operands = {0};
+  if (instruction.coordinate) {
+    const auto at = EmitNumbers(value, next++, instruction.sampler, opcode == SpvOpImageQueryLod ? type->Width() : type->Coordinates(), false, ctx);
+    if (!at) return std::unexpected(at.error());
+    operands.push_back(*at);
+  }
+
+  // An image and its sampler have to be put together in the block that uses them.
+  const bool combined = FindDeclaration(program, image->type)->opcode == SpvOpTypeSampledImage;
+  operands[0] = LoadDescriptor(*image, ctx);
+  if (instruction.sampler) {
+    const auto sampler = FindDescriptor(value.operands[1], 1, true, ctx);
+    if (!sampler) return fail(sampler.error());
+    if (FindDeclaration(program, sampler->type)->opcode == SpvOpTypeSampledImage) {
+      const bool same = combined && (sampler->loaded != 0 ? sampler->loaded == image->loaded : sampler->pointer == image->pointer);
+      if (!same) return fail(std::format("the sampler of '{}' only works with its own image", sampler->name));
+    } else {
+      const uint32_t taken = combined ? InsertAccess(image->non_uniform, SpvOpImage, type->id, {operands[0]}, ctx) : operands[0];
+      const uint32_t loaded = LoadDescriptor(*sampler, ctx);
+      operands[0] = InsertAccess(image->non_uniform || sampler->non_uniform, SpvOpSampledImage, program.AddType(SpvOpTypeSampledImage, {type->id}), {taken, loaded}, ctx);
+    }
+  } else if (combined) {
+    operands[0] = InsertAccess(image->non_uniform, SpvOpImage, type->id, {operands[0]}, ctx);
+  }
+
+  if (instruction.reference) {
+    const auto reference = EmitNumbers(value, next++, true, 1, false, ctx);
+    if (!reference) return std::unexpected(reference.error());
+    operands.push_back(*reference);
+  }
+  if (opcode == SpvOpImageGather) {
+    const auto component = EmitNumbers(value, next, false, 1, true, ctx);
+    if (!component) return std::unexpected(component.error());
+    if (const auto& constant = value.operands[next].constant) {
+      const double number = ResolveConstantValues(*constant, ctx.execution.variables)->at(0);
+      if (number < 0.0 || number > 3.0) return fail(std::format("operand {} is {}, not 0 to 3", next, number));
+    }
+    operands.push_back(*component);
+  }
+  if (opcode == SpvOpImageQuerySizeLod) {
+    const auto level = EmitNumbers(value, next, false, 1, false, ctx);
+    if (!level) return std::unexpected(level.error());
+    operands.push_back(*level);
+  }
+  if (writes) {
+    const uint32_t components = ComponentsOfFormat(type->format);
+    const auto texel = EmitAs(value.operands[next], type->scalar, ctx);
+    if (!texel) return texel;
+    if (texel->scalar != type->scalar) return fail(std::format("the value has another type than '{}'", image->name));
+    if (texel->components.size() != 1 && texel->components.size() < components) return fail(std::format("the value has {} components, the format of '{}' needs {}", texel->components.size(), image->name, components));
+    operands.push_back(ComposeValue(*texel, texel->components.size() == 1 ? components : static_cast<uint32_t>(texel->components.size()), ctx));
+  }
+
+  auto more = EmitImageOperands(value, instruction, *type, ctx);
+  if (!more) return std::unexpected(more.error());
+  if ((reads || writes) && HasVulkanMemoryModel(program)) {
+    // As in D3D, other threads can see it.
+    (*more)[SpvImageOperandsNonPrivateTexelMask];
+    if (const auto scope = FindCoherentScope(image->variable, ctx)) (*more)[reads ? SpvImageOperandsMakeTexelVisibleMask : SpvImageOperandsMakeTexelAvailableMask] = {AddIndex(program, *scope)};
+  }
+  if (!more->empty()) {
+    const size_t mask = operands.size();
+    operands.push_back(0);
+    for (const auto& [bit, ids] : *more) {
+      operands[mask] |= bit;
+      operands.insert(operands.end(), ids.begin(), ids.end());
+    }
+  }
+
+  if (type->storage && type->format == SpvImageFormatUnknown) {
+    if (reads) program.AddCapability(SpvCapabilityStorageImageReadWithoutFormat);
+    if (writes) program.AddCapability(SpvCapabilityStorageImageWriteWithoutFormat);
+  }
+  uint32_t scalar = type->scalar;
+  uint32_t width = 4;
+  if (opcode >= SpvOpImageQuerySizeLod && opcode <= SpvOpImageQuerySamples) {
+    program.AddCapability(SpvCapabilityImageQuery);
+    scalar = opcode == SpvOpImageQueryLod ? program.AddType(SpvOpTypeFloat, {32}) : program.AddType(SpvOpTypeInt, {32, 0});
+    // Of a cube: the sides of a face.
+    const uint32_t size = (type->dim == SpvDimCube ? 2 : type->Width()) + (type->arrayed ? 1 : 0);
+    width = opcode == SpvOpImageQueryLod ? 2 : opcode == SpvOpImageQuerySizeLod || opcode == SpvOpImageQuerySize ? size
+                                                                                                                 : 1;
+  } else if (instruction.reference && opcode != SpvOpImageDrefGather) {
+    width = 1;
+  }
+  if (writes) {
+    program.Insert(ctx.before, opcode, 0, std::move(operands), ctx.owner);
+    return EmittedValue{};
+  }
+  const uint32_t id = program.Insert(ctx.before, opcode, program.AddVectorType(scalar, width), std::move(operands), ctx.owner);
+  return EmittedValue{.components = program.ComponentsOf(id), .scalar = scalar};
+}
+
+// ── Buffers and shared memory ───────────────────────────────────────────────
+
+/// @brief The way to a number by its offset in bytes, from a type with a layout.
+struct NumberPath {
+  std::vector<uint32_t> indices;
+  uint32_t scalar = 0;
+};
+
+std::expected<NumberPath, std::string> FindNumberAt(const ShaderProgram& program, uint32_t type_id, uint64_t offset) {
+  const uint64_t whole = offset;
+  const auto fail = [&] { return std::unexpected(std::format("there is no number at the offset {}", whole)); };
+  NumberPath path;
+  uint32_t stride = 0;  // Of a matrix, which has it where it is a member.
+  bool rows = false;
+  constexpr size_t kMaxNesting = 255;
+  while (path.indices.size() <= kMaxNesting) {
+    const Instruction* type = FindDeclaration(program, type_id);
+    if (type == nullptr) return fail();
+    uint64_t index = 0;
+    switch (type->opcode) {
+      case SpvOpTypeStruct: {
+        std::optional<uint32_t> member;
+        uint32_t begin = 0;
+        for (uint32_t i = 0; i < type->operands.size(); ++i) {
+          const auto at = program.FindDecoration(type_id, SpvDecorationOffset, i);
+          if (!at || *at > offset || (member && *at < begin)) continue;
+          member = i;
+          begin = *at;
+        }
+        if (!member) return fail();
+        index = *member;
+        offset -= begin;
+        stride = program.FindDecoration(type_id, SpvDecorationMatrixStride, *member).value_or(0);
+        rows = program.FindDecoration(type_id, SpvDecorationRowMajor, *member).has_value();
+        type_id = type->operands[*member];
+        break;
+      }
+      case SpvOpTypeArray:
+      case SpvOpTypeRuntimeArray: {
+        const uint32_t each = program.FindDecoration(type_id, SpvDecorationArrayStride).value_or(0);
+        if (each == 0) return fail();
+        index = offset / each;
+        if (type->opcode == SpvOpTypeArray && static_cast<double>(index) >= program.ConstantValue({type->operands[1]}).value_or(0.0)) return fail();
+        offset %= each;
+        type_id = type->operands[0];
+        break;
+      }
+      case SpvOpTypeMatrix: {
+        const auto column = program.ShapeOf(type->operands[0]);
+        if (!column || stride == 0) return fail();
+        const uint32_t size = BitsOf(program.ScalarType(column->scalar)) / 8;
+        // The columns of a row major one are apart by a number, its rows by the stride.
+        index = rows ? offset % stride / size : offset / stride;
+        const uint64_t row = rows ? offset / stride : offset % stride / size;
+        if (index >= type->operands[1] || row >= column->count || offset % stride % size != 0) return fail();
+        path.indices.push_back(static_cast<uint32_t>(index));
+        index = row;
+        offset = 0;
+        type_id = column->scalar;
+        break;
+      }
+      default: {
+        const auto shape = program.ShapeOf(type_id);
+        if (!shape || program.ScalarType(shape->scalar) == ComponentType::I1) return fail();
+        const uint32_t size = BitsOf(program.ScalarType(shape->scalar)) / 8;
+        if (offset % size != 0 || offset / size >= shape->count) return fail();
+        if (type->opcode == SpvOpTypeVector) path.indices.push_back(static_cast<uint32_t>(offset / size));
+        path.scalar = shape->scalar;
+        return path;
+      }
+    }
+    if (index > std::numeric_limits<int32_t>::max()) return fail();
+    path.indices.push_back(static_cast<uint32_t>(index));
+  }
+  return fail();
+}
+
+/// @brief The array that a buffer is, when it is one without a length. Its stride is 0 when it isn't known.
+struct BufferArray {
+  uint32_t element = 0;
+  uint32_t stride = 0;
+};
+
+std::optional<BufferArray> FindBufferArray(const ShaderProgram& program, uint32_t block) {
+  const Instruction* type = FindDeclaration(program, block);
+  if (type == nullptr || type->opcode != SpvOpTypeStruct || type->operands.size() != 1) return std::nullopt;
+  type = FindDeclaration(program, type->operands[0]);
+  if (type == nullptr || type->opcode != SpvOpTypeRuntimeArray) return std::nullopt;
+  return BufferArray{.element = type->operands[0], .stride = program.FindDecoration(type->id, SpvDecorationArrayStride).value_or(0)};
+}
+
+/// @brief Whether an array has nothing but numbers of 4 bytes, so any of them can be read.
+bool IsOfWords(const ShaderProgram& program, uint32_t element, uint32_t stride) {
+  const ComponentType type = program.ScalarType(element);
+  return stride == 4 && (type == ComponentType::U32 || type == ComponentType::I32 || type == ComponentType::F32);
+}
+
+/// @brief A place in memory: of an added buffer or one of the shader, or what a captured pointer points to.
+struct MemoryPlace {
+  std::string name;
+  uint32_t pointer = 0;
+  uint32_t storage = 0;
+  uint32_t variable = 0;  ///< 0 when it isn't known.
+  uint32_t block = 0;     ///< The type of a buffer.
+  uint32_t member = 0;    ///< Of the block.
+  uint32_t scalar = 0;    ///< The type of its numbers for the recipe. 0: that of the module.
+  bool non_uniform = false;
+  // Where in the buffer, unless the pointer is there already:
+  bool is_buffer = false;
+  std::vector<uint32_t> indices;  ///< Ids, from the pointer to `type`.
+  uint32_t type = 0;
+  uint64_t offset = 0;  ///< In bytes.
+  uint32_t word = 0;    ///< Or an id: the index in an array of words.
+};
+
+/// @brief A pointer from which one of the shader's own buffers is reached: the variable, or an element of an array of them.
+std::expected<uint32_t, std::string> PointToBlock(const std::string& name, uint32_t pointer, uint32_t variable, uint32_t storage, uint32_t block, bool non_uniform, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  const Instruction* type = FindDeclaration(program, FindDeclaration(program, variable)->type);
+  if (type->operands[1] == block) return variable;
+  uint32_t index = 0;
+  uint32_t from = pointer;
+  while (from != variable) {
+    const Instruction* chain = FindDeclaration(program, from);
+    if (chain == nullptr || (chain->opcode != SpvOpAccessChain && chain->opcode != SpvOpInBoundsAccessChain) || chain->operands.size() < 2) return std::unexpected(std::format("'{}' is in an array of buffers, and it isn't known here in which of them", name));
+    index = chain->operands[1];
+    from = chain->operands[0];
+  }
+  if (index == 0) return std::unexpected(std::format("'{}' is an array of buffers, not one of them", name));
+  return InsertAccess(non_uniform, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {storage, block}), {variable, index}, ctx);
+}
+
+/// @brief What operand 0 names, without a place in it.
+std::expected<MemoryPlace, std::string> FindMemory(const EmitOperand& operand, bool whole, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  MemoryPlace place{.name = operand.handle.empty() ? operand.capture : operand.handle};
+  if (place.name.empty()) return std::unexpected("operand 0 isn't a buffer");
+  if (!operand.handle.empty()) {
+    const auto resource = FindAdded(place.name, ctx);
+    if (!resource) return std::unexpected(resource.error());
+    if ((*resource)->binding_class != BindingClass::RawResource && (*resource)->binding_class != BindingClass::StructuredResource) return std::unexpected(std::format("'{}' isn't a buffer", place.name));
+    if (!whole) return std::unexpected(std::format("'{}' is a whole buffer, only RawBufferLoad and RawBufferStore take one", place.name));
+    place.pointer = place.variable = (*resource)->variable;
+    place.storage = (*resource)->storage;
+    place.block = (*resource)->type;
+    place.scalar = (*resource)->scalar;
+    return place;
+  }
+  const auto captured = ctx.resolve_pointer(place.name);
+  if (!captured) return std::unexpected(captured.error());
+  place.pointer = captured->id;
+  // The value of a buffer is as good as the pointer it is loaded from.
+  if (const Instruction* made = FindDeclaration(program, captured->id); made != nullptr && made->opcode == SpvOpLoad) place.pointer = made->operands[0];
+  const Instruction* type = FindDeclaration(program, program.TypeOf(place.pointer));
+  const auto fail = [&] { return std::unexpected(std::format("'{}' isn't {}", place.name, whole ? "a buffer" : "a pointer to a buffer or to shared memory")); };
+  if (type == nullptr || type->opcode != SpvOpTypePointer) return fail();
+  place.storage = type->operands[0];
+  place.type = type->operands[1];
+  place.non_uniform = IsNonUniform(program, place.pointer);
+  const bool is_buffer = place.storage == SpvStorageClassStorageBuffer || place.storage == SpvStorageClassUniform;
+  if (!is_buffer && (whole || (place.storage != SpvStorageClassWorkgroup && place.storage != SpvStorageClassImage))) return fail();
+  const auto part = program.FindVariable(program.Trace({place.pointer, {}, captured->calls}));
+  if (part) {
+    place.variable = part->variable;
+    const Instruction& variable = *FindDeclaration(program, part->variable);
+    const Instruction* block = is_buffer ? program.FindDescriptorType(variable) : nullptr;
+    if (block != nullptr && block->opcode == SpvOpTypeStruct) {
+      place.block = block->id;
+      const bool is_array = FindDeclaration(program, variable.type)->operands[1] != block->id;
+      if (part->path.size() > (is_array ? 1U : 0U)) place.member = part->path[is_array ? 1 : 0];
+    }
+  }
+  if (!whole) return place;
+  if (place.block == 0) return fail();
+  const auto pointer = PointToBlock(place.name, place.pointer, place.variable, place.storage, place.block, place.non_uniform, ctx);
+  if (!pointer) return std::unexpected(pointer.error());
+  place.pointer = *pointer;
+  return place;
+}
+
+/// @brief The index of a buffer's element, or an offset in bytes: a number when it is constant.
+struct MemoryIndex {
+  std::optional<double> number;
+  EmittedValue value;
+};
+
+std::expected<MemoryIndex, std::string> EmitIndex(const EmitOperand& value, size_t index, const EmitContext& ctx) {
+  auto emitted = EmitAs(value.operands[index], ctx.program.AddType(SpvOpTypeInt, {32, 0}), ctx);
+  if (!emitted) return std::unexpected(emitted.error());
+  const ComponentType type = ctx.program.ScalarType(emitted->scalar);
+  if (type != ComponentType::I32 && type != ComponentType::U32) return std::unexpected(std::format("operand {} has the wrong type", index));
+  if (emitted->components.size() != 1) return std::unexpected(std::format("operand {} has {} components, not one", index, emitted->components.size()));
+  const auto number = FindNumber(value.operands[index], *emitted, ctx);
+  if (number && *number < 0.0) return std::unexpected(std::format("operand {} is {}, below 0", index, *number));
+  return MemoryIndex{.number = number, .value = std::move(*emitted)};
+}
+
+/// @brief The place that the first operands give: a pointer alone, a buffer with an offset in bytes, or one of structures with
+/// an element and the offset in it. `indices`: how many operands follow the first.
+std::expected<MemoryPlace, std::string> FindPlace(const EmitOperand& value, size_t indices, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  auto place = FindMemory(value.operands[0], indices != 0, ctx);
+  if (!place || indices == 0) return place;
+  place->is_buffer = true;
+  const auto array = FindBufferArray(program, place->block);
+  // A structure of one uint can't be told from a raw buffer.
+  const bool structured = array && !IsOfWords(program, array->element, array->stride);
+  if (structured != (indices == 2)) return std::unexpected(std::format("'{}' {}", place->name, structured ? "has elements, so it needs an element and an offset in it" : "has no elements, so it only needs an offset"));
+  const auto offset = EmitIndex(value, indices, ctx);
+  if (!offset) return std::unexpected(offset.error());
+  place->type = place->block;
+  bool words = array && !structured;
+  if (structured) {
+    const auto element = EmitIndex(value, 1, ctx);
+    if (!element) return std::unexpected(element.error());
+    const uint32_t id = element->number ? AddIndex(program, *element->number) : ComposeValue(element->value, 1, ctx);
+    place->indices = {AddIndex(program, 0), id};
+    place->type = array->element;
+    if (offset->number && *offset->number >= array->stride) return std::unexpected(std::format("the offset {} is outside of an element of '{}', which has {} bytes", *offset->number, place->name, array->stride));
+    const Instruction* element_type = FindDeclaration(program, array->element);
+    words = element_type->opcode == SpvOpTypeArray && IsOfWords(program, element_type->operands[0], program.FindDecoration(element_type->id, SpvDecorationArrayStride).value_or(0));
+  }
+  if (offset->number) {
+    place->offset = static_cast<uint64_t>(*offset->number);
+    return place;
+  }
+  if (!words) return std::unexpected(std::format("operand {} isn't a constant, which it has to be as '{}' has other things than an array of numbers of 4 bytes", indices, place->name));
+  if (!structured) {
+    place->indices = {AddIndex(program, 0)};
+    place->type = array->element;
+  } else {
+    place->type = FindDeclaration(program, array->element)->operands[0];
+  }
+  const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
+  uint32_t bytes = ComposeValue(offset->value, 1, ctx);
+  if (offset->value.scalar != number) bytes = program.Insert(ctx.before, SpvOpBitcast, number, {bytes}, ctx.owner);
+  place->word = program.Insert(ctx.before, SpvOpShiftRightLogical, number, {bytes, AddIndex(program, 2)}, ctx.owner);
+  return place;
+}
+
+struct NumberPointer {
+  uint32_t id = 0;
+  uint32_t scalar = 0;
+};
+
+/// @brief A pointer to the number that is `component` after the place.
+std::expected<NumberPointer, std::string> PointToNumber(const MemoryPlace& place, uint32_t component, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  std::vector<uint32_t> operands = {place.pointer};
+  operands.insert(operands.end(), place.indices.begin(), place.indices.end());
+  uint32_t scalar = place.type;
+  if (!place.is_buffer) {
+    const auto shape = program.ShapeOf(place.type);
+    if (!shape) return std::unexpected(std::format("'{}' isn't a number or a vector", place.name));
+    if (component >= shape->count) return std::unexpected(std::format("'{}' has {} components and no '{}'", place.name, shape->count, "xyzw"[component]));
+    scalar = shape->scalar;
+    if (shape->count > 1) operands.push_back(AddIndex(program, component));
+  } else if (place.word != 0) {
+    const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
+    operands.push_back(component == 0 ? place.word : program.Insert(ctx.before, SpvOpIAdd, number, {place.word, AddIndex(program, component)}, ctx.owner));
+  } else {
+    const auto first = FindNumberAt(program, place.type, place.offset);
+    if (!first) return std::unexpected(std::format("'{}': {}", place.name, first.error()));
+    const auto path = component == 0 ? first : FindNumberAt(program, place.type, place.offset + (static_cast<uint64_t>(component) * BitsOf(program.ScalarType(first->scalar)) / 8));
+    if (!path) return std::unexpected(std::format("'{}': {}", place.name, path.error()));
+    for (const uint32_t index : path->indices) operands.push_back(AddIndex(program, index));
+    scalar = path->scalar;
+  }
+  if (operands.size() == 1) return NumberPointer{.id = place.pointer, .scalar = scalar};
+  return NumberPointer{.id = InsertAccess(place.non_uniform, SpvOpAccessChain, program.AddType(SpvOpTypePointer, {place.storage, scalar}), std::move(operands), ctx), .scalar = scalar};
+}
+
+std::expected<void, std::string> CheckAccess(const MemoryPlace& place, bool reads, bool writes, const ShaderProgram& program) {
+  if (writes && place.storage == SpvStorageClassUniform && place.block != 0 && !program.FindDecoration(place.block, SpvDecorationBufferBlock)) return std::unexpected(std::format("'{}' is in a cbuffer, which can't be written", place.name));
+  uint32_t member = place.member;
+  if (place.is_buffer && place.indices.empty() && place.word == 0) {
+    if (const auto path = FindNumberAt(program, place.type, place.offset)) member = path->indices[0];
+  } else if (place.is_buffer) {
+    member = 0;
+  }
+  return CheckAccess(place.name, place.variable, place.block, member, reads, writes, program);
+}
+
+/// @brief What each load or store of memory that threads share needs in a module with the Vulkan memory model.
+std::vector<uint32_t> MemoryOperandsOf(const MemoryPlace& place, bool reads, const EmitContext& ctx) {
+  const ShaderProgram& program = ctx.program;
+  const bool constant = place.block != 0 && ((place.storage == SpvStorageClassUniform && !program.FindDecoration(place.block, SpvDecorationBufferBlock)) || !CheckAccess(place, false, true, program));
+  if (constant || !HasVulkanMemoryModel(program)) return {};
+  auto scope = place.variable != 0 ? FindCoherentScope(place.variable, ctx) : std::nullopt;
+  if (place.storage == SpvStorageClassWorkgroup) scope = SpvScopeWorkgroup;
+  if (!scope) return {SpvMemoryAccessNonPrivatePointerMask};
+  return {static_cast<uint32_t>(SpvMemoryAccessNonPrivatePointerMask) | (reads ? SpvMemoryAccessMakePointerVisibleMask : SpvMemoryAccessMakePointerAvailableMask), AddIndex(ctx.program, *scope)};
+}
+
+/// @brief The components that operand 0 picks, `count` of them otherwise.
+std::expected<std::vector<uint32_t>, std::string> PickComponents(const EmitOperand& operand, size_t count) {
+  if (count > 4) return std::unexpected("a value has more than 4 components");
+  std::vector<uint32_t> picked;
+  for (const char component : operand.components.empty() ? std::string_view("xyzw").substr(0, count) : std::string_view(operand.components)) picked.push_back(static_cast<uint32_t>(std::string_view("xyzw").find(component)));
+  return picked;
+}
+
+/// @brief The value with the same bits as another type.
+EmittedValue Reinterpret(const EmittedValue& value, uint32_t scalar, const EmitContext& ctx) {
+  if (value.scalar == scalar) return value;
+  const auto width = static_cast<uint32_t>(value.components.size());
+  const uint32_t id = ctx.program.Insert(ctx.before, SpvOpBitcast, ctx.program.AddVectorType(scalar, width), {ComposeValue(value, width, ctx)}, ctx.owner);
+  return {.components = ctx.program.ComponentsOf(id), .scalar = scalar};
+}
+
+/// @brief The number of components behind a pointer, 1 for a buffer: how many are read without `components`.
+size_t WidthOf(const MemoryPlace& place, const ShaderProgram& program) {
+  const auto shape = place.is_buffer ? std::nullopt : program.ShapeOf(place.type);
+  return shape ? shape->count : 1;
+}
+
+std::expected<EmittedValue, std::string> EmitLoad(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  const auto place = FindPlace(value, value.operands.size() - 1, ctx);
+  if (!place) return fail(place.error());
+  if (place->storage == SpvStorageClassImage) return fail(std::format("'{}' is a texel, ImageRead reads one", place->name));
+  if (auto valid = CheckAccess(*place, true, false, program); !valid) return fail(valid.error());
+  const auto components = PickComponents(value.operands[0], WidthOf(*place, program));
+  if (!components) return fail(components.error());
+  EmittedValue loaded;
+  for (const uint32_t component : *components) {
+    const auto number = PointToNumber(*place, component, ctx);
+    if (!number) return fail(number.error());
+    if (loaded.scalar != 0 && loaded.scalar != number->scalar) return fail(std::format("the numbers of '{}' there have different types", place->name));
+    loaded.scalar = number->scalar;
+    std::vector<uint32_t> operands = {number->id};
+    operands.append_range(MemoryOperandsOf(*place, true, ctx));
+    loaded.components.push_back({InsertAccess(place->non_uniform, SpvOpLoad, number->scalar, std::move(operands), ctx)});
+  }
+  return place->scalar != 0 ? Reinterpret(loaded, place->scalar, ctx) : loaded;
+}
+
+std::expected<EmittedValue, std::string> EmitStore(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  const auto place = FindPlace(value, value.operands.size() - 2, ctx);
+  if (!place) return fail(place.error());
+  if (place->storage == SpvStorageClassImage) return fail(std::format("'{}' is a texel, ImageWrite writes one", place->name));
+  if (auto valid = CheckAccess(*place, false, true, program); !valid) return fail(valid.error());
+  const std::string& picked = value.operands[0].components;
+  const auto number = PointToNumber(*place, picked.empty() ? 0 : static_cast<uint32_t>(std::string_view("xyzw").find(picked[0])), ctx);
+  if (!number) return fail(number.error());
+  const uint32_t scalar = place->scalar != 0 ? place->scalar : number->scalar;
+  const auto stored = EmitAs(value.operands.back(), scalar, ctx);
+  if (!stored) return stored;
+  if (stored->scalar != scalar) return fail(std::format("the value has another type than '{}'", place->name));
+  const auto components = PickComponents(value.operands[0], place->is_buffer ? stored->components.size() : WidthOf(*place, program));
+  if (!components) return fail(components.error());
+  if (stored->components.size() != 1 && stored->components.size() != components->size()) return fail(std::format("the value has {} components, not {}", stored->components.size(), components->size()));
+  for (size_t i = 0; i < components->size(); ++i) {
+    if (std::ranges::count(*components, (*components)[i]) != 1) return fail(std::format("'{}' has the component '{}' twice", place->name, "xyzw"[(*components)[i]]));
+  }
+  const EmittedValue numbers = Reinterpret(*stored, number->scalar, ctx);
+  for (size_t i = 0; i < components->size(); ++i) {
+    const auto to = i == 0 ? number : PointToNumber(*place, (*components)[i], ctx);
+    if (!to) return fail(to.error());
+    if (to->scalar != number->scalar) return fail(std::format("the numbers of '{}' there have different types", place->name));
+    const EmittedValue part{.components = {numbers.components[numbers.components.size() == 1 ? 0 : i]}, .scalar = numbers.scalar, .constant = numbers.constant};
+    std::vector<uint32_t> operands = {to->id, ComposeValue(part, 1, ctx)};
+    operands.append_range(MemoryOperandsOf(*place, false, ctx));
+    program.Insert(ctx.before, SpvOpStore, 0, std::move(operands), ctx.owner);
+  }
+  return EmittedValue{};
+}
+
+std::expected<EmittedValue, std::string> EmitArrayLength(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  const auto place = FindMemory(value.operands[0], true, ctx);
+  if (!place) return fail(place.error());
+  const Instruction& block = *FindDeclaration(program, place->block);
+  const Instruction* last = block.operands.empty() ? nullptr : FindDeclaration(program, block.operands.back());
+  if (last == nullptr || last->opcode != SpvOpTypeRuntimeArray) return fail(std::format("'{}' has no array without a length", place->name));
+  const uint32_t number = program.AddType(SpvOpTypeInt, {32, 0});
+  return EmittedValue{.components = {{program.Insert(ctx.before, SpvOpArrayLength, number, {place->pointer, static_cast<uint32_t>(block.operands.size() - 1)}, ctx.owner)}}, .scalar = number};
+}
+
+// ── Atomics and barriers ────────────────────────────────────────────────────
+
+/// @brief A pointer to the texel that the first operands name: the image, the coordinate and maybe the sample.
+std::expected<NumberPointer, std::string> PointToTexel(const EmitOperand& value, size_t places, const EmitContext& ctx) {
+  ShaderProgram& program = ctx.program;
+  const auto image = FindDescriptor(value.operands[0], 0, false, ctx);
+  if (!image) return std::unexpected(image.error());
+  const auto type = FindImageType(*image, program);
+  if (!type) return std::unexpected(type.error());
+  if (!type->storage) return std::unexpected(std::format("'{}' isn't a UAV", image->name));
+  if (image->pointer == 0) return std::unexpected(std::format("'{}' is passed to a function, so it isn't known where it comes from", image->name));
+  if (auto valid = CheckAccess(image->name, image->variable, 0, 0, true, true, program); !valid) return std::unexpected(valid.error());
+  if (!std::ranges::contains(std::array{SpvImageFormatR32i, SpvImageFormatR32ui, SpvImageFormatR32f}, type->format)) return std::unexpected(std::format("atomics only work with the formats R32i, R32ui and R32f, which '{}' doesn't have", image->name));
+  if (places != 2) return std::unexpected(std::format("'{}' is a texture, so it needs a coordinate", image->name));
+  const auto at = EmitNumbers(value, 1, false, type->Coordinates(), false, ctx);
   if (!at) return std::unexpected(at.error());
-  uint32_t image = program.Insert(ctx.before, SpvOpLoad, (*texture)->type, {(*texture)->variable}, ctx.owner);
-  if (read.samples) {
-    const auto sampler = load(1, BindingClass::Sampler);
-    if (!sampler) return std::unexpected(sampler.error());
-    const uint32_t loaded = program.Insert(ctx.before, SpvOpLoad, (*sampler)->type, {(*sampler)->variable}, ctx.owner);
-    image = program.Insert(ctx.before, SpvOpSampledImage, program.AddType(SpvOpTypeSampledImage, {(*texture)->type}), {image, loaded}, ctx.owner);
+  if (value.operands.back().image_operand.has_value() != type->multisampled) return std::unexpected(std::format("'{}' has {}", image->name, type->multisampled ? "samples, so it needs the image_operand Sample" : "no samples"));
+  const auto index = type->multisampled ? EmitNumbers(value, value.operands.size() - 1, false, 1, false, ctx) : AddIndex(program, 0);
+  if (!index) return std::unexpected(index.error());
+  return NumberPointer{.id = InsertAccess(image->non_uniform, SpvOpImageTexelPointer, program.AddType(SpvOpTypePointer, {SpvStorageClassImage, type->scalar}), {image->pointer, *at, *index}, ctx), .scalar = type->scalar};
+}
+
+/// @brief Whether operand 0 is an image and no texel of one.
+bool IsImage(const EmitOperand& operand, const EmitContext& ctx) {
+  if (!operand.handle.empty()) {
+    const auto resource = FindAdded(operand.handle, ctx);
+    return resource && ((*resource)->binding_class == BindingClass::Texture || (*resource)->binding_class == BindingClass::TextureUav);
   }
-  std::vector<uint32_t> operands = {image, *at};
-  if (explicit_lod) {
-    const auto lod = coordinate(first + 1, 1);
-    if (!lod) return std::unexpected(lod.error());
-    operands.insert(operands.end(), {SpvImageOperandsLodMask, *lod});
+  const auto captured = operand.capture.empty() ? std::unexpected(std::string{}) : ctx.resolve_pointer(operand.capture);
+  const Instruction* type = captured ? FindDeclaration(ctx.program, ctx.program.TypeOf(captured->id)) : nullptr;
+  if (type != nullptr && type->opcode == SpvOpTypePointer) type = FindDeclaration(ctx.program, type->operands[1]);
+  return type != nullptr && (type->opcode == SpvOpTypeImage || type->opcode == SpvOpTypeSampledImage);
+}
+
+std::expected<EmittedValue, std::string> EmitAtomic(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  const uint32_t opcode = FindInstructionInfo(value.opcode)->opcode;
+  const size_t values = opcode == SpvOpAtomicCompareExchange ? 2 : 1;
+  const size_t places = CountPlainOperands(value) - values;
+  uint32_t storage = SpvStorageClassImage;
+  uint32_t scalar = 0;  // Of the recipe.
+  NumberPointer pointer;
+  if (IsImage(value.operands[0], ctx) && places != 1) {
+    const auto texel = PointToTexel(value, places, ctx);
+    if (!texel) return fail(texel.error());
+    pointer = *texel;
+  } else {
+    if (values + places != value.operands.size()) return fail("only a texture has samples");
+    const auto place = FindPlace(value, places - 1, ctx);
+    if (!place) return fail(place.error());
+    if (auto valid = CheckAccess(*place, true, true, program); !valid) return fail(valid.error());
+    const auto components = PickComponents(value.operands[0], 1);
+    if (components->size() != 1) return fail("it works with one number");
+    if (value.operands[0].components.empty() && WidthOf(*place, program) != 1) return fail(std::format("'{}' is a vector, components picks one of its numbers", place->name));
+    const auto number = PointToNumber(*place, components->front(), ctx);
+    if (!number) return fail(number.error());
+    pointer = *number;
+    storage = place->storage;
+    scalar = place->scalar;
   }
-  const uint32_t id = program.Insert(ctx.before, FindInstructionInfo(value.opcode)->opcode, program.AddVectorType((*texture)->scalar, 4), std::move(operands), ctx.owner);
-  return EmittedValue{.components = program.ComponentsOf(id), .scalar = (*texture)->scalar};
+  if (scalar == 0) scalar = pointer.scalar;
+  const ComponentType type = program.ScalarType(scalar);
+  const ComponentType stored = program.ScalarType(pointer.scalar);
+  if (stored != ComponentType::U32 && stored != ComponentType::I32 && stored != ComponentType::F32) return fail("atomics only work with numbers of 32 bits");
+  const bool exchanges = opcode == SpvOpAtomicExchange || opcode == SpvOpAtomicCompareExchange;
+  if (type == ComponentType::F32 && !exchanges) return fail("it doesn't work with floats");
+  if (stored == ComponentType::F32 && opcode != SpvOpAtomicExchange) return fail("floats can only be exchanged");
+
+  // Without an order of its own, as D3D's. Barriers have one.
+  const uint32_t shared = HasVulkanMemoryModel(program) ? SpvScopeQueueFamily : SpvScopeDevice;
+  std::vector<uint32_t> operands = {pointer.id, AddIndex(program, storage == SpvStorageClassWorkgroup ? static_cast<uint32_t>(SpvScopeWorkgroup) : shared), AddIndex(program, SpvMemorySemanticsMaskNone)};
+  if (opcode == SpvOpAtomicCompareExchange) operands.push_back(operands.back());
+  for (size_t i = places; i < places + values; ++i) {
+    const auto number = EmitAs(value.operands[i], scalar, ctx);
+    if (!number) return number;
+    if (number->scalar != scalar) return fail(std::format("operand {} has another type than the memory", i));
+    if (number->components.size() != 1) return fail(std::format("operand {} has {} components, not one", i, number->components.size()));
+    operands.push_back(ComposeValue(Reinterpret(*number, pointer.scalar, ctx), 1, ctx));
+  }
+  const uint32_t id = program.Insert(ctx.before, opcode, pointer.scalar, std::move(operands), ctx.owner);
+  return Reinterpret({.components = {{id}}, .scalar = pointer.scalar}, scalar, ctx);
+}
+
+/// @brief With SPIR-V's numbers for the scopes and the semantics, as compilers write them for GLSL450.
+std::expected<EmittedValue, std::string> EmitBarrier(const EmitOperand& value, const EmitContext& ctx) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("can't emit '{}': {}", value.opcode, reason)); };
+  ShaderProgram& program = ctx.program;
+  std::vector<uint32_t> numbers;
+  for (size_t i = 0; i < value.operands.size(); ++i) {
+    const auto index = EmitIndex(value, i, ctx);
+    if (!index) return fail(index.error());
+    if (!index->number) return fail(std::format("operand {} isn't a constant", i));
+    numbers.push_back(static_cast<uint32_t>(*index->number));
+  }
+  const bool waits = value.opcode == "ControlBarrier";
+  uint32_t& scope = numbers[numbers.size() - 2];
+  uint32_t& semantics = numbers.back();
+  if ((waits || scope == SpvScopeWorkgroup) && !HasWorkgroups(program)) return fail("only a compute shader has groups");
+  if (waits && numbers[0] != SpvScopeWorkgroup) return fail(std::format("operand 0 is {}, threads can only wait for their group (2)", numbers[0]));
+  if (scope != SpvScopeDevice && scope != SpvScopeWorkgroup && scope != SpvScopeQueueFamily) return fail(std::format("operand {} is {}, not the scope 1 (device) or 2 (group)", numbers.size() - 2, scope));
+  constexpr uint32_t kOrders = SpvMemorySemanticsAcquireMask | SpvMemorySemanticsReleaseMask | SpvMemorySemanticsAcquireReleaseMask;
+  constexpr uint32_t kMemory = SpvMemorySemanticsUniformMemoryMask | SpvMemorySemanticsWorkgroupMemoryMask | SpvMemorySemanticsImageMemoryMask;
+  const bool nothing = waits && semantics == 0;
+  if (!nothing && ((semantics & ~(kOrders | kMemory)) != 0 || !std::has_single_bit(semantics & kOrders) || (semantics & kMemory) == 0)) {
+    return fail(std::format("operand {} is {}, not an order (2, 4 or 8) and the memory it is for (64: buffers, 256: shared memory, 2048: textures)", numbers.size() - 1, semantics));
+  }
+  if (HasVulkanMemoryModel(program)) {
+    if (scope == SpvScopeDevice) scope = SpvScopeQueueFamily;
+    if ((semantics & (SpvMemorySemanticsReleaseMask | SpvMemorySemanticsAcquireReleaseMask)) != 0) semantics |= SpvMemorySemanticsMakeAvailableMask;
+    if ((semantics & (SpvMemorySemanticsAcquireMask | SpvMemorySemanticsAcquireReleaseMask)) != 0) semantics |= SpvMemorySemanticsMakeVisibleMask;
+  } else if (scope == SpvScopeQueueFamily) {
+    return fail("the scope 5 (queue family) needs the Vulkan memory model, 1 is the device");
+  }
+  std::vector<uint32_t> operands;
+  for (const uint32_t number : numbers) operands.push_back(AddIndex(program, number));
+  program.Insert(ctx.before, FindInstructionInfo(value.opcode)->opcode, 0, std::move(operands), ctx.owner);
+  return EmittedValue{};
 }
 
 /// @brief What the first operand of LoadOutput and StoreOutput names: an added output, or one that a pattern has found.
@@ -707,7 +1610,7 @@ std::expected<EmittedValue, std::string> EmitFunction(const EmitOperand& value, 
   EmitContext body = ctx;
   // Validation has checked the names.
   body.resolve = [&](const std::string& name) -> std::expected<EmittedValue, std::string> { return values.at(name); };
-  body.resolve_pointer = [](const std::string& name) -> std::expected<Component, std::string> { return std::unexpected(std::format("'{}' is a value, not an output", name)); };
+  body.resolve_pointer = [](const std::string& name) -> std::expected<Component, std::string> { return std::unexpected(std::format("'{}' is a value, not an output or a resource", name)); };
   const auto emit = [&](EmitOperand inner) -> std::expected<EmittedValue, std::string> {
     PassConstants(inner, constants);
     auto emitted = Emit(inner, body);
@@ -760,7 +1663,7 @@ std::expected<EmittedValue, std::string> EmitOp(const EmitOperand& value, const 
 
   if (const Group* group = FindGroup(value.opcode)) return EmitGroup(value, *group, ctx);
   if (value.opcode == kConstruct) return EmitConstruct(value, ctx);
-  if (const ImageRead* read = FindImageRead(value.opcode)) return EmitImageRead(value, *read, ctx);
+  if (FindImageInstruction(value.opcode) != nullptr) return EmitImage(value, ctx);
   if (const Effect* effect = FindEffect(value.opcode)) return effect->make(value, ctx);
 
   ShaderProgram& program = ctx.program;
@@ -904,13 +1807,29 @@ std::expected<EmitResult, std::string> EmitInstruction(const EmitPattern& patter
 }
 
 bool EmitHasEffect(const EmitOperand& value, const dxp::ValidationContext& context) {
-  return FindEffect(value.opcode) != nullptr || context.output_writing_functions.contains(value.function_name) || std::ranges::any_of(value.operands, [&](const EmitOperand& operand) { return EmitHasEffect(operand, context); });
+  const Effect* effect = FindEffect(value.opcode);
+  return (effect != nullptr && !effect->only_reads) || context.output_writing_functions.contains(value.function_name) || std::ranges::any_of(value.operands, [&](const EmitOperand& operand) { return EmitHasEffect(operand, context); });
 }
 
 bool EmitHasValue(const EmitOperand& value, const dxp::ValidationContext& context) {
   if (!value.function_name.empty()) return !context.void_functions.contains(value.function_name);
   const Effect* effect = FindEffect(value.opcode);
   return effect == nullptr || effect->has_value;
+}
+
+bool EmitReadsWritable(const EmitOperand& value, const ExecutionContext& ctx) {
+  if (value.opcode != "RawBufferLoad" && value.opcode != "Load") return false;
+  const EmitOperand& buffer = value.operands[0];
+  if (!buffer.handle.empty()) {
+    const auto added = ctx.resources.find(buffer.handle);
+    return added != ctx.resources.end() && added->second.writable;
+  }
+  const auto captured = ctx.captures.find(buffer.capture);
+  if (captured == ctx.captures.end()) return false;  // An error, which emitting it finds.
+  const auto part = ctx.program.FindVariable(ctx.program.Trace(captured->second.components[0]));
+  if (!part) return true;
+  const auto info = DescribeResource(ctx.program, ctx.program.Instructions()[ctx.program.FindDefinition(part->variable)]);
+  return !info || info->resource_class == dxp::sm6::ResourceClass::UAV;
 }
 
 uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitContext& ctx) {
@@ -922,8 +1841,40 @@ uint32_t ComposeValue(const EmittedValue& value, uint32_t width, const EmitConte
   return ctx.program.AddConstantVector(ctx.program.AddVectorType(value.scalar, width), std::move(ids));
 }
 
-std::expected<void, std::string> ValidateEmitOpcode(std::string_view op, size_t operands, bool typed, bool grouped) {
+namespace {
+
+std::expected<void, std::string> ValidateImageOperands(const EmitOperand& value) {
+  const auto fail = [&](std::string_view reason) { return std::unexpected(std::format("'{}' {}", value.opcode, reason)); };
+  const ImageInstruction* instruction = FindImageInstruction(value.opcode);
+  const uint32_t allowed = instruction != nullptr ? instruction->allowed : value.opcode.starts_with("Atomic") ? SpvImageOperandsSampleMask
+                                                                                                              : SpvImageOperandsMaskNone;
+  const size_t plain = CountPlainOperands(value);
+  std::map<ImageOperand, size_t> counts;
+  if (instruction != nullptr && instruction->level && plain > instruction->operands) ++counts[ImageOperand::Lod];
+  for (size_t i = 0; i < value.operands.size(); ++i) {
+    const auto& kind = value.operands[i].image_operand;
+    if (kind && (MaskOf(*kind) & allowed) == 0) return fail(std::format("can't have the image_operand of operand {}", i));
+    if (kind.has_value() != (i >= plain)) return fail("has its operands with an image_operand at the end");
+    if (kind) ++counts[*kind];
+  }
+  for (const auto& [kind, count] : counts) {
+    if (kind == ImageOperand::Grad ? count != 2 : count != 1) return fail(kind == ImageOperand::Grad ? "needs two operands Grad, the changes from pixel to pixel in x and in y" : "has the same image_operand twice");
+  }
+  if (counts.contains(ImageOperand::ConstOffset) && counts.contains(ImageOperand::Offset)) return fail("has two offsets");
+  if ((allowed & SpvImageOperandsGradMask) == 0) return {};
+  if (counts.contains(ImageOperand::Lod) == counts.contains(ImageOperand::Grad)) return fail("needs either a level or two operands Grad");
+  if (counts.contains(ImageOperand::MinLod) && counts.contains(ImageOperand::Lod)) return fail("can't have a MinLod with a level");
+  return {};
+}
+
+}  // namespace
+
+std::expected<void, std::string> ValidateEmitOpcode(const EmitOperand& value) {
+  const std::string& op = value.opcode;
+  const size_t operands = CountPlainOperands(value);
+  const bool typed = value.result_component_type.has_value();
   size_t wanted = 0;
+  size_t optional = 0;
   bool needs_type = false;
   bool has_value = true;
   if (op == "saturate") {
@@ -935,10 +1886,13 @@ std::expected<void, std::string> ValidateEmitOpcode(std::string_view op, size_t 
   } else if (op == kConstruct) {
     if (operands < 2 || operands > 4) return std::unexpected(std::format("'{}' has 2 to 4 operands, not {}", op, operands));
     wanted = operands;
-  } else if (const ImageRead* read = FindImageRead(op)) {
-    wanted = read->operands;
+  } else if (const ImageInstruction* image = FindImageInstruction(op)) {
+    wanted = image->operands;
+    optional = image->level ? 1 : 0;
+    has_value = EmitHasValue(value, {});
   } else if (const Effect* effect = FindEffect(op)) {
     wanted = effect->operands;
+    optional = effect->optional;
     has_value = effect->has_value;
   } else if (const Signature* signature = FindSignature(op)) {
     wanted = signature->operands.size();
@@ -946,12 +1900,16 @@ std::expected<void, std::string> ValidateEmitOpcode(std::string_view op, size_t 
   } else {
     return std::unexpected(std::format("'{}' can't be emitted", op));
   }
-  if (operands != wanted) return std::unexpected(std::format("'{}' has {} operands, not {}", op, wanted, operands));
+  if (operands < wanted || operands > wanted + optional) {
+    const std::string range = optional == 0 ? std::to_string(wanted) : std::format("{} to {}", wanted, wanted + optional);
+    return std::unexpected(std::format("'{}' has {} operands, not {}", op, range, operands));
+  }
+  if (auto valid = ValidateImageOperands(value); !valid) return valid;
   if (typed != needs_type) return std::unexpected(std::format("'{}' {}", op, needs_type ? "needs a result_component_type" : has_value ? "has the type of its operands"
                                                                                                                                       : "has no result, so it has no type"));
   const InstructionInfo* info = FindInstructionInfo(op);
   const bool needs_group = info != nullptr && info->HasGroupOperation();
-  if (grouped != needs_group) return std::unexpected(std::format("'{}' {} group_operation", op, needs_group ? "needs a" : "has no"));
+  if (value.group_operation.has_value() != needs_group) return std::unexpected(std::format("'{}' {} group_operation", op, needs_group ? "needs a" : "has no"));
   return {};
 }
 

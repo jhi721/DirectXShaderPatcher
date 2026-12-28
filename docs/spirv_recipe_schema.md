@@ -77,7 +77,8 @@ GLSL.std.450 (`GLSL.Exp2`). Some names stand for what compilers use for the same
 | `constant` | none | any constant, as an operand only | - |
 
 `FMul` also matches `VectorTimesScalar`. The other instructions of D3D and their names in
-SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md).
+SPIR-V, with the differences: [Arithmetic of SM5 and DXIL](spirv_arithmetic.md) and
+[resource instructions](spirv_resources.md).
 
 ### Patterns
 
@@ -338,7 +339,7 @@ Each entry, and each operand, is one of `opcode`, `function`, `capture`,
 - Numbers and vectors can be mixed: a number is used for every component.
 - `components: zyx` takes these components of the value, also of an `opcode` or a `function`.
 - `cbuffer_field: {handle: settings, field: gain}` reads a whole field of an added cbuffer,
-  `handle` is an added input, and as an operand a texture or a sampler. `function` calls a declared one, with `operands` for its parameters.
+  `handle` is an added input, and as an operand a texture, a sampler or a buffer. `function` calls a declared one, with `operands` for its parameters.
 - The instructions of [this table](spirv_arithmetic.md) can be emitted. One with two results gives
   both as a value: `components: x` is the first, `y` the second. For example the high half of a
   product:
@@ -363,11 +364,24 @@ emit:
 | opcode | operands |
 |---|---|
 | `CompositeConstruct` | 2 to 4 numbers or vectors, for a vector of all of their components |
-| `ImageSampleImplicitLod` | an added texture, an added sampler, the coordinate. Pixel shaders only |
+| `ImageSampleImplicitLod` | a texture, a sampler, the coordinate. Pixel shaders only |
 | `ImageSampleExplicitLod` | the same and the mip level |
-| `ImageFetch` | an added texture, the coordinate and the mip level, as integers |
+| `ImageFetch` | a texture, the coordinate and the mip level, as integers |
+| `RawBufferLoad` | a buffer and the offset in bytes. For a structured one the element comes first |
+| the others of [this table](spirv_resources.md) | comparisons, gathers, sizes, UAVs, buffers, atomics and barriers |
 
-  Reads of a texture have 4 components. A layer is the last component of the coordinate.
+  Reads of a texture have 4 components. A layer is the last component of the coordinate. Textures, samplers and buffers are added
+  ones or [the shader's own](spirv_resources.md#which-resource).
+- `image_operand` marks the operands of such an instruction that SPIR-V calls so. They come last, in any order: `Bias`, `Lod`,
+  `Grad` (twice, for x and y), `ConstOffset`, `Offset`, `Sample`, `MinLod`.
+
+```yaml
+emit:
+  - opcode: ImageSampleImplicitLod
+    operands: [{ handle: lut }, { handle: linear_clamp }, { capture: uv }, { image_operand: Bias, constant: -1 }, { image_operand: ConstOffset, constant: [1, 0] }]
+    replace_captured: old
+```
+
 - Some instructions have an effect, and no result. They can only be an entry of `emit`,
   without `name` and `replace_captured`, and a rule with one doesn't have to replace
   anything. They run at the matched instruction ([places](#places)) and always stay in the shader, with what they use:
@@ -377,8 +391,11 @@ emit:
 | `Nop` | none. It does nothing, but shows where a rule matches |
 | `StoreOutput` | an output and the value, see [below](#writing-and-reading-outputs) |
 | `Kill` | a bool: the pixel is [discarded](#discarding-a-pixel) where it is true |
+| `ImageWrite`, `RawBufferStore`, `Store` | [where](spirv_resources.md) and the value |
+| `ControlBarrier`, `MemoryBarrier` | [scopes and semantics](spirv_resources.md#barriers) |
 
-  `LoadOutput` runs at the matched instruction too, but it has a result: it can have a `name`, replace a value and be an operand.
+  `LoadOutput`, `ImageRead` and [atomics](spirv_resources.md#atomics) run at the matched instruction too, but they have a result: they can
+  have a `name`, replace a value and be an operand. So do reads of a buffer that the shader can write.
 
 - `replace_captured` names a capture of this rule. Without `feeds`, everything that
   uses it gets the new value, except the instructions of the match itself. It has
@@ -495,8 +512,8 @@ steps:
 | `inputs` | `built_in`, or `location` with `component`, `comp_type`, `vector_size`, `interp_mode` |
 | `outputs` | the same without `interp_mode` |
 
-- The step only declares. Emits of later rules read textures, cbuffers and inputs so far, and read and
-  write [outputs](#writing-and-reading-outputs).
+- The step only declares. Emits of later rules read [textures and buffers](spirv_resources.md), cbuffers and
+  inputs, and read and write UAVs and [outputs](#writing-and-reading-outputs).
 - `handle` is the name for later steps, and also the variable's `OpName`.
 - With `required: false` the step leaves out what can't be added, with a warning.
 
@@ -549,11 +566,11 @@ uavs:
 - Storage buffers get the form that the module uses, or else the one of its version, so
   they never need an extension.
 - `globally_coherent` is the `Coherent` decoration. A module with the Vulkan memory model
-  (DXVK 3) can't have it: its reads and writes say it themselves.
+  (DXVK 3) can't have it: its reads and writes say it themselves, and DXP adds that to those of a rule.
 - There is no counter of a UAV as in D3D. Add a buffer of your own for it,
-  `{handle: counter, kind: RawBuffer, element_type: U32}` in `uavs`, and count with `AtomicIAdd`.
+  `{handle: counter, kind: RawBuffer, element_type: U32}` in `uavs`, and count with [`AtomicIAdd`](spirv_resources.md#counters).
 
-Two features don't show in the module's capabilities, so the host has to know about them:
+Some features don't show in the module's capabilities, so the host has to know about them ([all of them](spirv_resources.md#what-the-host-has-to-enable)):
 a pixel shader with a UAV needs `fragmentStoresAndAtomics`, and a vertex shader
 `vertexPipelineStoresAndAtomics`.
 

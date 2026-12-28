@@ -8,6 +8,8 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +18,7 @@
 
 #include <dxp/spirv/Recipe.hpp>
 
+#include "src/dxp/spirv/InstructionInfo.hpp"
 #include "tests/helper/SpirvInterpreter.hpp"
 #include "tests/helper/SpirvTestHelper.hpp"
 
@@ -82,6 +85,20 @@ inline std::vector<double> Draw(const Bytes& module, uint32_t seed, bool clamps 
   const auto program = ShaderProgram::FromBytes(module);
   try {
     for (const auto& [id, value] : Interpreter(*program, seed, clamps).Run()) Flatten(value, numbers);
+  } catch (const std::exception& error) {
+    Check(false, error.what());
+  }
+  return numbers;
+}
+
+/// @brief What a shader does: its outputs, and what it writes, exchanges and waits for, in this order.
+inline std::vector<double> Observe(const Bytes& module, uint32_t seed) {
+  std::vector<double> numbers;
+  const auto program = ShaderProgram::FromBytes(module);
+  try {
+    Interpreter interpreter(*program, seed);
+    for (const auto& [id, value] : interpreter.Run()) Flatten(value, numbers);
+    for (const auto& event : interpreter.Events()) numbers.insert(numbers.end(), event.begin(), event.end());
   } catch (const std::exception& error) {
     Check(false, error.what());
   }
@@ -177,6 +194,34 @@ inline std::string Color(const std::string& body) {
   return "%input = OpLoad %vec4 %in\n%color = OpFAdd %vec4 %input %input\n" + body;
 }
 
+inline std::string TextOf(const Bytes& module) {
+  std::string text;
+  spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_6);
+  Check(tools.Disassemble(ToWords(module), &text, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER | SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES), "a module has a text");
+  return text;
+}
+
+/// @brief The rule changes the module to one that does the same as the wanted one, writes and barriers included. `shows`: the
+/// difference can be observed, which it can't when it only gets into shared memory.
+inline Bytes CheckDoes(const std::string& recipe, const Bytes& module, const Bytes& wanted, const std::string& what, const PatchOptions& options = {}, bool shows = true) {
+  CheckValid(module, what);
+  CheckValid(wanted, what + ", the wanted one");
+  const auto report = Run(recipe, module, options);
+  if (!report) return Check(false, what + ": " + report.error()), Bytes{};
+  Check(report->modified, what + ": the rule matches");
+  CheckValid(report->output_bytes, what);
+  bool changed = false;
+  bool same = true;
+  for (uint32_t seed = 1; seed <= 8; ++seed) {
+    const std::vector<double> numbers = Observe(wanted, seed);
+    changed |= !std::ranges::equal(Observe(module, seed), numbers, IsClose);
+    same &= std::ranges::equal(Observe(report->output_bytes, seed), numbers, IsClose);
+  }
+  Check(changed || !shows, what + ": the wanted module does something else");
+  Check(same, what + ": it does what is wanted" + (same ? "" : "\n" + TextOf(report->output_bytes)));
+  return report->output_bytes;
+}
+
 /// @brief Compares with a module that was written by hand, or by a compiler.
 inline void CheckSame(const std::string& recipe, const Bytes& module, const Bytes& wanted, const std::string& what, const PatchOptions& options = {}, uint32_t matches = 1, size_t step = 0) {
   CheckValid(module, what);
@@ -197,6 +242,104 @@ inline std::string Additions(const std::string& added, const std::string& rule, 
 /// @brief `globals` need the decorations of the variables they add.
 inline std::string Added(const std::string& body, const std::string& globals, const std::string& decorations, const std::string& interface = "") {
   return Replaced(Replaced(Module(Color(body), globals), "%void =", decorations + "%void ="), "%out1\n", "%out1" + interface + "\n");
+}
+
+// ── The table of the docs ───────────────────────────────────────────────────
+
+/// @brief The names of instructions that the third column of a table has, those `belongs` is true for.
+template <typename Belongs>
+std::set<std::string> NamesInTable(const std::filesystem::path& file, const Belongs& belongs) {
+  std::set<std::string> names;
+  std::istringstream lines(ReadText(file));
+  for (std::string line; std::getline(lines, line);) {
+    if (!line.starts_with("| ")) continue;
+    size_t begin = 0;
+    for (int cell = 0; cell < 2 && begin != std::string::npos; ++cell) begin = line.find("| ", begin + 1);
+    if (begin == std::string::npos) continue;
+    std::string word;
+    for (const char letter : line.substr(begin + 2, line.find(" |", begin + 1) - begin - 2) + " ") {
+      if (std::isalnum(static_cast<unsigned char>(letter)) != 0) {
+        word += letter;
+        continue;
+      }
+      if (letter == '(' && belongs(word)) names.insert(word);
+      word.clear();
+    }
+  }
+  return names;
+}
+
+/// @brief The docs have a recipe for all resource instructions that can be emitted, and for no other, and the tests use them.
+template <typename Belongs>
+void CheckTable(const std::filesystem::path& folder, const std::set<std::string>& tested, const Belongs& belongs) {
+  std::set<std::string> emitted;
+  const Bytes module = Assemble(Module(Color("OpStore %out %color\n")));
+  const auto add = [&](const std::string& name) {
+    if (!belongs(name)) return;
+    const auto report = Run(Rule(kSum + "      emit: [{opcode: " + name + ", replace_captured: sum}]\n"), module);
+    if (report || !report.error().contains("can't be emitted")) emitted.insert(name);
+  };
+  for (const dxp::spirv::InstructionInfo& info : dxp::spirv::GetInstructionInfos()) add(std::string(info.name));
+  for (const std::string name : {"RawBufferLoad", "RawBufferStore"}) add(name);
+  const std::set<std::string> documented = NamesInTable(folder.parent_path().parent_path().parent_path() / "docs" / "spirv_resources.md", belongs);
+  Check(!emitted.empty(), "some instructions can be emitted");
+  for (const std::string& name : emitted) {
+    Check(documented.contains(name), name + " can be emitted, so it is in the table of the docs");
+    Check(tested.contains(name), name + " can be emitted, so it has a case");
+  }
+  for (const std::string& name : documented) Check(emitted.contains(name), name + " is in the table of the docs, so it can be emitted");
+}
+
+/// @brief The opcodes in recipes.
+inline void AddOpcodes(const std::string& text, std::set<std::string>& names) {
+  const std::string key = "opcode: ";
+  for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) names.insert(text.substr(at + key.size(), text.find_first_of(",} \n]", at + key.size()) - at - key.size()));
+}
+
+// ── Modules of compilers ────────────────────────────────────────────────────
+
+struct Change {
+  std::string what;
+  std::string with;
+};
+
+/// @brief A rule for a module that a compiler made, and the lines that a person would change in it.
+struct OwnCase {
+  std::string name;
+  std::string file;
+  std::string rules;
+  std::vector<Change> changes;
+  std::vector<Change> texts = {};  ///< A part of the result's text, and what it is for.
+};
+
+inline std::string OwnRule(const std::string& match, const std::string& emit, const std::string& mode = "replace") {
+  return "  - kind: apply_rule\n    name: rule\n    rewrite_mode: " + mode + "\n    required: true\n    rule:\n      match: {" + match + "}\n      emit:\n        - {" + emit + "}\n";
+}
+inline std::string Steps(const std::string& steps, const std::string& added = "") {
+  return "version: 1\nsteps:\n" + (added.empty() ? "" : "  - kind: add_resource\n    name: add\n" + added) + steps;
+}
+
+inline size_t Count(const std::string& text, const std::string& part) {
+  size_t count = 0;
+  for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;
+  return count;
+}
+
+/// @brief The interpreter compares them, so the constants of a module don't have to be the same ones.
+inline void CheckOwn(const std::vector<OwnCase>& cases, const std::filesystem::path& folder) {
+  for (const OwnCase& test : cases) {
+    const std::string text = ReadText(folder / (test.file + ".spvasm"));
+    std::string wanted = text;
+    for (const Change& change : test.changes) {
+      Check(wanted.contains(change.what), test.name + ": the module has " + change.what);
+      if (wanted.contains(change.what)) wanted = Replaced(wanted, change.what, change.with);
+    }
+    const bool is_new = test.file.starts_with("dxvk3") || test.file == "access_2" || test.file == "access_4";
+    const spv_target_env version = is_new ? SPV_ENV_UNIVERSAL_1_6 : SPV_ENV_UNIVERSAL_1_3;
+    const Bytes made = CheckDoes(Steps(test.rules, test.rules.contains("handle: s") ? "    samplers: [{handle: s, set: 9, binding: 2}]\n" : ""), Assemble(text, version), Assemble(wanted, version), test.name, {}, test.texts.empty());
+    const std::string result = TextOf(made);
+    for (const Change& part : test.texts) Check(std::to_string(Count(result, part.what)) == part.with, std::format("{}: {} times '{}', not {}", test.name, Count(result, part.what), part.what, part.with));
+  }
 }
 
 }  // namespace spirv_test

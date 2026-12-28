@@ -38,14 +38,6 @@ std::string Stores(const std::vector<std::string>& outputs) {
   return step;
 }
 
-/// @brief The module as text, with the names it has.
-std::string TextOf(const Bytes& module) {
-  std::string text;
-  spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_6);
-  Check(tools.Disassemble(ToWords(module), &text, SPV_BINARY_TO_TEXT_OPTION_NO_HEADER | SPV_BINARY_TO_TEXT_OPTION_FRIENDLY_NAMES), "a module has a text");
-  return text;
-}
-
 size_t Count(const std::string& text, const std::string& part) {
   size_t count = 0;
   for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++count;

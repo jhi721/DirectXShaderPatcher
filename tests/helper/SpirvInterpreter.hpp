@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -19,7 +20,8 @@
 #include "src/dxp/spirv/ShaderProgram.hpp"
 
 // Runs a pixel shader for one pixel, so a test can compare what two modules draw. It knows what the test modules use, and
-// throws at anything else. Uniforms and textures have made up values, the same for the same access.
+// throws at anything else. Uniforms, buffers and textures have made up values, the same for the same access, until the shader
+// writes others.
 namespace spirv_test {
 
 struct Value {
@@ -27,6 +29,7 @@ struct Value {
   double number = 0.0;
   uint32_t variable = 0;       ///< Of a pointer.
   std::vector<uint32_t> path;  ///< Of a pointer.
+  std::vector<double> texel;   ///< Of a pointer to a texel: the image, the coordinate and the sample.
 };
 
 class Interpreter {
@@ -60,6 +63,9 @@ class Interpreter {
 
   /// @brief Whether Run() has killed or demoted the pixel. A demoted one still has outputs, but nobody sees them.
   bool Discarded() const { return discarded_; }
+
+  /// @brief What Run() has written, exchanged and waited for, in this order: the opcode, where, and the numbers.
+  const std::vector<std::vector<double>>& Events() const { return events_; }
 
   /// @brief The last value that the instruction got in Run().
   const Value& ValueOf(uint32_t id) const { return values_.at(id); }
@@ -114,6 +120,7 @@ class Interpreter {
         memory_[it.id] = {.number = static_cast<double>(built_in == SpvBuiltInSubgroupSize ? kGroup : kIndex)};
       else if (storage == SpvStorageClassInput)
         memory_[it.id] = Make(type, true, 17 + built_in);
+      if (storage == SpvStorageClassWorkgroup) memory_[it.id] = Make(type, true, 23);
       if (storage == SpvStorageClassOutput || storage == SpvStorageClassPrivate) memory_[it.id] = it.operands.size() > 1 ? values_.at(it.operands[1]) : Make(type, false, 0);
     } else if (it.opcode == SpvOpConstantComposite) {
       for (const uint32_t part : it.operands) values_[it.id].parts.push_back(values_.at(part));
@@ -132,11 +139,210 @@ class Interpreter {
     return *value;
   }
 
+  // ── Buffers and textures ────────────────────────────────────────────────────
+
+  /// @brief Not of the variable's id, which can change.
+  uint32_t HashOf(uint32_t variable) const { return 7 + (program_.FindDecoration(variable, SpvDecorationDescriptorSet).value_or(0) * 1000) + program_.FindDecoration(variable, SpvDecorationBinding).value_or(0); }
+
+  /// @brief Whether the variable is a buffer that a shader could write. Its numbers are at offsets, whatever types it has.
+  bool IsStorage(uint32_t variable) const {
+    const Instruction& declared = TypeOf(variable);
+    if (declared.operands[0] == SpvStorageClassStorageBuffer) return true;
+    const Instruction* type = program_.FindDescriptorType(declared);
+    return declared.operands[0] == SpvStorageClassUniform && type != nullptr && program_.FindDecoration(type->id, SpvDecorationBufferBlock);
+  }
+
+  struct Word {
+    std::vector<uint32_t> buffer;  ///< With the index in an array of buffers.
+    uint32_t offset = 0;
+    uint32_t type = 0;
+    uint32_t step = 4;  ///< From one component to the next, which is more in a matrix that is row major.
+  };
+
+  Word FindWord(const Value& pointer) const {
+    Word word{.buffer = {HashOf(pointer.variable)}, .type = TypeOf(TypeOf(pointer.variable).type).operands[1]};
+    uint32_t stride = 0;
+    bool in_buffer = false;
+    bool rows = false;
+    for (const uint32_t index : pointer.path) {
+      const Instruction& type = TypeOf(word.type);
+      if (type.opcode == SpvOpTypeStruct) {
+        in_buffer = true;
+        word.offset += *program_.FindDecoration(type.id, SpvDecorationOffset, index);
+        stride = program_.FindDecoration(type.id, SpvDecorationMatrixStride, index).value_or(0);
+        rows = program_.FindDecoration(type.id, SpvDecorationRowMajor, index).has_value();
+        word.type = type.operands[index];
+        continue;
+      }
+      if (type.opcode == SpvOpTypeVector)
+        word.offset += index * word.step;
+      else if (type.opcode == SpvOpTypeMatrix) {
+        word.offset += index * (rows ? 4 : stride);
+        if (rows) word.step = stride;
+      } else if (!in_buffer)
+        word.buffer.push_back(index);
+      else
+        word.offset += index * *program_.FindDecoration(type.id, SpvDecorationArrayStride);
+      word.type = type.operands[0];
+    }
+    return word;
+  }
+
+  /// @brief The bits of a small float where nothing is written.
+  uint32_t& WordAt(const Word& word) {
+    std::vector<uint32_t> place = word.buffer;
+    place.push_back(word.offset);
+    if (word.offset % 4 != 0) Fail("an offset isn't aligned");
+    const auto [it, added] = words_.try_emplace(place);
+    uint32_t hash = 7;
+    for (const uint32_t part : place) hash = (hash * 131) + part + 1;
+    const uint32_t mixed = (hash ^ (seed_ * 0x9E3779B9U)) * 0x85EBCA6BU;
+    if (added) it->second = std::bit_cast<uint32_t>(static_cast<float>((((mixed >> 8) % 4000) + 1) / 1000.0));
+    return it->second;
+  }
+
+  Value LoadWords(const Word& word) {
+    const Instruction& type = TypeOf(word.type);
+    if (type.opcode == SpvOpTypeInt || type.opcode == SpvOpTypeFloat) return {.number = Unpack(ScalarOf(word.type), WordAt(word))};
+    if (type.opcode != SpvOpTypeVector) Fail("a load of a whole array or structure");
+    Value value;
+    for (uint32_t i = 0; i < type.operands[1]; ++i) value.parts.push_back(LoadWords({word.buffer, word.offset + (i * word.step), type.operands[0]}));
+    return value;
+  }
+
+  void StoreWords(const Word& word, const Value& value) {
+    for (uint32_t i = 0; i < value.parts.size(); ++i) StoreWords({word.buffer, word.offset + (i * word.step), TypeOf(word.type).operands[0]}, value.parts[i]);
+    if (!value.parts.empty()) return;
+    const auto bits = static_cast<uint32_t>(Pack(ScalarOf(word.type), value.number));
+    WordAt(word) = bits;
+    events_.push_back({static_cast<double>(SpvOpStore), static_cast<double>(word.buffer[0]), static_cast<double>(word.offset), static_cast<double>(std::bit_cast<float>(bits))});
+  }
+
+  static void AddNumbers(const Value& value, std::vector<double>& numbers) {
+    if (value.parts.empty()) numbers.push_back(value.number);
+    for (const Value& part : value.parts) AddNumbers(part, numbers);
+  }
+
+  /// @brief The numbers of the operands after the first, and of a mask of image operands those that say what is read.
+  std::vector<double> AccessOf(const Instruction& it, size_t mask) const {
+    std::vector<double> access;
+    for (size_t i = 0; i < it.operands.size() && i < mask; ++i) AddNumbers(values_.at(it.operands[i]), access);
+    if (it.operands.size() <= mask) return access;
+    size_t next = mask + 1;
+    for (uint32_t bit = 1; bit <= it.operands[mask]; bit <<= 1) {
+      if ((it.operands[mask] & bit) == 0) continue;
+      const size_t count = bit == SpvImageOperandsGradMask ? 2 : bit >= SpvImageOperandsNonPrivateTexelMask ? 0
+                                                                                                            : 1;
+      if (bit < SpvImageOperandsMakeTexelAvailableMask) access.push_back(bit);
+      for (size_t i = 0; i < count; ++i, ++next) {
+        if (bit < SpvImageOperandsMakeTexelAvailableMask) AddNumbers(values_.at(it.operands[next]), access);
+      }
+    }
+    if (next != it.operands.size()) Fail("the image operands don't fit their mask");
+    return access;
+  }
+
+  static uint32_t HashOf(uint32_t hash, const std::vector<double>& numbers) {
+    for (const double number : numbers) hash = (hash * 131) + std::bit_cast<uint32_t>(static_cast<float>(number)) + 1;
+    return hash;
+  }
+
+  /// @brief Four numbers, as every image has them. A texel's place is its image, its coordinate and what AccessOf() adds.
+  Value& TexelAt(const std::vector<double>& place, uint32_t scalar) {
+    const auto [it, added] = texels_.try_emplace(place);
+    if (added) {
+      for (uint32_t i = 0; i < 4; ++i) it->second.parts.push_back(Make(scalar, true, HashOf(5 + i, place)));
+    }
+    return it->second;
+  }
+
+  Value AskImage(const Instruction& it) const {
+    const std::vector<double> access = AccessOf(it, it.operands.size());
+    const uint32_t hash = HashOf(it.opcode == SpvOpImageQueryLod ? 3 : 11, access);
+    if (it.opcode == SpvOpImageQueryLod) return Make(it.type, true, hash);
+    const auto shape = program_.ShapeOf(it.type);
+    Value value;
+    for (uint32_t i = 0; i < shape->count; ++i) value.parts.push_back({.number = 16.0 + ((hash >> (i * 6)) % 64)});
+    return shape->count == 1 ? value.parts[0] : value;
+  }
+
+  Value Exchange(const Instruction& it) {
+    const Value& pointer = values_.at(it.operands[0]);
+    const Type type = ScalarOf(it.type);
+    const auto number = [&](size_t operand) { return values_.at(it.operands[operand]).number; };
+    const bool compares = it.opcode == SpvOpAtomicCompareExchange;
+    std::vector<double> event = {static_cast<double>(it.opcode)};
+    double old = 0.0;
+    std::optional<Word> word;
+    if (!pointer.texel.empty()) {
+      old = TexelAt(pointer.texel, it.type).parts[0].number;
+      event.insert(event.end(), pointer.texel.begin(), pointer.texel.end());
+    } else if (memory_.contains(pointer.variable)) {
+      old = At(pointer).number;
+      event.insert(event.end(), pointer.path.begin(), pointer.path.end());
+    } else {
+      word = FindWord(pointer);
+      old = Unpack(type, WordAt(*word));
+      event.insert(event.end(), {static_cast<double>(word->buffer[0]), static_cast<double>(word->offset)});
+    }
+    const double value = number(compares ? 4 : 3);
+    const uint64_t a = Pack(type, old);
+    const uint64_t b = Pack(type, value);
+    const int64_t signed_a = Extend(a, 32);
+    const int64_t signed_b = Extend(b, 32);
+    uint64_t result = 0;
+    switch (it.opcode) {
+      case SpvOpAtomicExchange:
+        result = b;
+        break;
+      case SpvOpAtomicCompareExchange:
+        result = a == Pack(type, number(5)) ? b : a;
+        break;
+      case SpvOpAtomicIAdd:
+        result = a + b;
+        break;
+      case SpvOpAtomicSMin:
+        result = signed_a < signed_b ? a : b;
+        break;
+      case SpvOpAtomicUMin:
+        result = std::min(a, b);
+        break;
+      case SpvOpAtomicSMax:
+        result = signed_a > signed_b ? a : b;
+        break;
+      case SpvOpAtomicUMax:
+        result = std::max(a, b);
+        break;
+      case SpvOpAtomicAnd:
+        result = a & b;
+        break;
+      case SpvOpAtomicOr:
+        result = a | b;
+        break;
+      case SpvOpAtomicXor:
+        result = a ^ b;
+        break;
+      default:
+        Fail("instruction " + std::to_string(it.opcode));
+    }
+    const double made = Unpack(type, result);
+    if (!pointer.texel.empty())
+      TexelAt(pointer.texel, it.type).parts[0].number = made;
+    else if (word)
+      WordAt(*word) = static_cast<uint32_t>(Cut(result, 32));
+    else
+      At(pointer).number = made;
+    event.insert(event.end(), {number(1), number(2), value, made});
+    if (compares) event.push_back(number(3));
+    events_.push_back(std::move(event));
+    return {.number = old};
+  }
+
   Value Load(const Instruction& it) {
     const Value& pointer = values_.at(it.operands[0]);
     if (memory_.contains(pointer.variable)) return At(pointer);
-    // Not of the variable's id, which can change.
-    uint32_t hash = 7 + (program_.FindDecoration(pointer.variable, SpvDecorationDescriptorSet).value_or(0) * 1000) + program_.FindDecoration(pointer.variable, SpvDecorationBinding).value_or(0);
+    if (IsStorage(pointer.variable)) return LoadWords(FindWord(pointer));
+    uint32_t hash = HashOf(pointer.variable);
     for (const uint32_t index : pointer.path) hash = (hash * 131) + index + 1;
     const uint32_t opcode = TypeOf(it.type).opcode;
     if (opcode == SpvOpTypeImage || opcode == SpvOpTypeSampler || opcode == SpvOpTypeSampledImage) return {.number = static_cast<double>(hash)};
@@ -738,6 +944,7 @@ class Interpreter {
 
   Value Evaluate(const Instruction& it) {
     const auto value = [&](size_t operand) -> const Value& { return values_.at(it.operands[operand]); };
+    if (it.opcode >= SpvOpAtomicExchange && it.opcode <= SpvOpAtomicXor) return Exchange(it);
     const dxp::spirv::InstructionInfo* info = dxp::spirv::FindInstructionInfo(it.opcode);
     if (info != nullptr && info->IsOfGroup()) return Group(it, *info);
     if (info != nullptr && info->Is(dxp::spirv::InstructionInfo::kEach)) return Each(it);
@@ -798,16 +1005,36 @@ class Interpreter {
       case SpvOpImage:
         return value(0);
       case SpvOpImageQuerySizeLod:
-        return {.parts = {{.number = 64.0}, {.number = 64.0}}};
+      case SpvOpImageQuerySize:
+      case SpvOpImageQueryLod:
+      case SpvOpImageQueryLevels:
+      case SpvOpImageQuerySamples:
+        return AskImage(it);
+      case SpvOpArrayLength:
+        return {.number = 5.0 + (FindWord(value(0)).buffer[0] % 11) + it.operands[1]};
+      case SpvOpImageTexelPointer: {
+        Value pointer;
+        AddNumbers(Load({.opcode = SpvOpLoad, .type = TypeOf(program_.TypeOf(it.operands[0])).operands[1], .operands = it.operands.first(1)}), pointer.texel);
+        AddNumbers(value(1), pointer.texel);
+        if (value(2).number != 0.0) pointer.texel.insert(pointer.texel.end(), {static_cast<double>(SpvImageOperandsSampleMask), value(2).number});
+        return pointer;
+      }
+      case SpvOpImageRead:
+        return TexelAt(AccessOf(it, 2), program_.ShapeOf(it.type)->scalar);
       case SpvOpImageFetch:
-      case SpvOpImageGather:
-      case SpvOpImageSampleDrefImplicitLod:
       case SpvOpImageSampleImplicitLod:
-      case SpvOpImageSampleExplicitLod:     {
-        uint32_t hash = 5 + static_cast<uint32_t>(value(0).number);
-        if (it.operands.size() > 3 && it.opcode != SpvOpImageGather && it.operands[2] == SpvImageOperandsLodMask) hash += static_cast<uint32_t>(value(3).number * 100) + 1;
-        for (const Value& part : value(1).parts) hash = (hash * 131) + std::bit_cast<uint32_t>(static_cast<float>(part.number));
-        return Make(it.type, true, hash);
+      case SpvOpImageSampleExplicitLod:
+        return Make(it.type, true, HashOf(5, AccessOf(it, 2)));
+      case SpvOpImageGather:
+        return Make(it.type, true, HashOf(13, AccessOf(it, 3)));
+      case SpvOpImageDrefGather:
+      case SpvOpImageSampleDrefImplicitLod:
+      case SpvOpImageSampleDrefExplicitLod: {
+        // The number to compare with is clamped anyway, like the depth.
+        std::vector<double> access = AccessOf(it, 3);
+        double& reference = access[1 + std::max<size_t>(value(1).parts.size(), 1)];
+        reference = std::clamp(reference, 0.0, 1.0);
+        return Make(it.type, true, HashOf(5, access));
       }
       default:
         return Whole(it);
@@ -854,9 +1081,36 @@ class Interpreter {
           values_[it.id] = {.variable = it.id};
           memory_[it.id] = it.operands.size() > 1 ? values_.at(it.operands[1]) : Make(TypeOf(it.type).operands[1], false, 0);
           break;
-        case SpvOpStore:
-          At(values_.at(it.operands[0])) = values_.at(it.operands[1]);
+        case SpvOpStore: {
+          const Value& pointer = values_.at(it.operands[0]);
+          if (memory_.contains(pointer.variable))
+            At(pointer) = values_.at(it.operands[1]);
+          else
+            StoreWords(FindWord(pointer), values_.at(it.operands[1]));
           break;
+        }
+        case SpvOpImageWrite: {
+          // The place is the same as for a read, without the value.
+          std::vector<uint32_t> place(it.operands.begin(), it.operands.begin() + 2);
+          place.insert(place.end(), it.operands.begin() + 3, it.operands.end());
+          const std::vector<double> texel = AccessOf({.opcode = SpvOpImageRead, .operands = place}, 2);
+          std::vector<double> event = {static_cast<double>(it.opcode)};
+          event.insert(event.end(), texel.begin(), texel.end());
+          AddNumbers(values_.at(it.operands[2]), event);
+          Value& written = TexelAt(texel, program_.ShapeOf(program_.TypeOf(it.operands[2]))->scalar);
+          std::vector<double> numbers;
+          AddNumbers(values_.at(it.operands[2]), numbers);
+          for (size_t i = 0; i < numbers.size(); ++i) written.parts[i].number = numbers[i];
+          events_.push_back(std::move(event));
+          break;
+        }
+        case SpvOpControlBarrier:
+        case SpvOpMemoryBarrier:  {
+          std::vector<double> event = {static_cast<double>(it.opcode)};
+          for (const uint32_t id : it.operands) AddNumbers(values_.at(id), event);
+          events_.push_back(std::move(event));
+          break;
+        }
         case SpvOpBranch:
           go_to(it.operands[0]);
           continue;
@@ -904,6 +1158,9 @@ class Interpreter {
   std::map<uint32_t, uint32_t> labels_;
   std::map<uint32_t, Value> values_;
   std::map<uint32_t, Value> memory_;
+  std::map<std::vector<uint32_t>, uint32_t> words_;  ///< Of buffers, by FindWord() and the offset.
+  std::map<std::vector<double>, Value> texels_;
+  std::vector<std::vector<double>> events_;
 };
 
 }  // namespace spirv_test

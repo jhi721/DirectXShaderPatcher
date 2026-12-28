@@ -375,7 +375,7 @@ void TestCoverage(const std::filesystem::path& docs) {
   for (const InstructionInfo& info : dxp::spirv::GetInstructionInfos()) {
     const std::string name(info.name);
     // Reads of a resource aren't arithmetic, and have tests of their own.
-    if (!info.Is(InstructionInfo::kPure) || name.starts_with("Image") || name == "ArrayLength") continue;
+    if (!info.Is(InstructionInfo::kPure) || name.starts_with("Image") || name == "Load" || name == "ArrayLength") continue;
     if (CanEmit(name)) Check(tested.contains(name), name + " can be emitted, so it has a case");
   }
   std::set<std::string> documented;

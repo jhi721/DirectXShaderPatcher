@@ -821,7 +821,8 @@ OpStore %out %all
   emits("cbuffer_field: {handle: other, field: gain}", "'other' isn't a cbuffer that is added before");
   emits("function: other", "the function 'other' isn't declared before");
   emits("opcode: FAdd, operands: [{cbuffer_field: {handle: settings, field: gain}, components: y}, {constant: 1}]", "a value of 1 components has no 'y'");
-  emits("opcode: ImageSampleImplicitLod, operands: [{capture: sum}, {handle: linear_clamp}, {capture: sum}]", "operand 0 isn't a resource");
+  emits("opcode: ImageSampleImplicitLod, operands: [{capture: sum}, {handle: linear_clamp}, {capture: sum}]", "'sum' isn't a texture");
+  emits("opcode: ImageSampleImplicitLod, operands: [{constant: 1}, {handle: linear_clamp}, {capture: sum}]", "operand 0 isn't a resource");
   emits("opcode: ImageSampleImplicitLod, operands: [{handle: linear_clamp}, {handle: linear_clamp}, {capture: sum}]", "'linear_clamp' isn't a texture");
   emits("opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: lut}, {capture: sum, components: xyz}]", "'lut' isn't a sampler");
   emits("opcode: ImageSampleImplicitLod, operands: [{handle: lut}, {handle: linear_clamp}, {capture: sum}]", "operand 2 has 4 components, not 3");
@@ -1076,7 +1077,7 @@ void CheckErrors() {
   error(match + "[{capture: other, replace_captured: clamped}]\n", "'other' isn't captured or emitted before");
   error(match + "[{capture: color, replace_captured: other}]\n", "replace_captured 'other'");
   error(match + "[{capture: color, opcode: FNegate, replace_captured: clamped}]\n", "one of opcode, function, capture, constant, handle and cbuffer_field");
-  error(match + "[{opcode: ImageGather, replace_captured: clamped}]\n", "can't be emitted");
+  error(match + "[{opcode: ImageSparseGather, replace_captured: clamped}]\n", "can't be emitted");
   error(match + "[{opcode: FAdd, operands: [{capture: color}], replace_captured: clamped}]\n", "'FAdd' has 2 operands, not 1");
   error(match + "[{opcode: ConvertFToU, operands: [{capture: color}], replace_captured: clamped}]\n", "needs a result_component_type");
   error(match + "[{opcode: FNegate, result_component_type: F32, operands: [{capture: color}], replace_captured: clamped}]\n", "has the type of its operands");

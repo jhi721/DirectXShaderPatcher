@@ -800,6 +800,39 @@
             "handle": {
                "type": "string"
             },
+            "image_operand": {
+               "type": "string",
+               "oneOf": [
+                  {
+                     "title": "Bias",
+                     "const": "Bias"
+                  },
+                  {
+                     "title": "Lod",
+                     "const": "Lod"
+                  },
+                  {
+                     "title": "Grad",
+                     "const": "Grad"
+                  },
+                  {
+                     "title": "ConstOffset",
+                     "const": "ConstOffset"
+                  },
+                  {
+                     "title": "Offset",
+                     "const": "Offset"
+                  },
+                  {
+                     "title": "Sample",
+                     "const": "Sample"
+                  },
+                  {
+                     "title": "MinLod",
+                     "const": "MinLod"
+                  }
+               ]
+            },
             "opcode": {
                "type": "string"
             },
