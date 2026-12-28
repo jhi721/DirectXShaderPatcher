@@ -681,13 +681,16 @@ void AddReport(std::vector<Row>& rows) {
     };
     const dxp::ResourceUsage lut = is("lut", dxp::BindingClass::Texture, 2, 2);
     Check(lut.dimension == dxp::ResourceDimension::Texture3D && lut.return_type == dxp::ResourceReturnType::Float, what + "the texture's type");
-    is("samp", dxp::BindingClass::Sampler, 0, 3);
+    Check(lut.accessed_components == 0b1111, what + "a sample has all components of the texture");
+    Check(is("samp", dxp::BindingClass::Sampler, 0, 3).accessed_components.none(), what + "the sampler has no components");
     const dxp::ResourceUsage items = is("items", dxp::BindingClass::Texture, 3, 5);
     Check(items.dimension == dxp::ResourceDimension::StructuredBuffer, what + "the buffer's type");
+    Check(items.accessed_components == 0b0111, what + "the numbers of the buffer");
     if (IsSpirv(backend)) Check(items.structure_stride == 12, what + "the buffer's stride");  // SM5 gives 0.
     Check(is("settings", dxp::BindingClass::CBuffer, 0, 0).accessed_components == 0b0111, what + "the components of the cbuffer");
     const dxp::ResourceUsage place = is("place", dxp::BindingClass::Input, 0, 0);
     Check(place.accessed_components == 0b0011 && place.semantic == dxp::SignatureSemantic::Position, what + "the input's semantic and components");
+    Check(place.interpolation == dxp::InterpolationMode::LinearNoperspective, what + "the position's interpolation");
   };
   rows.push_back(std::move(row));
 

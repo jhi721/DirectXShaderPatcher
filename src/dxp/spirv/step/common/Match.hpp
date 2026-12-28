@@ -25,6 +25,9 @@ struct MatchResult {
   std::vector<uint32_t> calls;  ///< As Component::calls. Empty also when it matches in any call.
   std::vector<uint32_t> lanes;  ///< The matched components of its result: with `feeds` only those that get there.
   Captures captures;
+  /// @brief By capture name, the opcode of the instruction whose operand it is. For an image that is put together with a
+  /// sampler it is what reads both. 0 for the result of the matched instruction.
+  std::map<std::string, uint32_t> readers;
 };
 
 /// @brief What matching reads. It doesn't publish captures or change the module.
@@ -65,7 +68,7 @@ struct InterfacePart {
   uint32_t locations = 1;
   std::optional<uint32_t> component;  ///< The first one, unset when it isn't known.
   uint32_t components = 1;
-  std::optional<dxp::InterpolationMode> interpolation;  ///< Of an input with a location, if this is a pixel shader.
+  std::optional<dxp::InterpolationMode> interpolation;  ///< Of an input that D3D has one for, if this is a pixel shader.
 };
 
 /// @brief nullopt for what isn't an input or output.

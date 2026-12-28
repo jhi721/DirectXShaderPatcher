@@ -1,6 +1,8 @@
 // SPIR-V recipes: what patterns fit. Resources by their kind and name, inputs and outputs, what is reported about them, and
 // how descriptors are counted.
 
+#include <bitset>
+#include <format>
 #include <iostream>
 #include <optional>
 
@@ -308,7 +310,7 @@ void CheckHlslInputs(const Bytes& module, const std::string& compiler) {
   const ResourceUsage uv = Usage("{opcode: ImageSampleImplicitLod, operands: [{}, {input: {location: 1, components: xy}, capture: it}]}", module, "uv");
   Check(uv.binding_class == BindingClass::Input && uv.register_index == 1 && uv.accessed_components == 0b0011 && uv.interpolation == InterpolationMode::LinearNoperspective && !uv.semantic && !uv.built_in && !uv.dimension, compiler + ": the report of an input");
   const ResourceUsage front = Usage("{opcode: Select, operands: [{input: {}, capture: it}]}", module, "front");
-  Check(front.binding_class == BindingClass::Input && front.semantic == SignatureSemantic::IsFrontFace && front.built_in == "FrontFacing" && !front.interpolation, compiler + ": the report of a built-in");
+  Check(front.binding_class == BindingClass::Input && front.semantic == SignatureSemantic::IsFrontFace && front.built_in == "FrontFacing" && front.interpolation == InterpolationMode::Constant, compiler + ": the report of a built-in");
   const ResourceUsage id = Usage("{opcode: Bitcast, operands: [{input: {location: 3}, capture: it}]}", module, "id");
   Check(id.interpolation == InterpolationMode::Constant && id.accessed_components == 0b0001, compiler + ": the report of a flat input");
   const ResourceUsage color = Usage("{opcode: Store, operands: [{output: {location: 0}, capture: it}]}", module, "color");
@@ -402,6 +404,182 @@ OpFunctionEnd
   Apply(Match("{opcode: FMul, operands: [{input: {location: 1}}]}"), called, "another input through a function's parameter", 0);
 }
 
+// ── What is accessed ────────────────────────────────────────────────────────
+
+/// @brief The same as in SM5's report: the swizzle or mask of the instruction's operand, as FXC writes it.
+void CheckAccessed() {
+  const std::string globals = R"(%uint = OpTypeInt 32 0
+%uint2 = OpTypeVector %uint 2
+%uint3 = OpTypeVector %uint 3
+%int2 = OpTypeVector %int 2
+%at = OpConstantComposite %int2 %n1 %n1
+%uv = OpConstantComposite %vec2 %half %half
+%u1 = OpConstant %uint 1
+%image2 = OpTypeImage %float 2D 0 0 0 1 Unknown
+%image2ms = OpTypeImage %float 2D 0 0 1 1 Unknown
+%storage = OpTypeImage %uint 2D 0 0 0 2 R32ui
+%sampler_type = OpTypeSampler
+%both = OpTypeSampledImage %image2
+%to_image2 = OpTypePointer UniformConstant %image2
+%to_image2ms = OpTypePointer UniformConstant %image2ms
+%to_storage = OpTypePointer UniformConstant %storage
+%to_sampler = OpTypePointer UniformConstant %sampler_type
+%to_both = OpTypePointer UniformConstant %both
+%to_texel = OpTypePointer Image %uint
+%texture = OpVariable %to_image2 UniformConstant
+%textures_ms = OpVariable %to_image2ms UniformConstant
+%target = OpVariable %to_storage UniformConstant
+%samp = OpVariable %to_sampler UniformConstant
+%combined = OpVariable %to_both UniformConstant
+%double = OpTypeFloat 64
+%item = OpTypeStruct %vec4 %vec3 %float %double %float
+%items = OpTypeRuntimeArray %item
+%buffer = OpTypeStruct %items
+%to_buffer = OpTypePointer StorageBuffer %buffer
+%to_item = OpTypePointer StorageBuffer %item
+%to_vec4 = OpTypePointer StorageBuffer %vec4
+%to_vec3 = OpTypePointer StorageBuffer %vec3
+%to_number = OpTypePointer StorageBuffer %float
+%to_double = OpTypePointer StorageBuffer %double
+%list = OpVariable %to_buffer StorageBuffer
+%words = OpTypeRuntimeArray %uint
+%word_buffer = OpTypeStruct %words
+%to_word_buffer = OpTypePointer StorageBuffer %word_buffer
+%to_word = OpTypePointer StorageBuffer %uint
+%raw = OpVariable %to_word_buffer StorageBuffer
+%index_pointer = OpTypePointer Input %int
+%index = OpVariable %index_pointer Input
+%n4 = OpConstant %int 4
+)";
+  const std::string body = R"(%i = OpLoad %int %index
+%image = OpLoad %image2 %texture
+%image_ms = OpLoad %image2ms %textures_ms
+%image_u = OpLoad %storage %target
+%sampler = OpLoad %sampler_type %samp
+%joined = OpSampledImage %both %image %sampler
+%c1 = OpImageSampleImplicitLod %vec4 %joined %uv
+%c2 = OpImageSampleDrefImplicitLod %float %joined %uv %half
+%c3 = OpImageGather %vec4 %joined %uv %n1
+%c4 = OpImageDrefGather %vec4 %joined %uv %half
+%c5 = OpImageFetch %vec4 %image %at Lod %n0
+%c6 = OpImageQuerySizeLod %int2 %image %n0
+%c7 = OpImageQueryLevels %int %image
+%c8 = OpImageQueryLod %vec2 %joined %uv
+%c9 = OpImageQuerySamples %int %image_ms
+%joined2 = OpLoad %both %combined
+%c10 = OpImageSampleExplicitLod %vec4 %joined2 %uv Lod %f0
+OpImageWrite %image_u %at %zero4u
+%texel = OpImageTexelPointer %to_texel %target %at %u0
+%c11 = OpAtomicIAdd %uint %texel %u1 %u0 %u1
+%p1 = OpAccessChain %to_vec4 %list %n0 %n1 %n0
+%v1 = OpLoad %vec4 %p1
+%zw = OpVectorShuffle %vec2 %v1 %v1 1 3
+%m1 = OpVectorTimesScalar %vec2 %zw %f2
+%p2 = OpAccessChain %to_vec3 %list %n0 %i %n1
+%v2 = OpLoad %vec3 %p2
+%xz = OpVectorShuffle %vec2 %v2 %v2 0 2
+%m2 = OpVectorTimesScalar %vec2 %xz %f2
+%p3 = OpAccessChain %to_number %list %n0 %i %n2
+%v3 = OpLoad %float %p3
+%two = OpCompositeConstruct %vec2 %v3 %v3
+%m3 = OpVectorTimesScalar %vec2 %two %half
+%p4 = OpAccessChain %to_double %list %n0 %n1 %n3
+%v4 = OpLoad %double %p4
+%m4 = OpFConvert %float %v4
+%p5 = OpAccessChain %to_number %list %n0 %n1 %n4
+%whole = OpLoad %float %p5
+%m5 = OpFMul %float %whole %tenth
+%p6 = OpAccessChain %to_number %list %n0 %n1 %n1 %n2
+%v6 = OpLoad %float %p6
+%apart = OpCompositeConstruct %vec2 %m6base %v6
+%m6 = OpVectorTimesScalar %vec2 %apart %tenth
+OpStore %p2 %zero3
+OpStore %p4 %d0
+OpStore %p3 %f0
+%pw = OpAccessChain %to_word %raw %n0 %i
+%c12 = OpAtomicIAdd %uint %pw %u1 %u0 %u1
+%length = OpArrayLength %uint %raw 0
+OpStore %out %color
+)";
+  std::string text = Added(Replaced(Replaced(body, "%zero4u", "%u0000"), "%apart = OpCompositeConstruct %vec2 %m6base %v6", "%p7 = OpAccessChain %to_number %list %n0 %n1 %n1 %n0\n%v7 = OpLoad %float %p7\n%apart = OpCompositeConstruct %vec2 %v7 %v6"),
+                           globals + "%u0 = OpConstant %uint 0\n%uint4 = OpTypeVector %uint 4\n%u0000 = OpConstantComposite %uint4 %u0 %u0 %u0 %u0\n%d0 = OpConstant %double 0\n",
+                           "OpDecorate %index Location 1\nOpDecorate %index Flat\nOpDecorate %texture DescriptorSet 0\nOpDecorate %texture Binding 0\nOpDecorate %textures_ms DescriptorSet 0\nOpDecorate %textures_ms Binding 1\nOpDecorate %target DescriptorSet 0\nOpDecorate %target Binding 2\n"
+                           "OpDecorate %samp DescriptorSet 0\nOpDecorate %samp Binding 3\nOpDecorate %combined DescriptorSet 0\nOpDecorate %combined Binding 4\nOpDecorate %list DescriptorSet 0\nOpDecorate %list Binding 5\nOpDecorate %raw DescriptorSet 0\nOpDecorate %raw Binding 6\n"
+                           "OpDecorate %buffer Block\nOpDecorate %word_buffer Block\nOpMemberDecorate %buffer 0 Offset 0\nOpMemberDecorate %word_buffer 0 Offset 0\nOpDecorate %items ArrayStride 48\nOpDecorate %words ArrayStride 4\n"
+                           "OpMemberDecorate %item 0 Offset 0\nOpMemberDecorate %item 1 Offset 16\nOpMemberDecorate %item 2 Offset 28\nOpMemberDecorate %item 3 Offset 32\nOpMemberDecorate %item 4 Offset 40\n",
+                           " %index");
+  text = WithCapability(WithCapability(text, "ImageQuery"), "Float64");
+  const Bytes module = Assemble(text, SPV_ENV_UNIVERSAL_1_3);
+  CheckValid(module, "a module with all kinds of accesses");
+  const auto accesses = [&](const std::string& match, uint32_t components, const std::string& what, uint32_t matches = 1) {
+    const ResourceUsage usage = Usage(match, module, what, matches);
+    Check(usage.accessed_components == components, std::format("the accessed components of {}: {}, not {}", what, usage.accessed_components.to_string(), std::bitset<4>(components).to_string()));
+  };
+  const auto image = [&](const std::string& opcode, uint32_t components, const std::string& what) { accesses("{opcode: " + opcode + ", operands: [{resource: {resource_class: SRV}, capture: it}]}", components, what); };
+  image("ImageSampleImplicitLod", 0b1111, "a sample");
+  image("ImageSampleDrefImplicitLod", 0b0001, "a comparison");
+  image("ImageGather", 0b1111, "a gather");
+  image("ImageDrefGather", 0b1111, "a gather with a comparison");
+  image("ImageFetch", 0b1111, "a fetch");
+  image("ImageQuerySizeLod", 0b1111, "a size");
+  image("ImageQueryLevels", 0b1111, "the levels");
+  image("ImageQueryLod", 0b0011, "a level");
+  image("ImageQuerySamples", 0b0001, "the samples");
+  image("ImageSampleExplicitLod", 0b1111, "an image with its sampler");
+  accesses("{opcode: ImageWrite, operands: [{resource: {resource_class: UAV}, capture: it}]}", 0b1111, "a write to an image");
+  accesses("{opcode: ImageSampleDrefImplicitLod, operands: [{opcode: SampledImage, operands: [{capture: it}, {}]}]}", 0b0001, "an image, by what reads it with a sampler");
+  accesses("{opcode: ImageSampleImplicitLod, operands: [{resource: {resource_class: Sampler}, capture: it}, {constant: 0.5}]}", 0, "a sampler");
+  accesses("{opcode: AtomicIAdd, operands: [{opcode: ImageTexelPointer, operands: [{resource: {binding: 2}, capture: it}]}]}", 0, "an atomic on an image");
+  accesses("{opcode: AtomicIAdd, operands: [{resource: {binding: 6}, capture: it}]}", 0, "an atomic on a buffer");
+  accesses("{opcode: ArrayLength, operands: [{resource: {binding: 6}, capture: it}]}", 0b1111, "a buffer's length");
+  accesses("{opcode: FMul, operands: [{resource: {binding: 5, offset: [52, 60]}, capture: it}]}", 0b0101, "two numbers of a vector: from the lowest one");
+  accesses("{opcode: FMul, operands: [{resource: {binding: 5, offset: [64, 72]}, capture: it}]}", 0b0101, "two numbers that are loaded one by one");
+  accesses("{opcode: FMul, operands: [{resource: {binding: 5, offset: 88}, capture: it}]}", 0b0001, "one number");
+  accesses("{opcode: FMul, operands: [{resource: {binding: 5}, capture: it}, {constant: 2}]}", 0b0101, "numbers of an element that isn't known", 2);
+  accesses("{opcode: FMul, operands: [{resource: {binding: 5}, capture: it}, {constant: 0.5}]}", 0b0001, "one number twice, of an element that isn't known");
+  accesses("{opcode: FConvert, operands: [{resource: {binding: 5}, capture: it}]}", 0b0011, "a number of 64 bits");
+  accesses("{opcode: Store, operands: [{resource: {binding: 5}, capture: it}, {constant: 0, capture: zero}]}", 0b0001, "a write of one number", 3);
+  accesses("{opcode: Load, operands: [{resource: {binding: 5, offset: 80}, capture: it}]}", 0b0011, "a pointer to 64 bits");
+  accesses("{opcode: Store, operands: [{resource: {binding: 5, offset: 80}, capture: it}]}", 0b0011, "a write of 64 bits");
+}
+
+/// @brief As FXC declares them.
+void CheckBuiltIns() {
+  struct BuiltIn {
+    std::string name, type, decoration;
+    std::optional<InterpolationMode> interpolation;
+    std::string mode;
+  };
+  using enum InterpolationMode;
+  const BuiltIn built_ins[] = {
+      {"FragCoord", "vec4", "", LinearNoperspective, "linear_noperspective"},
+      {"FragCoord", "vec4", "Sample", LinearNoperspectiveSample, "linear_noperspective_sample"},
+      {"PrimitiveId", "int", "Flat", Constant, "constant"},
+      {"Layer", "int", "Flat", Constant, "constant"},
+      {"ViewportIndex", "int", "Flat", Constant, "constant"},
+      {"SampleId", "int", "Flat", Constant, "constant"},
+      {"ClipDistance", "distances", "", Linear, "linear"},
+      {"CullDistance", "distances", "NoPerspective", LinearNoperspective, "linear_noperspective"},
+      {"PointCoord", "vec2", "", {}, "linear"},
+      {"SampleMask", "masks", "Flat", {}, "constant"},
+  };
+  for (const auto& [name, type, decoration, interpolation, mode] : built_ins) {
+    const bool array = type == "distances" || type == "masks";
+    const bool number = type == "int" || type == "masks";
+    std::string body = array ? "%place = OpAccessChain %to_element %it %n0\n%read = OpLoad " + std::string(number ? "%int" : "%float") + " %place\n" : "%read = OpLoad %" + type + " %it\n";
+    body += number ? "%used = OpConvertSToF %float %read\n" : "%used = OpFNegate %" + (array ? std::string("float") : type) + " %read\n";
+    std::string text = Added(body + "OpStore %out %color\n", "%distances = OpTypeArray %float %n1\n%masks = OpTypeArray %int %n1\n%to_element = OpTypePointer Input " + std::string(number ? "%int" : "%float") + "\n%to_it = OpTypePointer Input %" + type + "\n%it = OpVariable %to_it Input\n",
+                             "OpDecorate %it BuiltIn " + name + "\n" + (decoration.empty() ? "" : "OpDecorate %it " + decoration + "\n"), " %it");
+    for (const char* capability : {"Geometry", "MultiViewport", "SampleRateShading", "ClipDistance", "CullDistance"}) text = WithCapability(text, capability);
+    const Bytes module = Assemble(text, SPV_ENV_UNIVERSAL_1_0);
+    CheckValid(module, name);
+    const std::string opcode = number ? "ConvertSToF" : "FNegate";
+    const ResourceUsage usage = Usage("{opcode: " + opcode + ", operands: [{input: {built_in: " + name + "}, capture: it}]}", module, name);
+    Check(usage.interpolation == interpolation, "the interpolation of " + name + (decoration.empty() ? "" : ", " + decoration));
+    Apply(Match("{opcode: " + opcode + ", operands: [{input: {built_in: " + name + ", interp_mode: " + mode + "}}]}"), module, name + " by its interpolation", interpolation ? 1 : 0);
+  }
+}
+
 // ── Errors ──────────────────────────────────────────────────────────────────
 
 void CheckErrors(const Bytes& module) {
@@ -452,6 +630,8 @@ int main(int argc, char** argv) {
   CheckDefaults();
   CheckUintBuffer();
   CheckInterface();
+  CheckAccessed();
+  CheckBuiltIns();
   if (failures == 0) std::cout << "spirv_matching_test passed\n";
   return failures == 0 ? 0 : 1;
 }

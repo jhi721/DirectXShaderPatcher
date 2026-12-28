@@ -206,7 +206,7 @@ a name fits nothing there.
 | `location` | the number that connects it to the other stage, the vertex buffer or the render target. In a matrix or an array each column or element has its own |
 | `built_in` | the specification's name, as `FragCoord`. A member of `gl_PerVertex` is found too. Either this or `location` |
 | `components` | some of `xyzw`: one for all components, or one for each. They count from the start of the location. For a pointer all have to be behind it |
-| `interp_mode` | of a pixel shader's input with a location: `constant` (flat), `linear`, `linear_centroid`, `linear_noperspective`, `linear_noperspective_centroid`, `linear_sample`, `linear_noperspective_sample` |
+| `interp_mode` | of a pixel shader's input with a location, or of a built-in as in [Exports](#exports): `constant` (flat), `linear`, `linear_centroid`, `linear_noperspective`, `linear_noperspective_centroid`, `linear_sample`, `linear_noperspective_sample` |
 
 An output is mostly the pointer of a `Store`:
 
@@ -246,10 +246,26 @@ A captured descriptor, input or output is reported in `RecipeReport::resource_us
 | `dimension` | of textures and storage buffers | - |
 | `return_type` | of images. `UNorm` and `SNorm` only for storage images that declare their format, a sampled one is `Float` | - |
 | `structure_stride` | of a `StructuredBuffer`, when it's known | - |
-| `accessed_components` | of a cbuffer: which numbers of its 16 byte register | which components |
+| `accessed_components` | what D3D's instruction would select, see below | which components |
 | `semantic` | - | of a built-in that D3D has a semantic for |
 | `built_in` | - | the specification's name |
-| `interpolation` | - | of a pixel shader's input with a location |
+| `interpolation` | - | of a pixel shader's input with a location, and of a built-in that D3D has one for, see below |
+
+`accessed_components` is as in SM5's report, the swizzle or mask of the operand:
+
+| captured | components |
+|---|---|
+| a number of a cbuffer | which numbers of its 16 byte register |
+| a texture or a storage image | all four, though the shader may use less. `x` with a comparison (not of a gather) and for the number of samples, `xy` for `ImageQueryLod` |
+| numbers of a storage buffer | which ones, counted from the lowest that is captured |
+| the pointer of a `Load` or `Store` | as many as it reads or writes, from `x` |
+| a storage buffer in `ArrayLength` | all four |
+| a sampler, and what an atomic changes | none |
+
+`interpolation` of a built-in is what D3D declares: `linear_noperspective` for
+`FragCoord`, `constant` for `PrimitiveId`, `FrontFacing`, `SampleId`, `Layer` and
+`ViewportIndex`, `linear` for `ClipDistance` and `CullDistance`, unless the module
+decorates it with another one. The other built-ins have none.
 
 There is no `export_as` as in SM5: a `capture` is exported by its own name.
 

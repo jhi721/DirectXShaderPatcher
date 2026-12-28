@@ -267,6 +267,7 @@ class Matcher {
     result.root = instruction;
     result.calls = calls;
     result.captures.clear();
+    readers_.clear();
     result.lanes.clear();
     for (uint32_t i = 0; i < value.size(); ++i) {
       if (ctx_.output == nullptr || ctx_.output->values.contains(value[i])) result.lanes.push_back(i);
@@ -278,7 +279,9 @@ class Matcher {
       if (!Solve({goal}, captures)) return false;
       lanes.push_back(std::move(captures));
     }
-    return !lanes.empty() && Combine(lanes, result.captures);
+    if (lanes.empty() || !Combine(lanes, result.captures)) return false;
+    result.readers = std::move(readers_);
+    return true;
   }
 
   void StartBudget() { goals_ = 0; }
@@ -293,6 +296,7 @@ class Matcher {
     uint32_t lane = 0;
     uint32_t width = 1;
     uint32_t instruction = kNone;  ///< Known already, for the root.
+    uint32_t reader = 0;           ///< See MatchResult::readers.
   };
 
   /// @brief Goals are taken from the back. On success `captures` has the names of all of them.
@@ -314,7 +318,10 @@ class Matcher {
       if (node.constant && !IsConstant(*node.constant, goal)) return false;
       if (node.resource && !IsResource(node, goal)) return false;
       if (node.variable && !IsInterface(node, goal)) return false;
-      if (!node.capture.empty()) captures[node.capture] = {value};
+      if (!node.capture.empty()) {
+        captures[node.capture] = {value};
+        readers_[node.capture] = goal.reader;
+      }
       if (!node.alternatives.empty()) {
         return std::ranges::any_of(node.alternatives, [&](const Node& alternative) {
           Goal other = goal;
@@ -371,10 +378,11 @@ class Matcher {
   std::vector<Goal> MakeOperandGoals(const Node& node, const Goal& goal, const Instruction& instruction, const InstructionInfo& info, bool swapped) const {
     const std::vector<uint32_t>& path = goal.value[0].path;
     const uint32_t index = path.empty() ? 0 : path[0];
+    const bool passes_on = instruction.opcode == SpvOpSampledImage || instruction.opcode == SpvOpImage;
     std::vector<Goal> goals;
     for (size_t i = node.operands.size(); i-- > 0;) {
       const uint32_t id = instruction.operands[info.FirstOperand() + (swapped && i < 2 ? 1 - i : i)];
-      Goal operand{.node = &node.operands[i], .value = {}, .lane = goal.lane, .width = goal.width};
+      Goal operand{.node = &node.operands[i], .value = {}, .lane = goal.lane, .width = goal.width, .reader = passes_on ? goal.reader : instruction.opcode};
       if (info.Is(InstructionInfo::kEach)) {
         operand.value = {ctx_.program.ComponentOf(id, index)};
         operand.value[0].calls = goal.value[0].calls;
@@ -507,6 +515,7 @@ class Matcher {
   const MatchContext& ctx_;
   bool pixel_shader_ = false;
   uint32_t goals_ = 0;
+  std::map<std::string, uint32_t> readers_;                 ///< Of the instruction that is matched.
   std::map<std::pair<const Node*, uint32_t>, bool> kinds_;  ///< What IsKind() found, by pattern and variable.
 };
 
@@ -730,7 +739,27 @@ std::optional<InterfacePart> FindInterface(const ShaderProgram& program, const C
   }
   const auto shape = program.ShapeOf(type_id);
   part.components = shape ? shape->count * WidthOf(program, shape->scalar) : 4;
-  if (part.output || !location) return part;
+  if (part.output || (!location && !built_in)) return part;
+  if (built_in) {
+    // As D3D declares them.
+    switch (*built_in) {
+      case SpvBuiltInFragCoord:
+        no_perspective = true;
+        break;
+      case SpvBuiltInPrimitiveId:
+      case SpvBuiltInFrontFacing:
+      case SpvBuiltInSampleId:
+      case SpvBuiltInLayer:
+      case SpvBuiltInViewportIndex:
+        flat = true;
+        break;
+      case SpvBuiltInClipDistance:
+      case SpvBuiltInCullDistance:
+        break;
+      default:
+        return part;
+    }
+  }
   using enum dxp::InterpolationMode;
   if (flat) {
     part.interpolation = Constant;

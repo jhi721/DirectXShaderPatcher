@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <expected>
 #include <format>
 #include <map>
@@ -486,8 +487,48 @@ void ExportInterface(const std::string& name, const std::vector<Component>& comp
   ctx.resource_exports[name] = std::move(usage);
 }
 
-/// @brief Tells the host about captured constants, descriptors, inputs and outputs.
-void Export(const std::string& name, const std::vector<Component>& components, ExecutionContext& ctx) {
+/// @brief The components of an image that an instruction with this opcode selects in D3D.
+std::bitset<4> ImageComponents(uint32_t reader) {
+  const InstructionInfo* info = FindInstructionInfo(reader);
+  // Those for atomics select nothing.
+  if (info == nullptr || !info->name.starts_with("Image") || info->opcode == SpvOpImageTexelPointer) return {};
+  if (info->opcode == SpvOpImageQueryLod) return 0b0011;
+  if (info->opcode == SpvOpImageQuerySamples || (info->name.contains("Dref") && !info->name.contains("Gather"))) return 0b0001;
+  return 0b1111;
+}
+
+/// @brief The numbers of a storage buffer, counted from the lowest one: D3D's instruction has the offset of that.
+std::bitset<4> BufferComponents(const ShaderProgram& program, const std::vector<Component>& components, uint32_t reader) {
+  if (reader == SpvOpArrayLength) return 0b1111;
+  const auto place = program.FindVariable(program.Trace(components[0]));
+  if (!place->loaded && reader != SpvOpLoad && reader != SpvOpStore) return {};  // Atomics select nothing.
+  const auto shape = program.ShapeOf(place->loaded ? program.TypeAt(program.TypeOf(components[0].id), components[0].path) : place->type);
+  if (!shape) return {};
+  const uint32_t width = program.Instructions()[program.FindDefinition(shape->scalar)].operands[0] / 8;
+
+  // Behind an index that isn't constant: the places in the vector that is loaded, or the order.
+  const auto offset_of = [&](const Component& component) {
+    const auto read = program.FindResource(program.Trace(component));
+    return read && read->variable == place->variable ? read->offset : std::nullopt;
+  };
+  const auto place_of = [&](const Component& component) { return component.path.empty() ? static_cast<uint32_t>(std::ranges::find(components, component) - components.begin()) : component.path.back(); };
+  const bool known = std::ranges::all_of(components, [&](const Component& component) { return offset_of(component).has_value(); });
+  std::vector<uint32_t> offsets;
+  if (place->loaded) {
+    for (const Component& component : components) offsets.push_back(known ? *offset_of(component) : place_of(component) * width);
+  } else {
+    for (uint32_t i = 0; i < shape->count; ++i) offsets.push_back(i * width);
+  }
+  std::bitset<4> accessed;
+  const uint32_t lowest = std::ranges::min(offsets);
+  for (const uint32_t offset : offsets) {
+    for (uint32_t i = (offset - lowest) / 4; i < 4 && i * 4 < offset - lowest + width; ++i) accessed.set(i);
+  }
+  return accessed;
+}
+
+/// @brief Tells the host about captured constants, descriptors, inputs and outputs. `reader`: see MatchResult::readers.
+void Export(const std::string& name, const std::vector<Component>& components, uint32_t reader, ExecutionContext& ctx) {
   const ShaderProgram& program = ctx.program;
   dxp::ImmediateValue immediate{.name = name, .type = program.ScalarType(program.TypeAt(program.TypeOf(components[0].id), components[0].path))};
   for (const Component& component : components) {
@@ -507,6 +548,11 @@ void Export(const std::string& name, const std::vector<Component>& components, E
     usage.dimension = DimensionOf(info->kind);
     usage.return_type = ReturnTypeOf(*info);
     if (info->kind == ResourceKind::StructuredBuffer) usage.structure_stride = info->stride;
+    if (info->element_type != dxp::ComponentType::Invalid) {
+      usage.accessed_components = ImageComponents(reader);
+    } else if (info->resource_class != ResourceClass::Sampler && info->resource_class != ResourceClass::CBuffer) {
+      usage.accessed_components = BufferComponents(program, components, reader);
+    }
   }
   if (usage.binding_class == BindingClass::CBuffer) {
     // Those of a register of 16 bytes, as D3D's swizzle has them.
@@ -521,7 +567,7 @@ void Export(const std::string& name, const std::vector<Component>& components, E
 void PublishCaptures(const std::vector<MatchResult>& matches, ExecutionContext& ctx) {
   for (const MatchResult& match : matches) {
     for (const auto& [name, components] : match.captures) {
-      Export(name, components, ctx);
+      Export(name, components, match.readers.at(name), ctx);
       const auto [it, added] = ctx.captures.try_emplace(name, CapturedValue{.components = components});
       if (!added && it->second.components != components) it->second.ambiguous = true;
     }
